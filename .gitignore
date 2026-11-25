@@ -26,6 +26,9 @@ packages/
 *.local
 *.local.*
 
+## Local agent runbook
+/AGENTS.md
+
 ## OS metadata
 .DS_Store
 Thumbs.db
