@@ -208,7 +208,7 @@ public sealed class AdbPhoneTransportTests : IDisposable
         Assert.NotNull(remoteTempPath);
         Assert.StartsWith("/storage/emulated/0/gmmp/playlists/.shmembee-", remoteTempPath!, StringComparison.Ordinal);
         string moveCommand = calls.Last()[^1];
-        Assert.Contains("mv -f ", moveCommand, StringComparison.Ordinal);
+        Assert.Contains("mv -f -- ", moveCommand, StringComparison.Ordinal);
         Assert.Contains("base64 -d", moveCommand, StringComparison.Ordinal);
 
         // Failure during mv must clean up remote temp file.
@@ -226,12 +226,12 @@ public sealed class AdbPhoneTransportTests : IDisposable
             }
 
             string script = args[^1];
-            if (script.StartsWith("mv -f ", StringComparison.Ordinal))
+            if (script.StartsWith("mv -f -- ", StringComparison.Ordinal))
             {
                 return TextResult(1, string.Empty, "mv: permission denied");
             }
 
-            if (script.StartsWith("rm -f ", StringComparison.Ordinal))
+            if (script.StartsWith("rm -f -- ", StringComparison.Ordinal))
             {
                 cleanedRemoteTemp = true;
                 return TextResult(0, string.Empty);
@@ -264,7 +264,7 @@ public sealed class AdbPhoneTransportTests : IDisposable
         transport.Delete("Road.m3u");
 
         Assert.Contains(scripts, s => s.Contains("test -d '/storage/emulated/0/gmmp/playlists'", StringComparison.Ordinal));
-        Assert.Contains(scripts, s => s.Contains("rm -f '/storage/emulated/0/gmmp/playlists/Road.m3u'", StringComparison.Ordinal));
+        Assert.Contains(scripts, s => s.Contains("rm -f -- '/storage/emulated/0/gmmp/playlists/Road.m3u'", StringComparison.Ordinal));
     }
 
     [Fact]

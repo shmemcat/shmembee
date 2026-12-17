@@ -120,7 +120,7 @@ namespace Shmembee.Windows
             string command = "test -d " + EncodePosixUtf8Arg(RemotePlaylistDirectory)
                 + " && printf '" + OkSentinel + "\\n'";
             AdbProcessResult result = RunAdb(
-                new[] { "-s", serial, "shell", "sh", "-c", command },
+                new[] { "-s", serial, "shell", command },
                 cancellationToken);
             string stdout = DecodeUtf8(result.StandardOutput);
             if (result.ExitCode != 0 || stdout.IndexOf(OkSentinel, StringComparison.Ordinal) < 0)
@@ -152,18 +152,18 @@ namespace Shmembee.Windows
                 "if [ ! -d " + dirArg + " ]; then printf 'ERR:NO_DIR\\n'; exit 2; fi; "
                 + "cd " + dirArg + " || { printf 'ERR:CD_FAILED\\n'; exit 2; }; "
                 + "for f in *; do "
-                + "[ -f \"$f\" ] || continue; "
+                + "[ -f \"./$f\" ] || continue; "
                 + "case \"$f\" in "
                 + "*.[mM]3[uU]|*.[mM]3[uU]8) "
-                + "sz=$(wc -c < \"$f\") || { printf 'ERR:STAT_FAILED\\n'; exit 3; }; "
+                + "sz=$(wc -c < \"./$f\") || { printf 'ERR:STAT_FAILED\\n'; exit 3; }; "
                 + "printf 'FILE\\n%s\\n%s\\n' \"$f\" \"$sz\"; "
-                + "cat \"$f\" || { printf 'ERR:READ_FAILED\\n'; exit 4; }; "
+                + "cat < \"./$f\" || { printf 'ERR:READ_FAILED\\n'; exit 4; }; "
                 + ";; "
                 + "esac; "
                 + "done; "
                 + "printf 'END\\n'";
             AdbProcessResult result = RunAdb(
-                new[] { "-s", serial, "exec-out", "sh", "-c", script },
+                new[] { "-s", serial, "exec-out", script },
                 CancellationToken.None);
             if (result.ExitCode != 0)
             {
@@ -205,7 +205,7 @@ namespace Shmembee.Windows
             progress?.Report(new PhoneMediaTraversalProgress(0, 0, 1, 0));
 
             AdbProcessResult result = RunAdbStreamingLines(
-                new[] { "-s", serial, "exec-out", "sh", "-c", script },
+                new[] { "-s", serial, "exec-out", script },
                 line =>
                 {
                     if (string.Equals(line, MediaEndSentinel, StringComparison.Ordinal))
@@ -287,10 +287,10 @@ namespace Shmembee.Windows
                 "if [ -f " + targetArg + " ]; then "
                 + "sz=$(wc -c < " + targetArg + ") || exit 3; "
                 + "printf 'EXISTS\\n%s\\n' \"$sz\"; "
-                + "cat " + targetArg + "; "
+                + "cat < " + targetArg + "; "
                 + "else printf 'MISSING\\n'; fi";
             AdbProcessResult result = RunAdb(
-                new[] { "-s", serial, "exec-out", "sh", "-c", script },
+                new[] { "-s", serial, "exec-out", script },
                 CancellationToken.None);
             if (result.ExitCode != 0)
             {
@@ -359,7 +359,7 @@ namespace Shmembee.Windows
                 pushedTemp = true;
                 cancellationToken.ThrowIfCancellationRequested();
 
-                string moveCmd = "mv -f "
+                string moveCmd = "mv -f -- "
                     + EncodePosixUtf8Arg(remoteTempPath) + " "
                     + EncodePosixUtf8Arg(remoteTargetPath);
                 RunShellCommandExpectOk(
@@ -394,7 +394,7 @@ namespace Shmembee.Windows
             string remoteTarget = CombineAndroidPath(RemotePlaylistDirectory, backingName);
             RunShellCommandExpectOk(
                 serial,
-                "rm -f " + EncodePosixUtf8Arg(remoteTarget),
+                "rm -f -- " + EncodePosixUtf8Arg(remoteTarget),
                 "delete '" + backingName + "'",
                 cancellationToken);
         }
@@ -683,7 +683,7 @@ namespace Shmembee.Windows
         {
             string wrapped = shellCommand + " && printf '" + OkSentinel + "\\n'";
             AdbProcessResult result = RunAdb(
-                new[] { "-s", serial, "shell", "sh", "-c", wrapped },
+                new[] { "-s", serial, "shell", wrapped },
                 cancellationToken);
             string stdout = DecodeUtf8(result.StandardOutput);
             if (result.ExitCode != 0 || stdout.IndexOf(OkSentinel, StringComparison.Ordinal) < 0)
@@ -753,7 +753,7 @@ namespace Shmembee.Windows
             {
                 processRunner.Run(
                     adbPath,
-                    new[] { "-s", serial, "shell", "sh", "-c", "rm -f " + EncodePosixUtf8Arg(remotePath) },
+                    new[] { "-s", serial, "shell", "rm -f -- " + EncodePosixUtf8Arg(remotePath) },
                     TimeSpan.FromSeconds(10),
                     CancellationToken.None);
             }
