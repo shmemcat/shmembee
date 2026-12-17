@@ -184,22 +184,58 @@ namespace Shmembee.Core.Reconciliation
                 OccurrenceChoice choice = Membership == OccurrenceMembership.PhoneOnly
                     ? OccurrenceChoice.Phone
                     : OccurrenceChoice.MusicBee;
-                return IsChoiceBlocked(choice, out _)
-                    ? OccurrenceChoice.Exclude
-                    : choice;
+                if (!IsChoiceBlocked(choice, out _))
+                {
+                    return choice;
+                }
+
+                if (Membership == OccurrenceMembership.Both
+                    && choice == OccurrenceChoice.MusicBee
+                    && !IsChoiceBlocked(OccurrenceChoice.Phone, out _))
+                {
+                    return OccurrenceChoice.Phone;
+                }
+
+                return OccurrenceChoice.Exclude;
             }
         }
 
         public bool IsChoiceBlocked(OccurrenceChoice choice, out string? reason)
         {
+            if (choice == OccurrenceChoice.Include)
+            {
+                if (MusicBeeEntry != null && !IsEntryBlocked(MusicBeeEntry, out _))
+                {
+                    reason = null;
+                    return false;
+                }
+
+                if (PhoneEntry != null && !IsEntryBlocked(PhoneEntry, out _))
+                {
+                    reason = null;
+                    return false;
+                }
+
+                return IsEntryBlocked(MusicBeeEntry ?? PhoneEntry, out reason);
+            }
+
             PlaylistSideEntry? selected = choice == OccurrenceChoice.MusicBee
                 ? MusicBeeEntry
                 : choice == OccurrenceChoice.Phone
                     ? PhoneEntry
-                    : choice == OccurrenceChoice.Include
-                        ? MusicBeeEntry ?? PhoneEntry
-                        : null;
+                    : null;
             if (selected == null || choice == OccurrenceChoice.Exclude)
+            {
+                reason = null;
+                return false;
+            }
+
+            return IsEntryBlocked(selected, out reason);
+        }
+
+        internal static bool IsEntryBlocked(PlaylistSideEntry? selected, out string? reason)
+        {
+            if (selected == null)
             {
                 reason = null;
                 return false;
@@ -299,12 +335,7 @@ namespace Shmembee.Core.Reconciliation
             IReadOnlyList<string> leftOrder = left.Select(entry => entry.Key).ToList();
             IReadOnlyList<string> rightOrder = right.Select(entry => entry.Key).ToList();
             bool membershipEqual = keys.Count == left.Count && left.Count == right.Count;
-            bool phonePathEqual = occurrences.All(occurrence =>
-                occurrence.PhoneEntry == null
-                || occurrence.MusicBeeEntry == null
-                || PhonePathsEqual(
-                    occurrence.PhoneEntry.SourceValue,
-                    occurrence.MusicBeeEntry.ValueFor(PlaylistSide.Phone)));
+            bool phonePathEqual = occurrences.All(occurrence => !occurrence.HasPhonePathDifference);
             PlaylistDifferenceKind kind = !membershipEqual
                 ? PlaylistDifferenceKind.Membership
                 : !phonePathEqual
@@ -314,13 +345,6 @@ namespace Shmembee.Core.Reconciliation
                         : PlaylistDifferenceKind.OrderOnly;
             return new PlaylistDiff(kind, occurrences, leftOrder, rightOrder);
         }
-
-        private static bool PhonePathsEqual(string source, string? expected) =>
-            expected != null
-            && string.Equals(
-                TrackPathNormalizer.NormalizePhonePath(source),
-                TrackPathNormalizer.NormalizePhonePath(expected),
-                StringComparison.OrdinalIgnoreCase);
 
         private static List<IndexedEntry> Index(
             IEnumerable<PlaylistSideEntry> entries,

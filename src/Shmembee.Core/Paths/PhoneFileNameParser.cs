@@ -1,5 +1,4 @@
 using System;
-using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -8,14 +7,17 @@ namespace Shmembee.Core.Paths
     public static class PhoneFileNameParser
     {
         private static readonly Regex NumberedPrefix = new Regex(
-            @"^(?:(?<disc>\d+)-(?<track>\d+)|(?<track>\d+))(?:(?:\s+-\s+)|\s+)(?<title>.+)$",
-            RegexOptions.CultureInvariant);
+            @"^(?:(?<disc>\d{1,2})-(?<track>\d{1,3})|(?<track>\d{1,3}))(?:(?:\s+-\s+)|\s+)(?<title>.+)$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
         private static readonly Regex EmbeddedNumberedPrefix = new Regex(
-            @"^.+?-(?<track>\d+)\s+-\s+(?<title>.+)$",
-            RegexOptions.CultureInvariant);
+            @"^.+?-(?<track>\d{1,3})\s+-\s+(?<title>.+)$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
         private static readonly Regex MissingTrackNumberPrefix = new Regex(
-            @"^(?<disc>\d+)-\s+-\s+(?<title>.+)$",
-            RegexOptions.CultureInvariant);
+            @"^\d{1,2}-\s+-\s+(?<title>.+)$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex LeadingPlaceholderPrefix = new Regex(
+            @"^\s*(?:#\s*)?-\s*",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
 
         public static PhoneFileNameMetadata Parse(
             string fileName,
@@ -26,7 +28,7 @@ namespace Shmembee.Core.Paths
                 throw new ArgumentNullException(nameof(fileName));
             }
 
-            string title = Path.GetFileNameWithoutExtension(fileName)
+            string title = StripFileExtension(fileName)
                 .Normalize(NormalizationForm.FormC)
                 .Trim();
             Match match = NumberedPrefix.Match(title);
@@ -61,14 +63,10 @@ namespace Shmembee.Core.Paths
             }
             else
             {
-                title = Regex.Replace(
-                    title,
-                    @"^\s*(?:#\s*)?-\s*",
-                    string.Empty,
-                    RegexOptions.CultureInvariant);
+                title = LeadingPlaceholderPrefix.Replace(title, string.Empty);
             }
 
-            string artistPrefix = (artist ?? string.Empty).Trim();
+            string artistPrefix = (artist ?? string.Empty).Normalize(NormalizationForm.FormC).Trim();
             if (artistPrefix.Length > 0
                 && title.StartsWith(
                     artistPrefix + " - ",
@@ -81,13 +79,17 @@ namespace Shmembee.Core.Paths
                 int separator = title.IndexOf(
                     " - ",
                     StringComparison.Ordinal);
-                if (separator > 0
-                    && string.Equals(
-                        NormalizePrefix(title.Substring(0, separator)),
-                        NormalizePrefix(artistPrefix),
-                        StringComparison.Ordinal))
+                if (separator > 0)
                 {
-                    title = title.Substring(separator + 3);
+                    string normalizedArtist = NormalizePrefix(artistPrefix);
+                    if (normalizedArtist.Length > 0
+                        && string.Equals(
+                            NormalizePrefix(title.Substring(0, separator)),
+                            normalizedArtist,
+                            StringComparison.Ordinal))
+                    {
+                        title = title.Substring(separator + 3);
+                    }
                 }
             }
 
@@ -95,6 +97,14 @@ namespace Shmembee.Core.Paths
                 title.Normalize(NormalizationForm.FormC).Trim(),
                 discNumber,
                 trackNumber);
+        }
+
+        private static string StripFileExtension(string fileName)
+        {
+            int separator = Math.Max(fileName.LastIndexOf('/'), fileName.LastIndexOf('\\'));
+            string leaf = separator < 0 ? fileName : fileName.Substring(separator + 1);
+            int dot = leaf.LastIndexOf('.');
+            return dot <= 0 ? leaf : leaf.Substring(0, dot);
         }
 
         private static string NormalizePrefix(string value)

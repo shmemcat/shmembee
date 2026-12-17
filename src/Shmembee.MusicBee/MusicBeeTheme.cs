@@ -178,6 +178,7 @@ namespace MusicBeePlugin
         public void ApplyDarkTitleBar(Form form)
         {
             if (WindowBordersSkinned
+                || !IsDarkBackground
                 || Environment.OSVersion.Version.Major < 10
                 || !form.IsHandleCreated)
             {
@@ -198,6 +199,9 @@ namespace MusicBeePlugin
             }
         }
 
+        private bool IsDarkBackground =>
+            ((Background.R * 299) + (Background.G * 587) + (Background.B * 114)) / 1000 < 128;
+
         public void Dispose()
         {
             Font.Dispose();
@@ -205,7 +209,13 @@ namespace MusicBeePlugin
 
         private void ApplyRecursive(Control control)
         {
-            control.Font = Font;
+            if (control.Font == null
+                || (control.Font.Style == FontStyle.Regular
+                    && Math.Abs(control.Font.Size - Font.Size) < 0.01F))
+            {
+                control.Font = Font;
+            }
+
             control.ForeColor = Foreground;
             if (control is DataGridView grid)
             {

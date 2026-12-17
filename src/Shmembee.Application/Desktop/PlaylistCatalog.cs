@@ -178,15 +178,7 @@ namespace Shmembee.Application.Desktop
                 return string.Empty;
             }
 
-            string withoutExtension = GetLeafPlaylistName(value);
-            string extension = Path.GetExtension(withoutExtension);
-            if (string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase))
-            {
-                withoutExtension = withoutExtension.Substring(
-                    0,
-                    withoutExtension.Length - extension.Length);
-            }
+            string withoutExtension = StripPlaylistExtension(GetLeafPlaylistName(value));
 
             var result = new StringBuilder();
             bool pendingSpace = false;
@@ -236,11 +228,62 @@ namespace Shmembee.Application.Desktop
                     nameof(musicBeePlaylistName));
             }
 
-            string extension = Path.GetExtension(leafName);
+            string sanitized = SanitizeFileNameSegment(leafName);
+            if (sanitized.Length == 0)
+            {
+                throw new ArgumentException(
+                    "A MusicBee playlist leaf name is required.",
+                    nameof(musicBeePlaylistName));
+            }
+
+            string extension = GetExtensionSafe(sanitized);
             return string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase)
-                ? leafName
-                : leafName + ".m3u";
+                ? sanitized
+                : sanitized + ".m3u";
+        }
+
+        private static string StripPlaylistExtension(string value)
+        {
+            string extension = GetExtensionSafe(value);
+            if (string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase))
+            {
+                return value.Substring(0, value.Length - extension.Length);
+            }
+
+            return value;
+        }
+
+        private static string GetExtensionSafe(string value)
+        {
+            int dot = value.LastIndexOf('.');
+            return dot <= 0 || dot == value.Length - 1
+                ? string.Empty
+                : value.Substring(dot);
+        }
+
+        private static string SanitizeFileNameSegment(string value)
+        {
+            char[] invalid = Path.GetInvalidFileNameChars();
+            var builder = new StringBuilder(value.Length);
+            foreach (char character in value)
+            {
+                bool isInvalid = character == ':'
+                    || character == '*'
+                    || character == '?'
+                    || character == '"'
+                    || character == '<'
+                    || character == '>'
+                    || character == '|'
+                    || character == '/'
+                    || character == '\\'
+                    || char.IsControl(character)
+                    || Array.IndexOf(invalid, character) >= 0;
+                builder.Append(isInvalid ? '_' : character);
+            }
+
+            return builder.ToString().Trim().TrimEnd('.');
         }
 
         private IReadOnlyList<MusicPlaylist> ReadMusicBee(List<PlaylistCatalogRow> rows)
@@ -275,14 +318,14 @@ namespace Shmembee.Application.Desktop
             List<PhonePlaylistFile> phone,
             List<PlaylistCatalogRow> rows)
         {
-            var usedMusicBee = new HashSet<string>(StringComparer.Ordinal);
+            var usedMusicBee = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var usedPhone = new HashSet<string>(StringComparer.Ordinal);
             foreach (PlaylistPairingCorrection correction in
                 corrections ?? Enumerable.Empty<PlaylistPairingCorrection>())
             {
                 if (correction == null
-                    || !usedMusicBee.Add(correction.MusicBeePlaylistId)
-                    || !usedPhone.Add(correction.PhonePlaylistId))
+                    || usedMusicBee.Contains(correction.MusicBeePlaylistId)
+                    || usedPhone.Contains(correction.PhonePlaylistId))
                 {
                     continue;
                 }
@@ -291,7 +334,7 @@ namespace Shmembee.Application.Desktop
                     item => string.Equals(
                         item.Url,
                         correction.MusicBeePlaylistId,
-                        StringComparison.Ordinal));
+                        StringComparison.OrdinalIgnoreCase));
                 PhonePlaylistFile? phoneMatch = phone.FirstOrDefault(
                     item => string.Equals(
                         item.Id,
@@ -302,6 +345,8 @@ namespace Shmembee.Application.Desktop
                     continue;
                 }
 
+                usedMusicBee.Add(correction.MusicBeePlaylistId);
+                usedPhone.Add(correction.PhonePlaylistId);
                 rows.Add(Row(
                     PlaylistPairingStatus.Paired,
                     PlaylistPairingSource.ExplicitCorrection,

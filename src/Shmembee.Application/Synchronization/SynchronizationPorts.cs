@@ -93,11 +93,13 @@ namespace Shmembee.Application.Synchronization
         public PlaylistBackup(
             string backingName,
             string backupLocation,
-            bool existed)
+            bool existed,
+            string? checksum = null)
         {
             BackingName = backingName;
             BackupLocation = backupLocation;
             Existed = existed;
+            Checksum = checksum;
         }
 
         public string BackingName { get; }
@@ -105,5 +107,7 @@ namespace Shmembee.Application.Synchronization
         public string BackupLocation { get; }
 
         public bool Existed { get; }
+
+        public string? Checksum { get; }
     }
 }

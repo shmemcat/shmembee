@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using Shmembee.Application.Ports;
 
@@ -7,6 +8,16 @@ namespace MusicBeePlugin
 {
     internal sealed class MusicBeeLibraryReader : IMusicLibraryReader
     {
+        private static readonly Plugin.MetaDataType[] LibraryTagFields =
+        {
+            Plugin.MetaDataType.Artist,
+            Plugin.MetaDataType.TrackTitle,
+            Plugin.MetaDataType.AlbumArtist,
+            Plugin.MetaDataType.Album,
+            Plugin.MetaDataType.DiscNo,
+            Plugin.MetaDataType.TrackNo
+        };
+
         private readonly Plugin.MusicBeeApiInterface api;
 
         public MusicBeeLibraryReader(Plugin.MusicBeeApiInterface api)
@@ -18,22 +29,13 @@ namespace MusicBeePlugin
         {
             string[] files;
             if (api.Library_QueryFilesEx == null
-                || !api.Library_QueryFilesEx("domain=Library", out files))
+                || !api.Library_QueryFilesEx("domain=Library", out files)
+                || files == null)
             {
                 return Array.Empty<MusicLibraryTrack>();
             }
 
-            return files
-                .Select(file => new MusicLibraryTrack(
-                    file,
-                    GetTag(file, Plugin.MetaDataType.Artist),
-                    GetTag(file, Plugin.MetaDataType.TrackTitle),
-                    ParseDuration(GetProperty(file, Plugin.FilePropertyType.Duration)),
-                    GetTag(file, Plugin.MetaDataType.AlbumArtist),
-                    GetTag(file, Plugin.MetaDataType.Album),
-                    ParseNumber(GetTag(file, Plugin.MetaDataType.DiscNo)),
-                    ParseNumber(GetTag(file, Plugin.MetaDataType.TrackNo))))
-                .ToList();
+            return files.Select(ReadTrackCore).ToList();
         }
 
         public MusicLibraryTrack ReadTrack(string url)
@@ -45,15 +47,7 @@ namespace MusicBeePlugin
                     nameof(url));
             }
 
-            return new MusicLibraryTrack(
-                url,
-                GetTag(url, Plugin.MetaDataType.Artist),
-                GetTag(url, Plugin.MetaDataType.TrackTitle),
-                ParseDuration(GetProperty(url, Plugin.FilePropertyType.Duration)),
-                GetTag(url, Plugin.MetaDataType.AlbumArtist),
-                GetTag(url, Plugin.MetaDataType.Album),
-                ParseNumber(GetTag(url, Plugin.MetaDataType.DiscNo)),
-                ParseNumber(GetTag(url, Plugin.MetaDataType.TrackNo)));
+            return ReadTrackCore(url);
         }
 
         public IReadOnlyList<MusicPlaylist> ReadPlaylists()
@@ -70,9 +64,20 @@ namespace MusicBeePlugin
             while (!string.IsNullOrEmpty(
                 playlistUrl = api.Playlist_QueryGetNextPlaylist()))
             {
+                if (api.Playlist_GetType != null)
+                {
+                    Plugin.PlaylistFormat format = api.Playlist_GetType(playlistUrl);
+                    if (format == Plugin.PlaylistFormat.Auto
+                        || format == Plugin.PlaylistFormat.Radio)
+                    {
+                        continue;
+                    }
+                }
+
                 string[] files;
                 if (api.Playlist_QueryFilesEx == null
-                    || !api.Playlist_QueryFilesEx(playlistUrl, out files))
+                    || !api.Playlist_QueryFilesEx(playlistUrl, out files)
+                    || files == null)
                 {
                     files = Array.Empty<string>();
                 }
@@ -86,6 +91,47 @@ namespace MusicBeePlugin
             return playlists;
         }
 
+        private MusicLibraryTrack ReadTrackCore(string file)
+        {
+            string? artist;
+            string? title;
+            string? albumArtist;
+            string? album;
+            string? discNo;
+            string? trackNo;
+            if (api.Library_GetFileTags != null
+                && api.Library_GetFileTags(file, LibraryTagFields, out string[] results)
+                && results != null
+                && results.Length >= LibraryTagFields.Length)
+            {
+                artist = results[0];
+                title = results[1];
+                albumArtist = results[2];
+                album = results[3];
+                discNo = results[4];
+                trackNo = results[5];
+            }
+            else
+            {
+                artist = GetTag(file, Plugin.MetaDataType.Artist);
+                title = GetTag(file, Plugin.MetaDataType.TrackTitle);
+                albumArtist = GetTag(file, Plugin.MetaDataType.AlbumArtist);
+                album = GetTag(file, Plugin.MetaDataType.Album);
+                discNo = GetTag(file, Plugin.MetaDataType.DiscNo);
+                trackNo = GetTag(file, Plugin.MetaDataType.TrackNo);
+            }
+
+            return new MusicLibraryTrack(
+                file,
+                artist,
+                title,
+                ParseDuration(GetProperty(file, Plugin.FilePropertyType.Duration)),
+                albumArtist,
+                album,
+                ParseNumber(discNo),
+                ParseNumber(trackNo));
+        }
+
         private string? GetTag(string file, Plugin.MetaDataType type) =>
             api.Library_GetFileTag == null
                 ? null
@@ -96,10 +142,42 @@ namespace MusicBeePlugin
                 ? null
                 : api.Library_GetFileProperty(file, type);
 
-        private static int? ParseDuration(string? value)
+        internal static int? ParseDuration(string? value)
         {
-            int duration;
-            return int.TryParse(value, out duration) ? duration : (int?)null;
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return null;
+            }
+
+            string trimmed = value!.Trim();
+            if (int.TryParse(
+                trimmed,
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out int seconds))
+            {
+                return seconds >= 0 ? seconds : (int?)null;
+            }
+
+            string[] parts = trimmed.Split(':');
+            if (parts.Length == 2
+                && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int minutes)
+                && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int secs)
+                && minutes >= 0 && secs >= 0 && secs < 60)
+            {
+                return (minutes * 60) + secs;
+            }
+
+            if (parts.Length == 3
+                && int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int hours)
+                && int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int mins)
+                && int.TryParse(parts[2], NumberStyles.Integer, CultureInfo.InvariantCulture, out int s)
+                && hours >= 0 && mins >= 0 && mins < 60 && s >= 0 && s < 60)
+            {
+                return (hours * 3600) + (mins * 60) + s;
+            }
+
+            return null;
         }
 
         private static int? ParseNumber(string? value)
@@ -110,8 +188,13 @@ namespace MusicBeePlugin
             }
 
             string firstPart = value!.Split('/')[0].Trim();
-            int number;
-            return int.TryParse(firstPart, out number) ? number : (int?)null;
+            return int.TryParse(
+                firstPart,
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out int number)
+                ? number
+                : (int?)null;
         }
     }
 }

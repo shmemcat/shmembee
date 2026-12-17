@@ -6,7 +6,7 @@ namespace Shmembee.Core.Paths
 {
     public static class TrackPathNormalizer
     {
-        private const string AndroidStorageRoot = "/storage/emulated/0/";
+        private const string AndroidStorageRootNoLeadingSlash = "storage/emulated/0/";
         private static readonly char[] PathSeparators = { '/' };
 
         public static string NormalizePhonePath(string path)
@@ -19,17 +19,12 @@ namespace Shmembee.Core.Paths
             string normalized = path.Trim()
                 .Replace('\\', '/')
                 .Normalize(NormalizationForm.FormC);
-            while (normalized.StartsWith("./", StringComparison.Ordinal))
-            {
-                normalized = normalized.Substring(2);
-            }
-
-            if (normalized.StartsWith(AndroidStorageRoot, StringComparison.OrdinalIgnoreCase))
-            {
-                normalized = normalized.Substring(AndroidStorageRoot.Length);
-            }
-
             normalized = CollapseSegments(normalized);
+            if (normalized.StartsWith(AndroidStorageRootNoLeadingSlash, StringComparison.OrdinalIgnoreCase))
+            {
+                normalized = normalized.Substring(AndroidStorageRootNoLeadingSlash.Length);
+            }
+
             return normalized.TrimStart('/');
         }
 
@@ -43,9 +38,15 @@ namespace Shmembee.Core.Paths
             string normalized = path.Trim()
                 .Replace('/', '\\')
                 .Normalize(NormalizationForm.FormC);
+            bool isUnc = normalized.StartsWith("\\\\", StringComparison.Ordinal);
             while (normalized.Contains("\\\\"))
             {
                 normalized = normalized.Replace("\\\\", "\\");
+            }
+
+            if (isUnc)
+            {
+                normalized = "\\" + normalized;
             }
 
             return normalized.TrimEnd('\\').ToUpperInvariant();
@@ -53,6 +54,11 @@ namespace Shmembee.Core.Paths
 
         public static string GetFileNameKey(string path)
         {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return string.Empty;
+            }
+
             string normalized = path.Trim()
                 .Replace('\\', '/')
                 .Normalize(NormalizationForm.FormC);

@@ -25,10 +25,11 @@ namespace MusicBeePlugin
                     "MusicBee could not read playlist: " + playlistUrl);
             }
 
+            string[] safeFiles = files ?? Array.Empty<string>();
             return new PlaylistState(
                 exists: true,
-                PlaylistChecksum.Compute(files),
-                new ReadOnlyCollection<string>(files.ToList()));
+                PlaylistChecksum.Compute(safeFiles),
+                new ReadOnlyCollection<string>(safeFiles.ToList()));
         }
 
         public bool Replace(

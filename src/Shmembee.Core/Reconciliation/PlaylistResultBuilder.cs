@@ -105,9 +105,10 @@ namespace Shmembee.Core.Reconciliation
 
             if (!orderSide.HasValue)
             {
-                var combinedOrder = diff.MusicBeeOrder
+                List<string> combinedOrder = diff.MusicBeeOrder
                     .Concat(diff.PhoneOrder)
-                    .Distinct(StringComparer.Ordinal);
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
                 var matchingKeys = new HashSet<string>(
                     diff.Occurrences
                         .Where(item => item.Membership == OccurrenceMembership.Both)
@@ -130,12 +131,16 @@ namespace Shmembee.Core.Reconciliation
                 ? diff.PhoneOrder
                 : diff.MusicBeeOrder;
             List<string> resultKeys = sourceOrder.Where(selected.ContainsKey).ToList();
-            foreach (string key in alternateOrder.Where(selected.ContainsKey))
+            var resultSet = new HashSet<string>(resultKeys, StringComparer.Ordinal);
+            for (int sourceIndex = 0; sourceIndex < alternateOrder.Count; sourceIndex++)
             {
-                if (!resultKeys.Contains(key, StringComparer.Ordinal))
+                string key = alternateOrder[sourceIndex];
+                if (!selected.ContainsKey(key) || !resultSet.Add(key))
                 {
-                    InsertByNearestAnchor(resultKeys, alternateOrder, key);
+                    continue;
                 }
+
+                InsertByNearestAnchor(resultKeys, resultSet, alternateOrder, sourceIndex, key);
             }
 
             return new PlaylistBuildResult(resultKeys.Select(key => selected[key]), reasons);
@@ -152,6 +157,18 @@ namespace Shmembee.Core.Reconciliation
                 case OccurrenceChoice.Phone:
                     return occurrence.PhoneEntry;
                 case OccurrenceChoice.Include:
+                    if (occurrence.MusicBeeEntry != null
+                        && !PlaylistOccurrence.IsEntryBlocked(occurrence.MusicBeeEntry, out _))
+                    {
+                        return occurrence.MusicBeeEntry;
+                    }
+
+                    if (occurrence.PhoneEntry != null
+                        && !PlaylistOccurrence.IsEntryBlocked(occurrence.PhoneEntry, out _))
+                    {
+                        return occurrence.PhoneEntry;
+                    }
+
                     return occurrence.MusicBeeEntry ?? occurrence.PhoneEntry;
                 case OccurrenceChoice.Exclude:
                     return null;
@@ -162,64 +179,44 @@ namespace Shmembee.Core.Reconciliation
 
         private static void InsertByNearestAnchor(
             List<string> result,
+            HashSet<string> resultSet,
             IReadOnlyList<string> sourceOrder,
+            int sourceIndex,
             string key)
         {
-            int sourceIndex = sourceOrder.IndexOf(key);
-            for (int distance = 1; distance < sourceOrder.Count; distance++)
+            if (result.Count == 0)
+            {
+                result.Add(key);
+                return;
+            }
+
+            int maxDistance = Math.Max(sourceIndex, sourceOrder.Count - 1 - sourceIndex);
+            for (int distance = 1; distance <= maxDistance; distance++)
             {
                 int previousIndex = sourceIndex - distance;
-                int nextIndex = sourceIndex + distance;
-                int previousResult = previousIndex >= 0
-                    ? result.IndexOf(sourceOrder[previousIndex])
-                    : -1;
-                int nextResult = nextIndex < sourceOrder.Count
-                    ? result.IndexOf(sourceOrder[nextIndex])
-                    : -1;
-
-                if (previousResult >= 0)
+                if (previousIndex >= 0 && resultSet.Contains(sourceOrder[previousIndex]))
                 {
-                    result.Insert(previousResult + 1, key);
-                    return;
+                    int previousResult = result.IndexOf(sourceOrder[previousIndex]);
+                    if (previousResult >= 0)
+                    {
+                        result.Insert(previousResult + 1, key);
+                        return;
+                    }
                 }
 
-                if (nextResult >= 0)
+                int nextIndex = sourceIndex + distance;
+                if (nextIndex < sourceOrder.Count && resultSet.Contains(sourceOrder[nextIndex]))
                 {
-                    result.Insert(nextResult, key);
-                    return;
+                    int nextResult = result.IndexOf(sourceOrder[nextIndex]);
+                    if (nextResult >= 0)
+                    {
+                        result.Insert(nextResult, key);
+                        return;
+                    }
                 }
             }
 
             result.Add(key);
-        }
-    }
-
-    internal static class ReconciliationListExtensions
-    {
-        public static int IndexOf<T>(this IReadOnlyList<T> values, T value)
-        {
-            for (int index = 0; index < values.Count; index++)
-            {
-                if (EqualityComparer<T>.Default.Equals(values[index], value))
-                {
-                    return index;
-                }
-            }
-
-            return -1;
-        }
-
-        public static int IndexOf<T>(this IList<T> values, T value)
-        {
-            for (int index = 0; index < values.Count; index++)
-            {
-                if (EqualityComparer<T>.Default.Equals(values[index], value))
-                {
-                    return index;
-                }
-            }
-
-            return -1;
         }
     }
 }

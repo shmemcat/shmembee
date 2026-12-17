@@ -54,15 +54,20 @@ namespace Shmembee.Infrastructure.Playlists
             string operationDirectory = Path.Combine(
                 backupDirectory,
                 operationId.ToString("D"));
-            Directory.CreateDirectory(operationDirectory);
             string backupPath = Path.Combine(operationDirectory, backingName);
             if (!File.Exists(source))
             {
                 return new PlaylistBackup(backingName, backupPath, existed: false);
             }
 
+            PlaylistState existingState = Read(backingName);
+            Directory.CreateDirectory(operationDirectory);
             File.Copy(source, backupPath, overwrite: true);
-            return new PlaylistBackup(backingName, backupPath, existed: true);
+            return new PlaylistBackup(
+                backingName,
+                backupPath,
+                existed: true,
+                checksum: existingState.Checksum);
         }
 
         public void Replace(

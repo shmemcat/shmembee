@@ -286,6 +286,62 @@ public sealed class OfflineApplyTests : IDisposable
         Assert.Equal(0, writes);
     }
 
+    [Theory]
+    [InlineData("3:45", 225)]
+    [InlineData("03:05", 185)]
+    [InlineData("1:02:03", 3723)]
+    [InlineData("240", 240)]
+    [InlineData("invalid", null)]
+    [InlineData("", null)]
+    public void MusicBeeLibraryReaderParsesFormattedAndIntegerDurations(string raw, int? expected)
+    {
+        Assert.Equal(expected, MusicBeeLibraryReader.ParseDuration(raw));
+    }
+
+    [Fact]
+    public void MusicBeeLibraryReaderSkipsAutoAndRadioPlaylistsAndUsesBatchGetFileTags()
+    {
+        int batchCalls = 0;
+        int singleTagCalls = 0;
+        IEnumerator<string>? iterator = null;
+        var names = new[] { "Static", "AutoMix", "RadioList" };
+        var api = new Plugin.MusicBeeApiInterface
+        {
+            Playlist_QueryPlaylists = () => { iterator = names.AsEnumerable().GetEnumerator(); return true; },
+            Playlist_QueryGetNextPlaylist = () => iterator!.MoveNext() ? iterator.Current : string.Empty,
+            Playlist_GetName = url => url,
+            Playlist_GetType = url => url switch
+            {
+                "AutoMix" => Plugin.PlaylistFormat.Auto,
+                "RadioList" => Plugin.PlaylistFormat.Radio,
+                _ => Plugin.PlaylistFormat.M3u
+            },
+            Playlist_QueryFilesEx = (string _, out string[] files) => { files = null!; return true; },
+            Library_QueryFilesEx = (string _, out string[] files) => { files = [First]; return true; },
+            Library_GetFileTags = (string _, Plugin.MetaDataType[] fields, out string[] results) =>
+            {
+                batchCalls++;
+                results = ["Artist", "First", "Artist", "Album", "1", "2/10"];
+                return true;
+            },
+            Library_GetFileTag = (_, _) => { singleTagCalls++; return string.Empty; },
+            Library_GetFileProperty = (_, _) => "3:45"
+        };
+
+        var reader = new MusicBeeLibraryReader(api);
+        var playlistsRead = reader.ReadPlaylists();
+        var tracksRead = reader.ReadLibrary();
+
+        Assert.Equal("Static", Assert.Single(playlistsRead).Name);
+        Assert.Empty(playlistsRead[0].TrackUrls);
+        MusicLibraryTrack track = Assert.Single(tracksRead);
+        Assert.Equal(225, track.DurationSeconds);
+        Assert.Equal(1, track.DiscNumber);
+        Assert.Equal(2, track.TrackNumber);
+        Assert.Equal(1, batchCalls);
+        Assert.Equal(0, singleTagCalls);
+    }
+
     private PlaylistSyncController Controller(params string[] names)
     {
         Directory.CreateDirectory(root);

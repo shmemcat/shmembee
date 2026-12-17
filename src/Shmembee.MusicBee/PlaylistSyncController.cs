@@ -1038,16 +1038,23 @@ namespace MusicBeePlugin
                         playlist.Content);
                 }
             }
-            foreach (PlaylistCatalogRow catalog in catalogRows)
+            if (reloadPhoneSnapshot)
             {
-                if (catalog.MusicBeePlaylist != null && catalog.PhonePlaylist != null)
+                foreach (PlaylistCatalogRow catalog in catalogRows)
                 {
-                    history.ConfirmExport(
-                        catalog.MusicBeePlaylist.Url,
-                        catalog.PhonePlaylist.BackingName,
-                        catalog.RowId,
-                        StateFromPlaylist(catalog.MusicBeePlaylist),
-                        phoneStates[catalog.PhonePlaylist.BackingName]);
+                    if (catalog.MusicBeePlaylist != null
+                        && catalog.PhonePlaylist != null
+                        && phoneStates.TryGetValue(
+                            catalog.PhonePlaylist.BackingName,
+                            out PlaylistState? phoneState))
+                    {
+                        history.ConfirmExport(
+                            catalog.MusicBeePlaylist.Url,
+                            catalog.PhonePlaylist.BackingName,
+                            catalog.RowId,
+                            StateFromPlaylist(catalog.MusicBeePlaylist),
+                            phoneState);
+                    }
                 }
             }
             var rows = new List<HarnessPlaylistRow>();
@@ -2196,9 +2203,15 @@ namespace MusicBeePlugin
         private T InvokeOnMusicBeeThread<T>(Func<T> action)
         {
             Control? dispatcher = uiDispatcher;
-            if (dispatcher == null || dispatcher.IsDisposed)
+            if (dispatcher == null)
             {
                 return action();
+            }
+
+            if (dispatcher.IsDisposed || !dispatcher.IsHandleCreated)
+            {
+                throw new OperationCanceledException(
+                    "Shmembee window closed before MusicBee could be accessed safely.");
             }
 
             if (!dispatcher.InvokeRequired)
@@ -2206,7 +2219,20 @@ namespace MusicBeePlugin
                 return action();
             }
 
-            return (T)dispatcher.Invoke(action);
+            try
+            {
+                return (T)dispatcher.Invoke(action);
+            }
+            catch (ObjectDisposedException)
+            {
+                throw new OperationCanceledException(
+                    "Shmembee window closed before MusicBee could be accessed safely.");
+            }
+            catch (InvalidOperationException) when (dispatcher.IsDisposed)
+            {
+                throw new OperationCanceledException(
+                    "Shmembee window closed before MusicBee could be accessed safely.");
+            }
         }
 
         private sealed class DispatchedMusicBeePlaylistWriter : IMusicBeePlaylistWriter

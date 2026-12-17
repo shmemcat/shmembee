@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using Shmembee.Core.Paths;
 
 namespace Shmembee.Application.Synchronization
 {
@@ -45,10 +46,11 @@ namespace Shmembee.Application.Synchronization
             cancellationToken.ThrowIfCancellationRequested();
             PlaylistState currentMusicBee = musicBee.Read(plan.MusicBeePlaylistUrl);
             PlaylistState currentPhone = phone.Read(plan.PhoneBackingName);
-            if (!string.Equals(
-                currentMusicBee.Checksum,
-                plan.ExpectedMusicBeeChecksum,
-                StringComparison.Ordinal)
+            if (!currentMusicBee.Exists
+                || !string.Equals(
+                    currentMusicBee.Checksum,
+                    plan.ExpectedMusicBeeChecksum,
+                    StringComparison.Ordinal)
                 || currentPhone.Exists != plan.ExpectedPhoneExists
                 || !string.Equals(
                     currentPhone.Checksum,
@@ -118,7 +120,8 @@ namespace Shmembee.Application.Synchronization
                 PlaylistState verifiedPhone = generatedOutput.Read(plan.PhoneBackingName);
                 string expectedMusicBee = PlaylistChecksum.Compute(proposedMusicBee);
                 string expectedPhone = PlaylistChecksum.Compute(
-                    plan.Tracks.Select(track => track.PhonePath));
+                    plan.Tracks.Select(track =>
+                        TrackPathNormalizer.NormalizePhonePath(track.PhonePath)));
                 if (!string.Equals(
                     verifiedMusicBee.Checksum,
                     expectedMusicBee,
@@ -168,7 +171,8 @@ namespace Shmembee.Application.Synchronization
                 }
 
                 TryRecordFailure(plan, details);
-                if (exception is StaleDuringApplyException stale)
+                if (exception is StaleDuringApplyException stale
+                    && string.IsNullOrEmpty(rollbackError))
                 {
                     return SynchronizationApplyResult.Stale(
                         stale.MusicBeeChecksum,
@@ -192,6 +196,7 @@ namespace Shmembee.Application.Synchronization
                 throw new ArgumentNullException(nameof(phonePaths));
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             PlaylistState current = phone.Read(backingName);
             if (current.Exists
                 || !string.Equals(
@@ -208,7 +213,8 @@ namespace Shmembee.Application.Synchronization
             {
                 generatedOutput.Replace(backingName, phonePaths, cancellationToken);
                 PlaylistState verified = generatedOutput.Read(backingName);
-                string expected = PlaylistChecksum.Compute(phonePaths);
+                string expected = PlaylistChecksum.Compute(
+                    phonePaths.Select(TrackPathNormalizer.NormalizePhonePath));
                 if (!verified.Exists
                     || !string.Equals(verified.Checksum, expected, StringComparison.Ordinal))
                 {
@@ -263,7 +269,7 @@ namespace Shmembee.Application.Synchronization
                     exception,
                     () =>
                     {
-                        if (createdUrl != null && !musicBee.Delete(createdUrl))
+                        if (!string.IsNullOrWhiteSpace(createdUrl) && !musicBee.Delete(createdUrl!))
                         {
                             throw new InvalidOperationException(
                                 "MusicBee rejected creation rollback.");
@@ -277,6 +283,7 @@ namespace Shmembee.Application.Synchronization
             string expectedChecksum,
             CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             PlaylistState current = phone.Read(backingName);
             if (!current.Exists
                 || !string.Equals(current.Checksum, expectedChecksum, StringComparison.Ordinal))
@@ -310,6 +317,7 @@ namespace Shmembee.Application.Synchronization
             string expectedChecksum,
             CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             PlaylistState current = musicBee.Read(playlistUrl);
             if (!current.Exists
                 || !string.Equals(current.Checksum, expectedChecksum, StringComparison.Ordinal))
@@ -318,11 +326,14 @@ namespace Shmembee.Application.Synchronization
                     "The MusicBee playlist changed before deletion.");
             }
 
+            bool attemptedDelete = false;
             try
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                attemptedDelete = true;
                 if (!musicBee.Delete(playlistUrl))
                 {
+                    attemptedDelete = false;
                     throw new InvalidOperationException(
                         "MusicBee rejected playlist deletion.");
                 }
@@ -332,6 +343,13 @@ namespace Shmembee.Application.Synchronization
             }
             catch (Exception exception)
             {
+                if (!attemptedDelete)
+                {
+                    return exception is OperationCanceledException
+                        ? SynchronizationLifecycleResult.Cancelled(exception.Message)
+                        : SynchronizationLifecycleResult.Failed(exception.Message);
+                }
+
                 return LifecycleFailure(
                     exception,
                     () =>
@@ -421,11 +439,13 @@ namespace Shmembee.Application.Synchronization
                 {
                     generatedOutput.Restore(phoneBackup);
                     PlaylistState restoredPhone = generatedOutput.Read(plan.PhoneBackingName);
+                    string expectedRestoredChecksum =
+                        phoneBackup.Checksum ?? plan.ExpectedPhoneChecksum;
                     if (restoredPhone.Exists != phoneBackup.Existed
                         || (phoneBackup.Existed
                             && !string.Equals(
                                 restoredPhone.Checksum,
-                                plan.ExpectedPhoneChecksum,
+                                expectedRestoredChecksum,
                                 StringComparison.Ordinal)))
                     {
                         failures.Add("Phone rollback verification failed.");

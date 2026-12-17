@@ -78,6 +78,7 @@ namespace MusicBeePlugin
         private HarnessPlaylistRow? selectedPlaylistRow;
         private HarnessPreview? preview;
         private CancellationTokenSource? operation;
+        private bool updatingMembershipGrid;
         private bool busy;
 
         public ShmembeeForm(PlaylistSyncController controller)
@@ -1574,7 +1575,8 @@ namespace MusicBeePlugin
 
         private void MembershipGridCellValueChanged(object? sender, DataGridViewCellEventArgs e)
         {
-            if (e.RowIndex < 0
+            if (updatingMembershipGrid
+                || e.RowIndex < 0
                 || (membershipGrid.Columns[e.ColumnIndex].Name != "TakeMusicBee"
                     && membershipGrid.Columns[e.ColumnIndex].Name != "TakePhone")
                 || selectedPlaylistRow == null)
@@ -1596,17 +1598,31 @@ namespace MusicBeePlugin
             OccurrenceChoice choice = columnName == "TakeMusicBee"
                 ? OccurrenceChoice.MusicBee
                 : OccurrenceChoice.Phone;
-            if (selected)
+            updatingMembershipGrid = true;
+            try
             {
-                draft.SetChoice(occurrence.Key, choice);
-                string otherColumn = columnName == "TakeMusicBee"
-                    ? "TakePhone"
-                    : "TakeMusicBee";
-                membershipGrid.Rows[e.RowIndex].Cells[otherColumn].Value = false;
+                if (selected)
+                {
+                    if (occurrence.IsChoiceBlocked(choice, out _))
+                    {
+                        membershipGrid.Rows[e.RowIndex].Cells[columnName].Value = false;
+                        return;
+                    }
+
+                    draft.SetChoice(occurrence.Key, choice);
+                    string otherColumn = columnName == "TakeMusicBee"
+                        ? "TakePhone"
+                        : "TakeMusicBee";
+                    membershipGrid.Rows[e.RowIndex].Cells[otherColumn].Value = false;
+                }
+                else
+                {
+                    draft.SetChoice(occurrence.Key, OccurrenceChoice.Exclude);
+                }
             }
-            else
+            finally
             {
-                draft.SetChoice(occurrence.Key, OccurrenceChoice.Exclude);
+                updatingMembershipGrid = false;
             }
 
             draft.Action = PlaylistLandingAction.Custom;
@@ -1631,7 +1647,7 @@ namespace MusicBeePlugin
                 bool exists = side == PlaylistSide.MusicBee
                     ? occurrence.MusicBeeEntry != null
                     : occurrence.PhoneEntry != null;
-                if (!existingOnly || exists)
+                if ((!existingOnly || exists) && !occurrence.IsChoiceBlocked(choice, out _))
                 {
                     draft.SetChoice(occurrence.Key, choice);
                 }
@@ -1654,11 +1670,13 @@ namespace MusicBeePlugin
             PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
             foreach (PlaylistOccurrence occurrence in selectedPlaylistRow.Diff.Occurrences)
             {
-                if (occurrence.Membership == OccurrenceMembership.MusicBeeOnly)
+                if (occurrence.Membership == OccurrenceMembership.MusicBeeOnly
+                    && !occurrence.IsChoiceBlocked(OccurrenceChoice.MusicBee, out _))
                 {
                     draft.SetChoice(occurrence.Key, OccurrenceChoice.MusicBee);
                 }
-                else if (occurrence.Membership == OccurrenceMembership.PhoneOnly)
+                else if (occurrence.Membership == OccurrenceMembership.PhoneOnly
+                    && !occurrence.IsChoiceBlocked(OccurrenceChoice.Phone, out _))
                 {
                     draft.SetChoice(occurrence.Key, OccurrenceChoice.Phone);
                 }
@@ -2182,6 +2200,23 @@ namespace MusicBeePlugin
 
         private void OnFormClosing(object? sender, FormClosingEventArgs e)
         {
+            if (busy && e.CloseReason == CloseReason.UserClosing)
+            {
+                DialogResult answer = MessageBox.Show(
+                    this,
+                    "An operation is currently running. Cancel it and wait for it to stop before closing?",
+                    "Shmembee",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (answer == DialogResult.Yes)
+                {
+                    operation?.Cancel();
+                }
+
+                e.Cancel = true;
+                return;
+            }
+
             SaveReviewDrafts();
             lifetime.Cancel();
             operation?.Cancel();
