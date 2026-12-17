@@ -15,10 +15,13 @@ namespace Shmembee.Application.Synchronization
         bool Delete(string playlistUrl);
     }
 
-    public interface IPhonePlaylistWriter
+    public interface IPhonePlaylistReader
     {
         PlaylistState Read(string backingName);
+    }
 
+    public interface IPhonePlaylistWriter : IPhonePlaylistReader
+    {
         PlaylistBackup Backup(string backingName, Guid operationId);
 
         void Replace(

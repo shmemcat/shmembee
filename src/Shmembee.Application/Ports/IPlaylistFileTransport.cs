@@ -4,13 +4,9 @@ using System.Threading;
 
 namespace Shmembee.Application.Ports
 {
-    public interface IPlaylistFileTransport
+    public interface IPlaylistFileReader
     {
         byte[]? Read(string backingName);
-
-        void Replace(string backingName, byte[] content);
-
-        void Delete(string backingName);
     }
 
     public interface IPhonePlaylistCatalogReader
@@ -53,56 +49,6 @@ namespace Shmembee.Application.Ports
         public int FoldersCompleted { get; }
         public int FoldersPending { get; }
         public int MediaFilesFound { get; }
-    }
-
-    public interface IPhonePlaylistBackupTransport
-    {
-        PhonePlaylistBackupResult CreatePlaylistBackup();
-
-        void DeletePlaylistBackup(PhonePlaylistBackupHandle handle);
-    }
-
-    public sealed class PhonePlaylistBackupResult
-    {
-        public PhonePlaylistBackupResult(
-            PhonePlaylistBackupHandle handle,
-            int playlistCount)
-        {
-            if (playlistCount < 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(playlistCount));
-            }
-
-            Handle = handle ?? throw new ArgumentNullException(nameof(handle));
-            PlaylistCount = playlistCount;
-        }
-
-        public PhonePlaylistBackupHandle Handle { get; }
-
-        public int PlaylistCount { get; }
-    }
-
-    public sealed class PhonePlaylistBackupHandle
-    {
-        public PhonePlaylistBackupHandle(
-            string backupFolderName,
-            IReadOnlyList<string> copiedBackingNames)
-        {
-            if (string.IsNullOrWhiteSpace(backupFolderName))
-            {
-                throw new ArgumentException(
-                    "A backup folder name is required.",
-                    nameof(backupFolderName));
-            }
-
-            BackupFolderName = backupFolderName.Trim();
-            CopiedBackingNames = copiedBackingNames
-                ?? throw new ArgumentNullException(nameof(copiedBackingNames));
-        }
-
-        public string BackupFolderName { get; }
-
-        public IReadOnlyList<string> CopiedBackingNames { get; }
     }
 
     public sealed class PhonePlaylistContent
@@ -155,7 +101,7 @@ namespace Shmembee.Application.Ports
             Id = id.Trim();
             BackingName = backingName.Trim();
             DisplayName = string.IsNullOrWhiteSpace(displayName)
-                ? System.IO.Path.GetFileNameWithoutExtension(BackingName)
+                ? StripExtension(BackingName)
                 : displayName!.Trim();
             ByteCount = byteCount;
         }
@@ -167,5 +113,13 @@ namespace Shmembee.Application.Ports
         public string DisplayName { get; }
 
         public long? ByteCount { get; }
+
+        private static string StripExtension(string name)
+        {
+            int separator = Math.Max(name.LastIndexOf('/'), name.LastIndexOf('\\'));
+            string leaf = separator < 0 ? name : name.Substring(separator + 1);
+            int dot = leaf.LastIndexOf('.');
+            return dot <= 0 ? leaf : leaf.Substring(0, dot);
+        }
     }
 }

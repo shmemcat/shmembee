@@ -1,12 +1,13 @@
-#nullable disable
 #pragma warning disable CA1837 // Environment.ProcessId is unavailable on .NET Framework 4.8.
+#pragma warning disable CA1850 // SHA256.HashData is unavailable on .NET Framework 4.8.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 namespace Shmembee.Windows
 {
@@ -14,58 +15,97 @@ namespace Shmembee.Windows
     {
         private const long MaximumFileBytes = 10 * 1024 * 1024;
         private const int MaximumFiles = 5;
+        private const int MutexTimeoutMilliseconds = 1000;
+        private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
         private readonly string path;
-        private readonly string activityId;
-        private readonly string operationId;
-        private readonly object gate = new object();
+        private readonly string? activityId;
+        private readonly string? operationId;
+        private readonly string mutexName;
 
         public WpdDiagnosticJournal(
             string path,
-            string activityId,
-            string operationId)
+            string? activityId,
+            string? operationId)
         {
             this.path = path;
             this.activityId = activityId;
             this.operationId = operationId;
+            mutexName = BuildMutexName(path);
         }
 
         public string Path => path;
 
-        public static string ResolvePath(string diagnosticsPath)
+        public static string ResolvePath(string? diagnosticsPath)
         {
             string directory = string.IsNullOrWhiteSpace(diagnosticsPath)
                 ? System.IO.Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "Shmembee",
                     "diagnostics")
-                : diagnosticsPath;
+                : diagnosticsPath!;
             Directory.CreateDirectory(directory);
             return System.IO.Path.Combine(directory, "wpd-diagnostics.jsonl");
         }
 
-        public void Write(string source, string kind, IDictionary<string, string> data = null)
+        public void Write(string source, string kind, IDictionary<string, string>? data = null)
         {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return;
+            }
+
             try
             {
-                lock (gate)
+                using (var mutex = new Mutex(false, mutexName))
                 {
-                    Rotate();
-                    var item = new WpdDiagnosticEvent
+                    bool acquired = false;
+                    try
                     {
-                        TimestampUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
-                        Source = source,
-                        Kind = kind,
-                        ActivityId = activityId,
-                        OperationId = operationId,
-                        ProcessId = Process.GetCurrentProcess().Id,
-                        Data = data == null
-                            ? null
-                            : new Dictionary<string, string>(data)
-                    };
-                    File.AppendAllText(
-                        path,
-                        Serialize(item) + Environment.NewLine,
-                        new UTF8Encoding(false));
+                        try
+                        {
+                            acquired = mutex.WaitOne(MutexTimeoutMilliseconds);
+                        }
+                        catch (AbandonedMutexException)
+                        {
+                            acquired = true;
+                        }
+
+                        if (!acquired)
+                        {
+                            return;
+                        }
+
+                        string? directory = System.IO.Path.GetDirectoryName(path);
+                        if (!string.IsNullOrEmpty(directory))
+                        {
+                            Directory.CreateDirectory(directory);
+                        }
+
+                        Rotate();
+                        var item = new WpdDiagnosticEvent
+                        {
+                            TimestampUtc = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture),
+                            Source = source,
+                            Kind = kind,
+                            ActivityId = activityId,
+                            OperationId = operationId,
+                            ProcessId = Process.GetCurrentProcess().Id,
+                            Data = data == null
+                                ? null
+                                : new Dictionary<string, string>(data)
+                        };
+                        File.AppendAllText(
+                            path,
+                            Serialize(item) + Environment.NewLine,
+                            Utf8NoBom);
+                    }
+                    finally
+                    {
+                        if (acquired)
+                        {
+                            mutex.ReleaseMutex();
+                        }
+                    }
                 }
             }
             catch
@@ -74,16 +114,19 @@ namespace Shmembee.Windows
             }
         }
 
-        public static Dictionary<string, string> Data(params string[] pairs)
+        public static Dictionary<string, string> Data(params string?[] pairs)
         {
             var result = new Dictionary<string, string>(StringComparer.Ordinal);
             for (int index = 0; index + 1 < pairs.Length; index += 2)
             {
-                if (pairs[index + 1] != null)
+                string? key = pairs[index];
+                string? value = pairs[index + 1];
+                if (key != null && value != null)
                 {
-                    result[pairs[index]] = pairs[index + 1];
+                    result[key] = value;
                 }
             }
+
             return result;
         }
 
@@ -93,18 +136,20 @@ namespace Shmembee.Windows
         {
             int depth = 0;
             int? deepestCom = null;
-            for (Exception current = exception; current != null; current = current.InnerException)
+            for (Exception? current = exception; current != null; current = current.InnerException)
             {
                 string prefix = "exception." + depth.ToString(CultureInfo.InvariantCulture) + ".";
-                data[prefix + "type"] = current.GetType().FullName;
+                data[prefix + "type"] = current.GetType().FullName ?? current.GetType().Name;
                 data[prefix + "message"] = current.Message;
                 data[prefix + "stack"] = current.StackTrace ?? string.Empty;
                 if (current is System.Runtime.InteropServices.COMException)
                 {
                     deepestCom = current.HResult;
                 }
+
                 depth++;
             }
+
             if (deepestCom.HasValue)
             {
                 data["hresult.hex"] = "0x" + unchecked((uint)deepestCom.Value)
@@ -121,6 +166,7 @@ namespace Shmembee.Windows
             {
                 return;
             }
+
             for (int index = MaximumFiles - 1; index >= 1; index--)
             {
                 string destination = path + "." + index.ToString(CultureInfo.InvariantCulture);
@@ -131,10 +177,27 @@ namespace Shmembee.Windows
                 {
                     File.Delete(destination);
                 }
+
                 if (File.Exists(source))
                 {
                     File.Move(source, destination);
                 }
+            }
+        }
+
+        private static string BuildMutexName(string filePath)
+        {
+            string normalized = (filePath ?? string.Empty).Trim().ToUpperInvariant();
+            using (var sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Utf8NoBom.GetBytes(normalized));
+                var builder = new StringBuilder("Local\\Shmembee.WpdJournal.", 64);
+                for (int i = 0; i < 8; i++)
+                {
+                    builder.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+                }
+
+                return builder.ToString();
             }
         }
 
@@ -158,21 +221,33 @@ namespace Shmembee.Windows
                     Property(json, pair.Key, pair.Value, comma);
                     comma = true;
                 }
+
                 json.Append('}');
             }
+
             return json.Append('}').ToString();
         }
 
         private static void Property(
             StringBuilder json,
             string name,
-            string value,
+            string? value,
             bool comma)
         {
-            if (comma) json.Append(',');
+            if (comma)
+            {
+                json.Append(',');
+            }
+
             json.Append('"').Append(Escape(name)).Append("\":");
-            if (value == null) json.Append("null");
-            else json.Append('"').Append(Escape(value)).Append('"');
+            if (value == null)
+            {
+                json.Append("null");
+            }
+            else
+            {
+                json.Append('"').Append(Escape(value)).Append('"');
+            }
         }
 
         private static string Escape(string value)
@@ -195,22 +270,27 @@ namespace Shmembee.Windows
                             escaped.Append("\\u").Append(
                                 ((int)character).ToString("x4", CultureInfo.InvariantCulture));
                         }
-                        else escaped.Append(character);
+                        else
+                        {
+                            escaped.Append(character);
+                        }
+
                         break;
                 }
             }
+
             return escaped.ToString();
         }
     }
 
     internal sealed class WpdDiagnosticEvent
     {
-        public string TimestampUtc { get; set; }
-        public string Source { get; set; }
-        public string Kind { get; set; }
-        public string ActivityId { get; set; }
-        public string OperationId { get; set; }
+        public string? TimestampUtc { get; set; }
+        public string? Source { get; set; }
+        public string? Kind { get; set; }
+        public string? ActivityId { get; set; }
+        public string? OperationId { get; set; }
         public int ProcessId { get; set; }
-        public Dictionary<string, string> Data { get; set; }
+        public Dictionary<string, string>? Data { get; set; }
     }
 }

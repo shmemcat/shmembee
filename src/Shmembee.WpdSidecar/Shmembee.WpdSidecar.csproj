@@ -6,9 +6,14 @@
     <Platforms>x86</Platforms>
     <Prefer32Bit>true</Prefer32Bit>
     <AssemblyName>Shmembee.WpdSidecar</AssemblyName>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
     <NoWarn>$(NoWarn);CA1861</NoWarn>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Vanara.PInvoke.PortableDeviceApi" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="..\Shmembee.Windows\WpdProtocol.cs" Link="Shared\WpdProtocol.cs" />
+    <Compile Include="..\Shmembee.Windows\WpdDiagnosticJournal.cs" Link="Shared\WpdDiagnosticJournal.cs" />
   </ItemGroup>
 </Project>

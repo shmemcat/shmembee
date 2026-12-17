@@ -21,6 +21,7 @@
     <Compile Include="../../src/Shmembee.MusicBee/MusicBeeInterface.cs" Link="Host/MusicBeeInterface.cs" />
     <Compile Include="../../src/Shmembee.MusicBee/MusicBeeLibraryReader.cs" Link="Host/MusicBeeLibraryReader.cs" />
     <Compile Include="../../src/Shmembee.MusicBee/MusicBeePlaylistWriter.cs" Link="Host/MusicBeePlaylistWriter.cs" />
+    <Compile Include="../../src/Shmembee.Windows/WpdProtocol.cs" Link="Host/WpdProtocol.cs" />
     <Compile Include="../../src/Shmembee.Windows/WpdSidecarPlaylistTransport.cs" Link="Host/WpdSidecarPlaylistTransport.cs" />
     <Compile Include="../../src/Shmembee.Windows/WpdDiagnosticJournal.cs" Link="Host/WpdDiagnosticJournal.cs" />
   </ItemGroup>

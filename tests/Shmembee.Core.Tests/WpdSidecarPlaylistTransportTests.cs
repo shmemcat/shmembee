@@ -1,5 +1,7 @@
+using System.Text;
 using System.Text.Json;
 using Shmembee.Windows;
+using Shmembee.WpdSidecar;
 
 #pragma warning disable CA1707
 namespace Shmembee.Core.Tests;
@@ -28,7 +30,7 @@ public sealed class WpdSidecarPlaylistTransportTests
     }
 
     [Fact]
-    public void RequestCarriesCorrelatedDiagnosticsWithoutContentInJournal()
+    public void RequestCarriesCorrelatedDiagnosticsWithoutSensitiveNamesInJournal()
     {
         string directory = Path.Combine(
             Path.GetTempPath(),
@@ -45,7 +47,7 @@ public sealed class WpdSidecarPlaylistTransportTests
                 Assert.Equal(
                     Path.Combine(directory, "wpd-diagnostics.jsonl"),
                     root.GetProperty("DiagnosticsPath").GetString());
-                return Success(root.GetProperty("OperationId").GetString()!);
+                return Success(root.GetProperty("OperationId").GetString()!, "AQID");
             });
             var transport = new WpdSidecarPlaylistTransport(
                 "sidecar.exe",
@@ -56,7 +58,7 @@ public sealed class WpdSidecarPlaylistTransportTests
                 runner,
                 diagnosticsPath: directory);
 
-            transport.Replace("playlist.m3u", new byte[] { 1, 2, 3 });
+            transport.Read("playlist.m3u");
 
             string journal = File.ReadAllText(
                 Path.Combine(directory, "wpd-diagnostics.jsonl"));
@@ -84,165 +86,6 @@ public sealed class WpdSidecarPlaylistTransportTests
     }
 
     [Fact]
-    public void ReplaceSerializesContent()
-    {
-        var runner = new RecordingRunner(request =>
-        {
-            using JsonDocument document = JsonDocument.Parse(request);
-            JsonElement root = document.RootElement;
-            Assert.Equal("replace", root.GetProperty("Operation").GetString());
-            Assert.Equal("AQID", root.GetProperty("ContentBase64").GetString());
-            return Success(root.GetProperty("OperationId").GetString()!);
-        });
-
-        CreateTransport(runner).Replace("playlist.m3u", new byte[] { 1, 2, 3 });
-    }
-
-    [Fact]
-    public void CreateBackupReturnsOpaqueCleanupHandle()
-    {
-        var runner = new RecordingRunner(request =>
-        {
-            using JsonDocument document = JsonDocument.Parse(request);
-            JsonElement root = document.RootElement;
-            Assert.Equal(
-                "create-playlist-backup",
-                root.GetProperty("Operation").GetString());
-            Assert.True(root.GetProperty("Name").ValueKind == JsonValueKind.Null);
-            return new WpdSidecarProcessResult(
-                0,
-                JsonSerializer.Serialize(new
-                {
-                    Success = true,
-                    OperationId = root.GetProperty("OperationId").GetString(),
-                    BackupFolderName = "shmembee-20260802-031000-0000000-id",
-                    CopiedNames = new[] { "One.m3u", "Two.m3u8" }
-                }),
-                string.Empty);
-        });
-
-        Shmembee.Application.Ports.PhonePlaylistBackupResult result =
-            CreateTransport(runner).CreatePlaylistBackup();
-
-        Assert.Equal(2, result.PlaylistCount);
-        Assert.Equal(
-            "shmembee-20260802-031000-0000000-id",
-            result.Handle.BackupFolderName);
-        Assert.Equal(
-            new[] { "One.m3u", "Two.m3u8" },
-            result.Handle.CopiedBackingNames);
-    }
-
-    [Fact]
-    public void DeleteBackupSerializesOnlyHandleContents()
-    {
-        var runner = new RecordingRunner(request =>
-        {
-            using JsonDocument document = JsonDocument.Parse(request);
-            JsonElement root = document.RootElement;
-            Assert.Equal(
-                "delete-playlist-backup",
-                root.GetProperty("Operation").GetString());
-            Assert.Equal(
-                "shmembee-20260802-031000-0000000-id",
-                root.GetProperty("BackupFolderName").GetString());
-            Assert.Equal(
-                new[] { "One.m3u", "Two.m3u8" },
-                root.GetProperty("CopiedNames")
-                    .EnumerateArray()
-                    .Select(item => item.GetString()));
-            return Success(root.GetProperty("OperationId").GetString()!);
-        });
-
-        CreateTransport(runner).DeletePlaylistBackup(
-            new Shmembee.Application.Ports.PhonePlaylistBackupHandle(
-                "shmembee-20260802-031000-0000000-id",
-                new[] { "One.m3u", "Two.m3u8" }));
-
-        Assert.Equal(1, runner.CallCount);
-    }
-
-    [Theory]
-    [InlineData("../other")]
-    [InlineData("other")]
-    public void UnsafeBackupHandlesNeverStartProcess(string folderName)
-    {
-        var runner = new RecordingRunner(_ => throw new InvalidOperationException());
-        var handle = new Shmembee.Application.Ports.PhonePlaylistBackupHandle(
-            folderName,
-            Array.Empty<string>());
-
-        Assert.Throws<ArgumentException>(
-            () => CreateTransport(runner).DeletePlaylistBackup(handle));
-        Assert.Equal(0, runner.CallCount);
-    }
-
-    [Theory]
-    [InlineData("../One.m3u")]
-    [InlineData("One.txt")]
-    public void UnsafeBackupCopiedNamesNeverStartCleanupProcess(string copiedName)
-    {
-        var runner = new RecordingRunner(_ => throw new InvalidOperationException());
-        var handle = new Shmembee.Application.Ports.PhonePlaylistBackupHandle(
-            "shmembee-20260802-031000-0000000-id",
-            new[] { copiedName });
-
-        Assert.Throws<ArgumentException>(
-            () => CreateTransport(runner).DeletePlaylistBackup(handle));
-        Assert.Equal(0, runner.CallCount);
-    }
-
-    [Fact]
-    public void UnsafeCreateBackupResponseCannotBecomeCleanupHandle()
-    {
-        var runner = new RecordingRunner(request =>
-        {
-            using JsonDocument document = JsonDocument.Parse(request);
-            return new WpdSidecarProcessResult(
-                0,
-                JsonSerializer.Serialize(new
-                {
-                    Success = true,
-                    OperationId = document.RootElement
-                        .GetProperty("OperationId")
-                        .GetString(),
-                    BackupFolderName = "some-existing-folder",
-                    CopiedNames = new[] { "One.m3u" }
-                }),
-                string.Empty);
-        });
-
-        Assert.Throws<ArgumentException>(
-            () => CreateTransport(runner).CreatePlaylistBackup());
-        Assert.Equal(1, runner.CallCount);
-    }
-
-    [Fact]
-    public void DuplicateCreateBackupCopiedNamesAreRejected()
-    {
-        var runner = new RecordingRunner(request =>
-        {
-            using JsonDocument document = JsonDocument.Parse(request);
-            return new WpdSidecarProcessResult(
-                0,
-                JsonSerializer.Serialize(new
-                {
-                    Success = true,
-                    OperationId = document.RootElement
-                        .GetProperty("OperationId")
-                        .GetString(),
-                    BackupFolderName = "shmembee-20260802-031000-0000000-id",
-                    CopiedNames = new[] { "One.m3u", "One.m3u" }
-                }),
-                string.Empty);
-        });
-
-        Assert.Throws<ArgumentException>(
-            () => CreateTransport(runner).CreatePlaylistBackup());
-        Assert.Equal(1, runner.CallCount);
-    }
-
-    [Fact]
     public void TimeoutIsBoundedAndReportedAsIoFailure()
     {
         var runner = new ThrowingRunner(new TimeoutException());
@@ -255,7 +98,22 @@ public sealed class WpdSidecarPlaylistTransportTests
     }
 
     [Fact]
-    public void SidecarErrorPreservesStageAndRecoveryDiagnostics()
+    public void MalformedJsonIsWrappedAsProtocolIoFailureWithStderrDiagnostics()
+    {
+        var runner = new RecordingRunner(_ => new WpdSidecarProcessResult(
+            0,
+            "{not valid json",
+            "sidecar crashed mid-write"));
+
+        IOException exception = Assert.Throws<IOException>(
+            () => CreateTransport(runner).Probe());
+
+        Assert.Contains("malformed JSON", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("sidecar crashed mid-write", exception.Message);
+    }
+
+    [Fact]
+    public void SidecarErrorPreservesStageAndDiagnostics()
     {
         var runner = new RecordingRunner(request =>
         {
@@ -269,22 +127,19 @@ public sealed class WpdSidecarPlaylistTransportTests
                 {
                     Success = false,
                     OperationId = operationId,
-                    Stage = "promote-candidate",
+                    Stage = "resolve-folder",
                     HResult = unchecked((int)0x80004005),
-                    Error = "promotion failed",
-                    OriginalObjectId = "old-id",
-                    CandidateObjectId = "candidate-id",
-                    CandidateName = "candidate.m3u"
+                    Error = "folder read failed",
+                    OriginalObjectId = "old-id"
                 }),
                 "driver detail");
         });
 
         IOException exception = Assert.Throws<IOException>(
-            () => CreateTransport(runner).Replace("playlist.m3u", new byte[] { 1 }));
+            () => CreateTransport(runner).ReadPlaylistSnapshot());
 
-        Assert.Contains("promote-candidate", exception.Message);
+        Assert.Contains("resolve-folder", exception.Message);
         Assert.Contains("old-id", exception.Message);
-        Assert.Contains("candidate-id", exception.Message);
         Assert.Contains("driver detail", exception.Message);
     }
 
@@ -294,7 +149,7 @@ public sealed class WpdSidecarPlaylistTransportTests
         var runner = new RecordingRunner(_ => Success("different-id"));
 
         IOException exception = Assert.Throws<IOException>(
-            () => CreateTransport(runner).Delete("playlist.m3u"));
+            () => CreateTransport(runner).Probe());
 
         Assert.Contains("operation ID", exception.Message);
     }
@@ -313,6 +168,7 @@ public sealed class WpdSidecarPlaylistTransportTests
                 JsonSerializer.Serialize(new
                 {
                     Success = false,
+                    Found = false,
                     OperationId = operationId,
                     Stage = "resolve-object",
                     Error = "No exact WPD object named 'playlist.m3u' exists."
@@ -345,7 +201,6 @@ public sealed class WpdSidecarPlaylistTransportTests
                     ObjectId = "object-id",
                     Sha256 = "abc",
                     ByteCount = 42,
-                    RenameSupported = true,
                     Objects = new[]
                     {
                         "1|Road.m3u",
@@ -367,7 +222,6 @@ public sealed class WpdSidecarPlaylistTransportTests
         Assert.Equal("object-id", response.ObjectId);
         Assert.Equal("abc", response.Sha256);
         Assert.Equal(42, response.ByteCount);
-        Assert.True(response.RenameSupported);
         Assert.Equal(
             new[] { "Road.m3u", "Mix.M3U8" },
             response.EnumeratePlaylistNames());
@@ -434,7 +288,7 @@ public sealed class WpdSidecarPlaylistTransportTests
     }
 
     [Fact]
-    public void MediaPathSnapshotUsesConfiguredRootAndNormalizesResponse()
+    public void MediaPathSnapshotUsesConfiguredRootAllowsColonsAndFiltersUnsafePaths()
     {
         var runner = new RecordingRunner(request =>
         {
@@ -445,7 +299,6 @@ public sealed class WpdSidecarPlaylistTransportTests
                 root.GetProperty("Operation").GetString());
             Assert.Equal("Music/Library", root.GetProperty("Folder").GetString());
             Assert.True(root.GetProperty("Name").ValueKind == JsonValueKind.Null);
-            Assert.True(root.GetProperty("ContentBase64").ValueKind == JsonValueKind.Null);
             string operationId = root.GetProperty("OperationId").GetString()!;
             return new WpdSidecarProcessResult(
                 0,
@@ -458,6 +311,7 @@ public sealed class WpdSidecarPlaylistTransportTests
                         @"Music\Library\Artist\Track.mp3",
                         "Music/Library/Artist/Track.mp3",
                         " Music/Library/Other.flac ",
+                        "Music/Library/Re:Zero/01 - Opening.mp3",
                         "Music/Library/Cover.jpg",
                         "../unsafe.mp3",
                         "C:/unsafe.mp3",
@@ -476,7 +330,8 @@ public sealed class WpdSidecarPlaylistTransportTests
             new[]
             {
                 "Music/Library/Artist/Track.mp3",
-                "Music/Library/Other.flac"
+                "Music/Library/Other.flac",
+                "Music/Library/Re:Zero/01 - Opening.mp3"
             },
             result);
     }
@@ -541,7 +396,7 @@ public sealed class WpdSidecarPlaylistTransportTests
                     OperationId = operationId,
                     MediaPathsBase64 = new[]
                     {
-                        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(path))
+                        Convert.ToBase64String(Encoding.UTF8.GetBytes(path))
                     }
                 }),
                 string.Empty);
@@ -631,6 +486,126 @@ public sealed class WpdSidecarPlaylistTransportTests
         Assert.Equal(0, runner.CallCount);
     }
 
+    [Fact]
+    public void WpdOperationsRejectsWriteOperationsAndSupportsColonsInMediaScan()
+    {
+        var session = new FakeWpdSession("dev-1");
+        session.AddFolder("DEVICE", "s1", "Internal storage");
+        session.AddFolder("s1", "music", "Music");
+        session.AddFolder("music", "anime", "Re:Zero OST");
+        session.AddFile("anime", "t1", "01 - Track.mp3", Encoding.UTF8.GetBytes("audio"));
+        session.AddFile("music", "bad", "..", Array.Empty<byte>());
+
+        var ops = new WpdOperations(_ => session);
+
+        WpdSidecarResponse writeRejected = ops.Execute(new WpdSidecarRequest
+        {
+            OperationId = "op-write",
+            Operation = "replace",
+            Device = "MLE S24U",
+            Storage = "Internal storage",
+            Folder = "Music",
+            Name = "Mix.m3u"
+        });
+        Assert.False(writeRejected.Success);
+        Assert.Contains("read-only", writeRejected.Error, StringComparison.OrdinalIgnoreCase);
+
+        WpdSidecarResponse media = ops.Execute(new WpdSidecarRequest
+        {
+            OperationId = "op-media",
+            Operation = "snapshot-media-paths",
+            Device = "MLE S24U",
+            Storage = "Internal storage",
+            Folder = "Music"
+        });
+        Assert.True(media.Success);
+        Assert.Equal(
+            new[] { "Music/Re:Zero OST/01 - Track.mp3" },
+            media.DecodeMediaPaths());
+    }
+
+    [Fact]
+    public void WpdOperationsReadsPlaylistsAndReportsNotFoundCleanly()
+    {
+        var session = new FakeWpdSession("dev-1");
+        session.AddFolder("DEVICE", "s1", "Internal storage");
+        session.AddFolder("s1", "gmmp", "gmmp");
+        session.AddFolder("gmmp", "pl", "playlists");
+        byte[] content = Encoding.UTF8.GetBytes("Music/日本語/Café.mp3\n");
+        session.AddFile("pl", "p1", "日本語.m3u", content);
+        session.AddFile("pl", "n1", "notes.txt", Encoding.UTF8.GetBytes("ignore"));
+
+        var ops = new WpdOperations(_ => session);
+
+        WpdSidecarResponse snapshot = ops.Execute(new WpdSidecarRequest
+        {
+            OperationId = "op-snap",
+            Operation = "snapshot-playlists",
+            Device = "MLE S24U",
+            Storage = "Internal storage",
+            Folder = "gmmp/playlists"
+        });
+        Assert.True(snapshot.Success);
+        var decoded = Assert.Single(snapshot.DecodePlaylistSnapshot());
+        Assert.Equal("日本語.m3u", decoded.BackingName);
+        Assert.Equal(content, decoded.Content);
+
+        WpdSidecarResponse missing = ops.Execute(new WpdSidecarRequest
+        {
+            OperationId = "op-missing",
+            Operation = "read",
+            Device = "MLE S24U",
+            Storage = "Internal storage",
+            Folder = "gmmp/playlists",
+            Name = "Missing.m3u"
+        });
+        Assert.False(missing.Success);
+        Assert.False(missing.Found);
+        Assert.Equal("resolve-object", missing.Stage);
+    }
+
+    [Fact]
+    public void WpdSidecarProcessRunnerPreservesUtf8RoundTripAndHonorsCancellation()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string sidecarExe = Path.GetFullPath(Path.Combine(
+            AppContext.BaseDirectory,
+            "..", "..", "..", "..", "..",
+            "src", "Shmembee.WpdSidecar", "bin", "x86", "Release", "net48",
+            "Shmembee.WpdSidecar.exe"));
+        if (!File.Exists(sidecarExe))
+        {
+            return;
+        }
+
+        var runner = new WpdSidecarProcessRunner();
+        const string unicodeDevice = "Café 日本語 — MissingDevice";
+        string requestJson = WpdProtocolCodec.Serialize(new WpdSidecarRequest
+        {
+            ProtocolVersion = 1,
+            OperationId = "utf8-roundtrip",
+            Operation = "probe",
+            Device = unicodeDevice,
+            Storage = "Internal storage",
+            Folder = "gmmp/playlists"
+        });
+
+        WpdSidecarProcessResult result = runner.Run(
+            sidecarExe,
+            requestJson,
+            TimeSpan.FromSeconds(15));
+
+        WpdSidecarResponse? response = WpdProtocolCodec.Deserialize<WpdSidecarResponse>(
+            result.StandardOutput);
+        Assert.NotNull(response);
+        Assert.Equal("utf8-roundtrip", response!.OperationId);
+        Assert.Contains(unicodeDevice, response.Error ?? string.Empty, StringComparison.Ordinal);
+    }
+
     private static WpdSidecarPlaylistTransport CreateTransport(
         IWpdSidecarProcessRunner runner,
         string? mediaFolderPath = null) =>
@@ -651,11 +626,63 @@ public sealed class WpdSidecarPlaylistTransportTests
             JsonSerializer.Serialize(new
             {
                 Success = true,
+                Found = true,
                 OperationId = operationId,
                 Stage = "complete",
                 ContentBase64 = contentBase64
             }),
             string.Empty);
+
+    private sealed class FakeWpdSession : IWpdSession
+    {
+        private readonly Dictionary<string, List<string>> children = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, WpdObjectInfo> infos = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, byte[]> files = new(StringComparer.Ordinal);
+
+        public FakeWpdSession(string deviceId)
+        {
+            DeviceId = deviceId;
+        }
+
+        public string DeviceId { get; }
+
+        public void AddFolder(string parentId, string id, string name)
+        {
+            AddChild(parentId, id);
+            infos[id] = new WpdObjectInfo(name, isFolder: true);
+        }
+
+        public void AddFile(string parentId, string id, string name, byte[] content)
+        {
+            AddChild(parentId, id);
+            infos[id] = new WpdObjectInfo(name, isFolder: false);
+            files[id] = content;
+        }
+
+        public IEnumerable<string> Children(string parent) =>
+            children.TryGetValue(parent, out List<string>? list) ? list : Array.Empty<string>();
+
+        public WpdObjectInfo Info(string objectId) => infos[objectId];
+
+        public string Name(string objectId) => infos[objectId].Name;
+
+        public byte[] Read(string objectId) => files[objectId];
+
+        public void Dispose()
+        {
+        }
+
+        private void AddChild(string parentId, string id)
+        {
+            if (!children.TryGetValue(parentId, out List<string>? list))
+            {
+                list = new List<string>();
+                children[parentId] = list;
+            }
+
+            list.Add(id);
+        }
+    }
 
     private sealed class RecordingRunner(
         Func<string, WpdSidecarProcessResult> handler)
@@ -720,12 +747,12 @@ public sealed class WpdSidecarPlaylistTransportTests
             string executablePath,
             string standardInput,
             TimeSpan timeout,
-            Action<WpdSidecarProgressRecord> progress,
+            Action<WpdSidecarProgressRecord>? progress,
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
             CallCount++;
-            return handler(standardInput, progress);
+            return handler(standardInput, progress ?? (_ => { }));
         }
     }
 

@@ -26,8 +26,6 @@ public sealed class PhoneSnapshotAndExportHistoryTests : IDisposable
         snapshot.ReadPlaylistSnapshot()[0].Content[0] = 0;
         Assert.Equal(original, snapshot.Read("ROAD.M3U"));
         Assert.Null(snapshot.Read("Missing.m3u"));
-        Assert.Throws<NotSupportedException>(() => snapshot.Replace("Road.m3u", []));
-        Assert.Throws<NotSupportedException>(() => snapshot.Delete("Road.m3u"));
         Assert.Equal(2, source.Reads);
     }
 

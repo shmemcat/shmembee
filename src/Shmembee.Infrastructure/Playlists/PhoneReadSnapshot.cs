@@ -7,11 +7,10 @@ using Shmembee.Application.Ports;
 namespace Shmembee.Infrastructure.Playlists
 {
     // Device access is explicit. All ordinary reads use the last complete snapshot.
-    public sealed class PhoneReadSnapshot : IPlaylistFileTransport,
+    public sealed class PhoneReadSnapshot : IPlaylistFileReader,
         IPhonePlaylistSnapshotReader, IPhonePlaylistCatalogReader, IPhoneMediaPathReader
     {
-        private IReadOnlyList<PhonePlaylistContent>? playlists;
-        private IReadOnlyList<string>? mediaPaths;
+        private SnapshotData? current;
 
         public void Capture(
             IPhonePlaylistSnapshotReader playlistReader,
@@ -19,47 +18,98 @@ namespace Shmembee.Infrastructure.Playlists
             CancellationToken cancellationToken,
             IProgress<PhoneMediaTraversalProgress>? progress = null)
         {
+            if (playlistReader == null)
+            {
+                throw new ArgumentNullException(nameof(playlistReader));
+            }
+
+            if (mediaReader == null)
+            {
+                throw new ArgumentNullException(nameof(mediaReader));
+            }
+
             Invalidate();
-            var paths = mediaReader.ReadMediaPaths(cancellationToken, progress).ToList().AsReadOnly();
+            IReadOnlyList<string> paths = mediaReader
+                .ReadMediaPaths(cancellationToken, progress)
+                .ToList()
+                .AsReadOnly();
             cancellationToken.ThrowIfCancellationRequested();
-            var files = playlistReader.ReadPlaylistSnapshot().Select(Clone).ToList().AsReadOnly();
+            IReadOnlyList<PhonePlaylistContent> files = playlistReader
+                .ReadPlaylistSnapshot()
+                .Select(Clone)
+                .ToList()
+                .AsReadOnly();
             cancellationToken.ThrowIfCancellationRequested();
             // Reject ambiguous names before making the snapshot available.
-            _ = files.ToDictionary(file => file.BackingName, StringComparer.OrdinalIgnoreCase);
-            playlists = files;
-            mediaPaths = paths;
+            Dictionary<string, PhonePlaylistContent> byName = files.ToDictionary(
+                file => file.BackingName,
+                StringComparer.OrdinalIgnoreCase);
+            Interlocked.Exchange(ref current, new SnapshotData(files, byName, paths));
         }
 
         public void Invalidate()
         {
-            playlists = null;
-            mediaPaths = null;
+            Interlocked.Exchange(ref current, null);
         }
 
-        public byte[]? Read(string backingName) =>
-            (byte[]?)RequirePlaylists().SingleOrDefault(file => string.Equals(
-                file.BackingName, backingName, StringComparison.OrdinalIgnoreCase))?.Content.Clone();
+        public byte[]? Read(string backingName)
+        {
+            SnapshotData snapshot = RequireSnapshot();
+            return snapshot.PlaylistsByName.TryGetValue(
+                backingName,
+                out PhonePlaylistContent? file)
+                ? (byte[])file.Content.Clone()
+                : null;
+        }
 
         public IReadOnlyList<PhonePlaylistContent> ReadPlaylistSnapshot() =>
-            RequirePlaylists().Select(Clone).ToList().AsReadOnly();
+            RequireSnapshot().Playlists.Select(Clone).ToList().AsReadOnly();
 
         public IReadOnlyList<PhonePlaylistFile> ListPlaylists() =>
-            RequirePlaylists().Select(file => new PhonePlaylistFile(
-                file.Id, file.BackingName, byteCount: file.Content.Length)).ToList();
+            RequireSnapshot().Playlists
+                .Select(file => new PhonePlaylistFile(
+                    file.Id,
+                    file.BackingName,
+                    byteCount: file.Content.Length))
+                .ToList();
 
-        public IReadOnlyList<string> ReadMediaPaths() => mediaPaths
+        public IReadOnlyList<string> ReadMediaPaths() =>
+            RequireSnapshot().MediaPaths;
+
+        private SnapshotData RequireSnapshot() =>
+            Volatile.Read(ref current)
             ?? throw new InvalidOperationException("Load or refresh the phone snapshot first.");
 
-        public void Replace(string backingName, byte[] content) =>
-            throw new NotSupportedException("The phone is read-only. Export playlists locally.");
+        private static PhonePlaylistContent Clone(PhonePlaylistContent file)
+        {
+            if (file == null)
+            {
+                throw new ArgumentException("Playlist snapshot cannot contain null entries.");
+            }
 
-        public void Delete(string backingName) =>
-            throw new NotSupportedException("The phone is read-only. Delete phone playlists manually.");
+            return new PhonePlaylistContent(
+                file.Id,
+                file.BackingName,
+                (byte[])file.Content.Clone());
+        }
 
-        private IReadOnlyList<PhonePlaylistContent> RequirePlaylists() => playlists
-            ?? throw new InvalidOperationException("Load or refresh the phone snapshot first.");
+        private sealed class SnapshotData
+        {
+            public SnapshotData(
+                IReadOnlyList<PhonePlaylistContent> playlists,
+                Dictionary<string, PhonePlaylistContent> playlistsByName,
+                IReadOnlyList<string> mediaPaths)
+            {
+                Playlists = playlists;
+                PlaylistsByName = playlistsByName;
+                MediaPaths = mediaPaths;
+            }
 
-        private static PhonePlaylistContent Clone(PhonePlaylistContent file) =>
-            new PhonePlaylistContent(file.Id, file.BackingName, (byte[])file.Content.Clone());
+            public IReadOnlyList<PhonePlaylistContent> Playlists { get; }
+
+            public Dictionary<string, PhonePlaylistContent> PlaylistsByName { get; }
+
+            public IReadOnlyList<string> MediaPaths { get; }
+        }
     }
 }

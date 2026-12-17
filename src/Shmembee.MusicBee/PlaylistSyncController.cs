@@ -140,7 +140,7 @@ namespace MusicBeePlugin
         private readonly MusicBeeLibraryReader libraryReader;
         private readonly MusicBeePlaylistWriter directMusicBeeWriter;
         private readonly IMusicBeePlaylistWriter musicBeeWriter;
-        private readonly TransportPhonePlaylistWriter phoneWriter;
+        private readonly PhonePlaylistStateReader phoneWriter;
         private readonly FileSystemPhonePlaylistWriter generatedPlaylistWriter;
         private readonly string generatedPlaylistBackupPath;
         private readonly IPhonePlaylistCatalogReader phoneCatalogReader;
@@ -214,11 +214,7 @@ namespace MusicBeePlugin
                 : new MusicBeePlaylistBackup(
                     () => InvokeOnMusicBeeThread(() => libraryReader.ReadPlaylists()),
                     settings.PostSyncBackupPath);
-            phoneWriter = new TransportPhonePlaylistWriter(
-                phoneReadSnapshot,
-                string.IsNullOrWhiteSpace(settings.BackupPath)
-                    ? System.IO.Path.Combine(storagePath, "backups")
-                    : settings.BackupPath);
+            phoneWriter = new PhonePlaylistStateReader(phoneReadSnapshot);
             generatedPlaylistBackupPath = System.IO.Path.Combine(
                 storagePath,
                 "generated-playlist-backups");

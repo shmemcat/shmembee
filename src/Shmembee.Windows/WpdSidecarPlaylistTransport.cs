@@ -1,32 +1,33 @@
-#nullable disable
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
-using System.Runtime.Serialization.Json;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Xml;
 using Shmembee.Application.Ports;
 
 namespace Shmembee.Windows
 {
     public sealed class WpdSidecarPlaylistTransport :
-        IPlaylistFileTransport,
+        IPlaylistFileReader,
         IPhonePlaylistCatalogReader,
         IPhonePlaylistSnapshotReader,
-        IProgressivePhoneMediaPathReader,
-        IPhonePlaylistBackupTransport
+        IProgressivePhoneMediaPathReader
     {
-        private static readonly TimeSpan MediaScanTimeout = TimeSpan.FromHours(2);
+        private static readonly TimeSpan MediaScanMaxDuration = TimeSpan.FromHours(2);
+        private static readonly TimeSpan MinimumMediaScanStallTimeout = TimeSpan.FromSeconds(90);
         private readonly string sidecarPath;
         private readonly string deviceName;
         private readonly string storageName;
         private readonly string folderPath;
-        private readonly string mediaFolderPath;
+        private readonly string? mediaFolderPath;
         private readonly TimeSpan timeout;
         private readonly IWpdSidecarProcessRunner processRunner;
         private readonly string diagnosticsPath;
@@ -38,9 +39,9 @@ namespace Shmembee.Windows
             string storageName,
             string folderPath,
             TimeSpan? timeout = null,
-            IWpdSidecarProcessRunner processRunner = null,
-            string mediaFolderPath = null,
-            string diagnosticsPath = null)
+            IWpdSidecarProcessRunner? processRunner = null,
+            string? mediaFolderPath = null,
+            string? diagnosticsPath = null)
         {
             this.sidecarPath = Require(sidecarPath, nameof(sidecarPath));
             this.deviceName = Require(deviceName, nameof(deviceName));
@@ -48,7 +49,7 @@ namespace Shmembee.Windows
             this.folderPath = Require(folderPath, nameof(folderPath));
             this.mediaFolderPath = string.IsNullOrWhiteSpace(mediaFolderPath)
                 ? null
-                : mediaFolderPath.Trim();
+                : mediaFolderPath!.Trim();
             this.timeout = timeout ?? TimeSpan.FromSeconds(30);
             if (this.timeout <= TimeSpan.Zero)
             {
@@ -61,7 +62,7 @@ namespace Shmembee.Windows
 
         public WpdSidecarResponse Probe()
         {
-            return Invoke("probe", null, null, false);
+            return Invoke("probe", null, false);
         }
 
         public IReadOnlyList<PhonePlaylistFile> ListPlaylists()
@@ -74,7 +75,6 @@ namespace Shmembee.Windows
             WpdSidecarResponse response = Invoke(
                 "snapshot-playlists",
                 null,
-                null,
                 false);
             return response.DecodePlaylistSnapshot();
         }
@@ -86,7 +86,7 @@ namespace Shmembee.Windows
 
         public IReadOnlyList<string> ReadMediaPaths(
             CancellationToken cancellationToken,
-            IProgress<PhoneMediaTraversalProgress> progress = null)
+            IProgress<PhoneMediaTraversalProgress>? progress = null)
         {
             if (mediaFolderPath == null)
             {
@@ -97,7 +97,6 @@ namespace Shmembee.Windows
             WpdSidecarResponse response = Invoke(
                 "snapshot-media-paths",
                 null,
-                null,
                 false,
                 mediaFolderPath,
                 progress: progress,
@@ -105,10 +104,10 @@ namespace Shmembee.Windows
             return response.DecodeMediaPaths();
         }
 
-        public byte[] Read(string backingName)
+        public byte[]? Read(string backingName)
         {
             ValidateBackingName(backingName);
-            WpdSidecarResponse response = Invoke("read", backingName, null, true);
+            WpdSidecarResponse response = Invoke("read", backingName, true);
             if (!response.Success)
             {
                 return null;
@@ -121,7 +120,7 @@ namespace Shmembee.Windows
 
             try
             {
-                return Convert.FromBase64String(response.ContentBase64);
+                return Convert.FromBase64String(response.ContentBase64!);
             }
             catch (FormatException exception)
             {
@@ -131,78 +130,13 @@ namespace Shmembee.Windows
             }
         }
 
-        public void Replace(string backingName, byte[] content)
-        {
-            ValidateBackingName(backingName);
-            if (content == null)
-            {
-                throw new ArgumentNullException(nameof(content));
-            }
-
-            Invoke(
-                "replace",
-                backingName,
-                Convert.ToBase64String(content),
-                false);
-        }
-
-        public void Delete(string backingName)
-        {
-            ValidateBackingName(backingName);
-            Invoke("delete", backingName, null, false);
-        }
-
-        public PhonePlaylistBackupResult CreatePlaylistBackup()
-        {
-            WpdSidecarResponse response = Invoke(
-                "create-playlist-backup",
-                null,
-                null,
-                false);
-            if (string.IsNullOrWhiteSpace(response.BackupFolderName))
-            {
-                throw new IOException(
-                    "The WPD sidecar returned no backup folder name.");
-            }
-
-            string[] copiedNames = response.CopiedNames ?? Array.Empty<string>();
-            ValidateBackupHandle(response.BackupFolderName, copiedNames);
-            return new PhonePlaylistBackupResult(
-                new PhonePlaylistBackupHandle(
-                    response.BackupFolderName,
-                    copiedNames),
-                copiedNames.Length);
-        }
-
-        public void DeletePlaylistBackup(PhonePlaylistBackupHandle handle)
-        {
-            if (handle == null)
-            {
-                throw new ArgumentNullException(nameof(handle));
-            }
-
-            string[] copiedNames = handle.CopiedBackingNames.ToArray();
-            ValidateBackupHandle(handle.BackupFolderName, copiedNames);
-            Invoke(
-                "delete-playlist-backup",
-                null,
-                null,
-                false,
-                null,
-                handle.BackupFolderName,
-                copiedNames);
-        }
-
         private WpdSidecarResponse Invoke(
             string operation,
-            string backingName,
-            string contentBase64,
+            string? backingName,
             bool allowNotFound,
-            string requestedFolder = null,
-            string backupFolderName = null,
-            string[] copiedNames = null,
-            IProgress<PhoneMediaTraversalProgress> progress = null,
-            CancellationToken cancellationToken = default(CancellationToken))
+            string? requestedFolder = null,
+            IProgress<PhoneMediaTraversalProgress>? progress = null,
+            CancellationToken cancellationToken = default)
         {
             string operationId = Guid.NewGuid().ToString("N");
             var journal = new WpdDiagnosticJournal(
@@ -218,16 +152,18 @@ namespace Shmembee.Windows
                 Storage = storageName,
                 Folder = requestedFolder ?? folderPath,
                 Name = backingName,
-                ContentBase64 = contentBase64,
-                BackupFolderName = backupFolderName,
-                CopiedNames = copiedNames,
                 ActivityId = activityId,
                 DiagnosticsPath = diagnosticsPath
             };
-            if (progress != null || cancellationToken.CanBeCanceled)
+            bool isMediaScan = string.Equals(
+                operation,
+                "snapshot-media-paths",
+                StringComparison.Ordinal);
+            if (isMediaScan || progress != null || cancellationToken.CanBeCanceled)
             {
                 request.ProgressProtocolVersion = 1;
             }
+
             journal.Write(
                 "parent",
                 "operation.start",
@@ -236,55 +172,45 @@ namespace Shmembee.Windows
                     "device", deviceName,
                     "storage", storageName,
                     "folder", requestedFolder ?? folderPath,
-                    "hasName", (backingName != null).ToString(CultureInfo.InvariantCulture),
-                    "contentBytes", contentBase64 == null
-                        ? null
-                        : ((contentBase64.Length / 4) * 3).ToString(CultureInfo.InvariantCulture)));
-            string requestJson = Serialize(request);
+                    "hasName", (backingName != null).ToString(CultureInfo.InvariantCulture)));
+            string requestJson = WpdProtocolCodec.Serialize(request);
             WpdSidecarProcessResult result;
-            TimeSpan operationTimeout = string.Equals(
-                operation,
-                "snapshot-media-paths",
-                StringComparison.Ordinal)
-                && timeout < MediaScanTimeout
-                ? MediaScanTimeout
+            TimeSpan operationTimeout = isMediaScan && timeout < MediaScanMaxDuration
+                ? MediaScanMaxDuration
                 : timeout;
+            TimeSpan? stallTimeout = isMediaScan
+                ? (timeout > MinimumMediaScanStallTimeout ? timeout : MinimumMediaScanStallTimeout)
+                : (TimeSpan?)null;
             var stopwatch = Stopwatch.StartNew();
             try
             {
-                var streamingRunner = processRunner as IWpdSidecarStreamingProcessRunner;
-                result = streamingRunner == null
-                    ? RunLegacy(
+                if (processRunner is WpdSidecarProcessRunner)
+                {
+                    result = WpdSidecarProcessRunner.RunWithStallTimeout(
                         sidecarPath,
                         requestJson,
                         operationTimeout,
-                        cancellationToken)
-                    : streamingRunner.Run(
-                        sidecarPath,
-                        requestJson,
-                        operationTimeout,
-                        record =>
-                        {
-                            if (progress != null
-                                && record != null
-                                && record.Version == 1
-                                && string.Equals(
-                                    record.OperationId,
-                                    operationId,
-                                    StringComparison.Ordinal)
-                                && string.Equals(
-                                    record.Stage,
-                                    "snapshot-media-paths",
-                                    StringComparison.Ordinal))
-                            {
-                                progress.Report(new PhoneMediaTraversalProgress(
-                                    record.ObjectsScanned,
-                                    record.FoldersCompleted,
-                                    record.FoldersPending,
-                                    record.MediaFilesFound));
-                            }
-                        },
+                        stallTimeout,
+                        record => ReportProgress(record, operationId, progress),
                         cancellationToken);
+                }
+                else if (processRunner is IWpdSidecarStreamingProcessRunner streamingRunner)
+                {
+                    result = streamingRunner.Run(
+                        sidecarPath,
+                        requestJson,
+                        operationTimeout,
+                        record => ReportProgress(record, operationId, progress),
+                        cancellationToken);
+                }
+                else
+                {
+                    result = RunLegacy(
+                        sidecarPath,
+                        requestJson,
+                        operationTimeout,
+                        cancellationToken);
+                }
             }
             catch (TimeoutException exception)
             {
@@ -297,21 +223,22 @@ namespace Shmembee.Windows
                 {
                     data["process." + item.Key] = Convert.ToString(
                         item.Value,
-                        CultureInfo.InvariantCulture);
+                        CultureInfo.InvariantCulture) ?? string.Empty;
                 }
+
                 WpdDiagnosticJournal.AddException(data, exception);
                 journal.Write("parent", "process.timeout", data);
                 throw new IOException(
                     "WPD sidecar operation "
                         + operationId
                         + " timed out after "
-                        + operationTimeout
+                        + (stallTimeout ?? operationTimeout)
                         + ".",
                     exception);
             }
             catch (Exception exception) when (
                 exception is InvalidOperationException
-                || exception is System.ComponentModel.Win32Exception)
+                || exception is Win32Exception)
             {
                 stopwatch.Stop();
                 var data = WpdDiagnosticJournal.Data(
@@ -323,6 +250,7 @@ namespace Shmembee.Windows
                     "WPD sidecar could not be started: " + sidecarPath,
                     exception);
             }
+
             stopwatch.Stop();
             journal.Write(
                 "parent",
@@ -334,16 +262,20 @@ namespace Shmembee.Windows
                     "elapsedMs", result.ElapsedMilliseconds?.ToString(
                         CultureInfo.InvariantCulture)));
 
-            WpdSidecarResponse response = null;
+            WpdSidecarResponse? response = null;
             if (!string.IsNullOrWhiteSpace(result.StandardOutput))
             {
                 try
                 {
-                    response = Deserialize<WpdSidecarResponse>(
+                    response = WpdProtocolCodec.Deserialize<WpdSidecarResponse>(
                         result.StandardOutput);
                 }
-                catch (InvalidOperationException exception)
+                catch (Exception exception) when (
+                    exception is SerializationException
+                    || exception is XmlException
+                    || exception is InvalidOperationException)
                 {
+                    LogParentFailure(journal, operation, "malformed-json", result, exception);
                     throw ProtocolFailure(
                         operationId,
                         "The helper returned malformed JSON.",
@@ -354,6 +286,7 @@ namespace Shmembee.Windows
 
             if (response == null)
             {
+                LogParentFailure(journal, operation, "empty-response", result, null);
                 throw ProtocolFailure(
                     operationId,
                     "The helper returned no response.",
@@ -366,6 +299,7 @@ namespace Shmembee.Windows
                 operationId,
                 StringComparison.Ordinal))
             {
+                LogParentFailure(journal, operation, "operation-id-mismatch", result, null);
                 throw ProtocolFailure(
                     operationId,
                     "The helper response operation ID did not match the request.",
@@ -375,15 +309,7 @@ namespace Shmembee.Windows
 
             if (result.ExitCode != 0 || !response.Success)
             {
-                if (allowNotFound
-                    && string.Equals(
-                        response.Stage,
-                        "resolve-object",
-                        StringComparison.Ordinal)
-                    && response.Error != null
-                    && response.Error.StartsWith(
-                        "No exact WPD object named ",
-                        StringComparison.Ordinal))
+                if (allowNotFound && IsNotFoundResponse(response))
                 {
                     return response;
                 }
@@ -406,6 +332,7 @@ namespace Shmembee.Windows
                     message += ": " + response.Error;
                 }
 
+                LogParentFailure(journal, operation, response.Stage ?? "sidecar-failure", result, null);
                 throw new IOException(message + DiagnosticSuffix(response, result));
             }
 
@@ -416,6 +343,58 @@ namespace Shmembee.Windows
                     "operation", operation,
                     "stage", response.Stage));
             return response;
+        }
+
+        private static bool IsNotFoundResponse(WpdSidecarResponse response) =>
+            string.Equals(response.Stage, "resolve-object", StringComparison.Ordinal)
+            && !response.Found
+            && response.Error != null
+            && response.Error.StartsWith(
+                "No exact WPD object named ",
+                StringComparison.Ordinal);
+
+        private static void ReportProgress(
+            WpdSidecarProgressRecord? record,
+            string operationId,
+            IProgress<PhoneMediaTraversalProgress>? progress)
+        {
+            if (progress != null
+                && record != null
+                && record.Version == 1
+                && string.Equals(
+                    record.OperationId,
+                    operationId,
+                    StringComparison.Ordinal)
+                && string.Equals(
+                    record.Stage,
+                    "snapshot-media-paths",
+                    StringComparison.Ordinal))
+            {
+                progress.Report(new PhoneMediaTraversalProgress(
+                    record.ObjectsScanned,
+                    record.FoldersCompleted,
+                    record.FoldersPending,
+                    record.MediaFilesFound));
+            }
+        }
+
+        private static void LogParentFailure(
+            WpdDiagnosticJournal journal,
+            string operation,
+            string stage,
+            WpdSidecarProcessResult result,
+            Exception? exception)
+        {
+            Dictionary<string, string> data = WpdDiagnosticJournal.Data(
+                "operation", operation,
+                "stage", stage,
+                "exitCode", result.ExitCode.ToString(CultureInfo.InvariantCulture));
+            if (exception != null)
+            {
+                WpdDiagnosticJournal.AddException(data, exception);
+            }
+
+            journal.Write("parent", "operation.failure", data);
         }
 
         private WpdSidecarProcessResult RunLegacy(
@@ -432,7 +411,7 @@ namespace Shmembee.Windows
             string operationId,
             string message,
             WpdSidecarProcessResult result,
-            Exception innerException)
+            Exception? innerException)
         {
             string fullMessage = "WPD sidecar operation "
                 + operationId
@@ -445,22 +424,20 @@ namespace Shmembee.Windows
         }
 
         private static string DiagnosticSuffix(
-            WpdSidecarResponse response,
+            WpdSidecarResponse? response,
             WpdSidecarProcessResult result)
         {
             var details = new StringBuilder();
             if (response != null)
             {
                 Append(details, "originalObjectId", response.OriginalObjectId);
-                Append(details, "candidateObjectId", response.CandidateObjectId);
-                Append(details, "candidateName", response.CandidateName);
             }
 
             Append(details, "stderr", result.StandardError);
             return details.Length == 0 ? string.Empty : " [" + details + "]";
         }
 
-        private static void Append(StringBuilder details, string name, string value)
+        private static void Append(StringBuilder details, string name, string? value)
         {
             if (string.IsNullOrWhiteSpace(value))
             {
@@ -472,64 +449,22 @@ namespace Shmembee.Windows
                 details.Append("; ");
             }
 
-            details.Append(name).Append('=').Append(value.Trim());
+            details.Append(name).Append('=').Append(value!.Trim());
         }
+
+        private static readonly char[] DirectorySeparators = { '/', '\\' };
 
         private static void ValidateBackingName(string backingName)
         {
             Require(backingName, nameof(backingName));
-            if (!string.Equals(
-                Path.GetFileName(backingName),
-                backingName,
-                StringComparison.Ordinal)
+            if (backingName.IndexOfAny(DirectorySeparators) >= 0
+                || backingName == "."
+                || backingName == ".."
                 || backingName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
             {
                 throw new ArgumentException(
                     "A conservative backing filename is required.",
                     nameof(backingName));
-            }
-        }
-
-        private static void ValidateBackupHandle(
-            string backupFolderName,
-            IEnumerable<string> copiedNames)
-        {
-            Require(backupFolderName, nameof(backupFolderName));
-            if (!string.Equals(
-                Path.GetFileName(backupFolderName),
-                backupFolderName,
-                StringComparison.Ordinal)
-                || !backupFolderName.StartsWith(
-                    "shmembee-",
-                    StringComparison.Ordinal)
-                || backupFolderName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-            {
-                throw new ArgumentException(
-                    "A Shmembee backup folder name is required.",
-                    nameof(backupFolderName));
-            }
-
-            if (copiedNames == null)
-            {
-                throw new ArgumentNullException(nameof(copiedNames));
-            }
-
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (string name in copiedNames)
-            {
-                ValidateBackingName(name);
-                string extension = Path.GetExtension(name);
-                if ((!string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
-                        && !string.Equals(
-                            extension,
-                            ".m3u8",
-                            StringComparison.OrdinalIgnoreCase))
-                    || !seen.Add(name))
-                {
-                    throw new ArgumentException(
-                        "Backup copied names must be unique M3U filenames.",
-                        nameof(copiedNames));
-                }
             }
         }
 
@@ -543,29 +478,6 @@ namespace Shmembee.Windows
             }
 
             return value;
-        }
-
-        private static string Serialize<T>(T value)
-        {
-            using (var stream = new MemoryStream())
-            {
-                new DataContractJsonSerializer(typeof(T)).WriteObject(stream, value);
-                return Encoding.UTF8.GetString(stream.ToArray());
-            }
-        }
-
-        private static T Deserialize<T>(string value)
-        {
-            using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(value)))
-            {
-                var settings = new DataContractJsonSerializerSettings
-                {
-                    MaxItemsInObjectGraph = 1000000
-                };
-                return (T)new DataContractJsonSerializer(
-                    typeof(T),
-                    settings).ReadObject(stream);
-            }
         }
     }
 
@@ -583,24 +495,26 @@ namespace Shmembee.Windows
             string executablePath,
             string standardInput,
             TimeSpan timeout,
-            Action<WpdSidecarProgressRecord> progress,
+            Action<WpdSidecarProgressRecord>? progress,
             CancellationToken cancellationToken);
     }
 
     public sealed class WpdSidecarProcessRunner : IWpdSidecarStreamingProcessRunner
     {
         private const int MaximumOutputCharacters = 64 * 1024 * 1024;
-        private const string ProgressPrefix = "SHMEMBEE_PROGRESS\t";
+        private const int KillWaitTimeoutMilliseconds = 5000;
+        private const int StreamDrainTimeoutMilliseconds = 2000;
 
         public WpdSidecarProcessResult Run(
             string executablePath,
             string standardInput,
             TimeSpan timeout)
         {
-            return Run(
+            return RunWithStallTimeout(
                 executablePath,
                 standardInput,
                 timeout,
+                null,
                 null,
                 CancellationToken.None);
         }
@@ -609,7 +523,24 @@ namespace Shmembee.Windows
             string executablePath,
             string standardInput,
             TimeSpan timeout,
-            Action<WpdSidecarProgressRecord> progress,
+            Action<WpdSidecarProgressRecord>? progress,
+            CancellationToken cancellationToken)
+        {
+            return RunWithStallTimeout(
+                executablePath,
+                standardInput,
+                timeout,
+                null,
+                progress,
+                cancellationToken);
+        }
+
+        public static WpdSidecarProcessResult RunWithStallTimeout(
+            string executablePath,
+            string standardInput,
+            TimeSpan timeout,
+            TimeSpan? stallTimeout,
+            Action<WpdSidecarProgressRecord>? progress,
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -622,73 +553,127 @@ namespace Shmembee.Windows
                 RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8,
-                StandardErrorEncoding = Encoding.UTF8
+                StandardOutputEncoding = WpdProtocolCodec.Utf8NoBom,
+                StandardErrorEncoding = WpdProtocolCodec.Utf8NoBom
             };
 
+            using (KillOnCloseJobObject? job = KillOnCloseJobObject.TryCreate())
             using (var process = new Process { StartInfo = startInfo })
             {
                 process.Start();
-                process.StandardInput.Write(standardInput);
-                process.StandardInput.Close();
-#pragma warning disable CA2016 // net48 has no cancellation-aware StreamReader overload.
-                var outputTask = process.StandardOutput.ReadToEndAsync();
-#pragma warning restore CA2016
-                var errorTask = ReadErrorAsync(process.StandardError, progress);
-                int timeoutMilliseconds = timeout.TotalMilliseconds >= int.MaxValue
-                    ? int.MaxValue
-                    : (int)Math.Ceiling(timeout.TotalMilliseconds);
-                int waitSliceMilliseconds = 100;
-                int waitedMilliseconds = 0;
-                while (!process.WaitForExit(Math.Min(
-                    waitSliceMilliseconds,
-                    timeoutMilliseconds - waitedMilliseconds)))
+                job?.TryAssign(process);
+
+                long lastProgressTicks = elapsed.ElapsedTicks;
+                Task<string> outputTask = ReadOutputAsync(process.StandardOutput);
+                Task<string> errorTask = ReadErrorAsync(
+                    process.StandardError,
+                    record =>
+                    {
+                        Interlocked.Exchange(ref lastProgressTicks, elapsed.ElapsedTicks);
+                        progress?.Invoke(record);
+                    });
+                Task inputTask = WriteInputAsync(process.StandardInput, standardInput);
+
+                const int waitSliceMilliseconds = 100;
+                while (!process.WaitForExit(waitSliceMilliseconds))
                 {
-                    waitedMilliseconds += Math.Min(
-                        waitSliceMilliseconds,
-                        timeoutMilliseconds - waitedMilliseconds);
                     if (cancellationToken.IsCancellationRequested)
                     {
                         KillAndWait(process);
-                        outputTask.GetAwaiter().GetResult();
-                        errorTask.GetAwaiter().GetResult();
+                        ObserveTasksBounded(inputTask, outputTask, errorTask);
                         cancellationToken.ThrowIfCancellationRequested();
                     }
-                    if (waitedMilliseconds < timeoutMilliseconds)
+
+                    TimeSpan totalElapsed = elapsed.Elapsed;
+                    bool totalTimedOut = totalElapsed >= timeout;
+                    bool stalled = false;
+                    if (stallTimeout.HasValue)
+                    {
+                        long lastTicks = Interlocked.Read(ref lastProgressTicks);
+                        TimeSpan sinceProgress = TimeSpan.FromTicks(
+                            Math.Max(0, elapsed.ElapsedTicks - lastTicks));
+                        stalled = sinceProgress >= stallTimeout.Value;
+                    }
+
+                    if (!totalTimedOut && !stalled)
                     {
                         continue;
                     }
 
-                    int processId = process.Id;
+                    int processId = TryGetProcessId(process);
                     var postKillElapsed = Stopwatch.StartNew();
                     bool killSucceeded = KillAndWait(process);
                     postKillElapsed.Stop();
-                    var timeoutException = new TimeoutException();
+                    ObserveTasksBounded(inputTask, outputTask, errorTask);
+                    var timeoutException = new TimeoutException(
+                        stalled && !totalTimedOut
+                            ? "The WPD sidecar stopped reporting progress."
+                            : "The WPD sidecar exceeded the operation timeout.");
                     timeoutException.Data["pid"] = processId;
                     timeoutException.Data["killAttempted"] = true;
                     timeoutException.Data["killSucceeded"] = killSucceeded;
-                    timeoutException.Data["postKillWaitMs"] =
-                        postKillElapsed.ElapsedMilliseconds;
+                    timeoutException.Data["postKillWaitMs"] = postKillElapsed.ElapsedMilliseconds;
+                    timeoutException.Data["stalled"] = stalled;
                     throw timeoutException;
                 }
 
+                ObserveInputTask(inputTask);
                 string output = outputTask.GetAwaiter().GetResult();
                 string error = errorTask.GetAwaiter().GetResult();
                 elapsed.Stop();
-                if (output.Length > MaximumOutputCharacters
-                    || error.Length > MaximumOutputCharacters)
-                {
-                    throw new IOException(
-                        "The WPD sidecar exceeded the output size limit.");
-                }
 
                 return new WpdSidecarProcessResult(
                     process.ExitCode,
                     output,
                     error,
-                    process.Id,
+                    TryGetProcessId(process),
                     elapsed.ElapsedMilliseconds);
             }
+        }
+
+        private static Task WriteInputAsync(StreamWriter standardInput, string content)
+        {
+            return Task.Run(() =>
+            {
+                try
+                {
+                    using (var utf8Writer = new StreamWriter(
+                        standardInput.BaseStream,
+                        WpdProtocolCodec.Utf8NoBom,
+                        bufferSize: 4096,
+                        leaveOpen: false))
+                    {
+                        utf8Writer.Write(content);
+                        utf8Writer.Flush();
+                    }
+                }
+                catch (IOException)
+                {
+                    // Sidecar exited before draining stdin; allow caller to read exit code and stderr.
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            });
+        }
+
+        private static async Task<string> ReadOutputAsync(StreamReader reader)
+        {
+            var output = new StringBuilder();
+            var buffer = new char[8192];
+            int read;
+            while ((read = await reader.ReadAsync(buffer, 0, buffer.Length).ConfigureAwait(false)) > 0)
+            {
+                if (output.Length + read > MaximumOutputCharacters)
+                {
+                    throw new IOException(
+                        "The WPD sidecar exceeded the output size limit.");
+                }
+
+                output.Append(buffer, 0, read);
+            }
+
+            return output.ToString();
         }
 
         private static bool KillAndWait(Process process)
@@ -696,32 +681,84 @@ namespace Shmembee.Windows
             bool killed = false;
             try
             {
-                process.Kill();
-                killed = true;
+                if (!process.HasExited)
+                {
+                    process.Kill();
+                    killed = true;
+                }
             }
             catch (InvalidOperationException)
             {
-                // The process exited between detection and Kill.
             }
-            process.WaitForExit();
+            catch (Win32Exception)
+            {
+            }
+
+            try
+            {
+                process.WaitForExit(KillWaitTimeoutMilliseconds);
+            }
+            catch (InvalidOperationException)
+            {
+            }
+            catch (Win32Exception)
+            {
+            }
+
             return killed;
+        }
+
+        private static int TryGetProcessId(Process process)
+        {
+            try
+            {
+                return process.Id;
+            }
+            catch (InvalidOperationException)
+            {
+                return -1;
+            }
+        }
+
+        private static void ObserveInputTask(Task inputTask)
+        {
+            try
+            {
+                inputTask.Wait(StreamDrainTimeoutMilliseconds);
+            }
+            catch (AggregateException)
+            {
+            }
+        }
+
+        private static void ObserveTasksBounded(
+            Task inputTask,
+            Task<string> outputTask,
+            Task<string> errorTask)
+        {
+            try
+            {
+                Task.WhenAll(inputTask, outputTask, errorTask).Wait(StreamDrainTimeoutMilliseconds);
+            }
+            catch (AggregateException)
+            {
+            }
         }
 
         private static async Task<string> ReadErrorAsync(
             StreamReader reader,
-            Action<WpdSidecarProgressRecord> progress)
+            Action<WpdSidecarProgressRecord>? progress)
         {
             var error = new StringBuilder();
-            string line;
+            string? line;
             while ((line = await reader.ReadLineAsync().ConfigureAwait(false)) != null)
             {
-                WpdSidecarProgressRecord record;
-                if (line.StartsWith(ProgressPrefix, StringComparison.Ordinal)
+                if (line.StartsWith(WpdProtocolCodec.ProgressPrefix, StringComparison.Ordinal)
                     && TryDeserializeProgress(
-                        line.Substring(ProgressPrefix.Length),
-                        out record))
+                        line.Substring(WpdProtocolCodec.ProgressPrefix.Length),
+                        out WpdSidecarProgressRecord? record))
                 {
-                    progress?.Invoke(record);
+                    progress?.Invoke(record!);
                     continue;
                 }
 
@@ -731,31 +768,168 @@ namespace Shmembee.Windows
                     throw new IOException(
                         "The WPD sidecar exceeded the output size limit.");
                 }
+
                 error.AppendLine(line);
             }
+
             return error.ToString();
         }
 
         private static bool TryDeserializeProgress(
             string json,
-            out WpdSidecarProgressRecord record)
+            out WpdSidecarProgressRecord? record)
         {
             try
             {
-                using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(json)))
-                {
-                    record = (WpdSidecarProgressRecord)new DataContractJsonSerializer(
-                        typeof(WpdSidecarProgressRecord)).ReadObject(stream);
-                    return record != null;
-                }
+                record = WpdProtocolCodec.Deserialize<WpdSidecarProgressRecord>(json);
+                return record != null;
             }
             catch (Exception exception) when (
                 exception is SerializationException
+                || exception is XmlException
                 || exception is InvalidOperationException)
             {
                 record = null;
                 return false;
             }
+        }
+
+        private sealed class KillOnCloseJobObject : IDisposable
+        {
+            private const int JobObjectExtendedLimitInformationClass = 9;
+            private const uint JobObjectLimitKillOnJobClose = 0x2000;
+            private IntPtr handle;
+
+            private KillOnCloseJobObject(IntPtr handle)
+            {
+                this.handle = handle;
+            }
+
+            public static KillOnCloseJobObject? TryCreate()
+            {
+                try
+                {
+                    IntPtr job = CreateJobObject(IntPtr.Zero, null);
+                    if (job == IntPtr.Zero)
+                    {
+                        return null;
+                    }
+
+                    var info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+                    {
+                        BasicLimitInformation = new JOBOBJECT_BASIC_LIMIT_INFORMATION
+                        {
+                            LimitFlags = JobObjectLimitKillOnJobClose
+                        }
+                    };
+                    int length = Marshal.SizeOf<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>();
+                    IntPtr pointer = Marshal.AllocHGlobal(length);
+                    try
+                    {
+                        Marshal.StructureToPtr(info, pointer, false);
+                        if (!SetInformationJobObject(
+                            job,
+                            JobObjectExtendedLimitInformationClass,
+                            pointer,
+                            (uint)length))
+                        {
+                            CloseHandle(job);
+                            return null;
+                        }
+                    }
+                    finally
+                    {
+                        Marshal.FreeHGlobal(pointer);
+                    }
+
+                    return new KillOnCloseJobObject(job);
+                }
+                catch
+                {
+                    return null;
+                }
+            }
+
+            public void TryAssign(Process process)
+            {
+                if (handle == IntPtr.Zero)
+                {
+                    return;
+                }
+
+                try
+                {
+                    AssignProcessToJobObject(handle, process.Handle);
+                }
+                catch
+                {
+                    // Best-effort orphan protection.
+                }
+            }
+
+            public void Dispose()
+            {
+                IntPtr current = Interlocked.Exchange(ref handle, IntPtr.Zero);
+                if (current != IntPtr.Zero)
+                {
+                    CloseHandle(current);
+                }
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct JOBOBJECT_BASIC_LIMIT_INFORMATION
+            {
+                public long PerProcessUserTimeLimit;
+                public long PerJobUserTimeLimit;
+                public uint LimitFlags;
+                public UIntPtr MinimumWorkingSetSize;
+                public UIntPtr MaximumWorkingSetSize;
+                public uint ActiveProcessLimit;
+                public UIntPtr Affinity;
+                public uint PriorityClass;
+                public uint SchedulingClass;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct IO_COUNTERS
+            {
+                public ulong ReadOperationCount;
+                public ulong WriteOperationCount;
+                public ulong OtherOperationCount;
+                public ulong ReadTransferCount;
+                public ulong WriteTransferCount;
+                public ulong OtherTransferCount;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+            {
+                public JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+                public IO_COUNTERS IoInfo;
+                public UIntPtr ProcessMemoryLimit;
+                public UIntPtr JobMemoryLimit;
+                public UIntPtr PeakProcessMemoryUsed;
+                public UIntPtr PeakJobMemoryUsed;
+            }
+
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            private static extern IntPtr CreateJobObject(IntPtr jobAttributes, string? name);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool SetInformationJobObject(
+                IntPtr job,
+                int infoType,
+                IntPtr jobObjectInfo,
+                uint jobObjectInfoLength);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            private static extern bool CloseHandle(IntPtr handle);
         }
     }
 
@@ -763,8 +937,8 @@ namespace Shmembee.Windows
     {
         public WpdSidecarProcessResult(
             int exitCode,
-            string standardOutput,
-            string standardError,
+            string? standardOutput,
+            string? standardError,
             int? processId = null,
             long? elapsedMilliseconds = null)
         {
@@ -776,44 +950,13 @@ namespace Shmembee.Windows
         }
 
         public int ExitCode { get; }
-
         public string StandardOutput { get; }
-
         public string StandardError { get; }
         public int? ProcessId { get; }
         public long? ElapsedMilliseconds { get; }
     }
 
-    public sealed class WpdSidecarRequest
-    {
-        public int ProtocolVersion { get; set; }
-        public string OperationId { get; set; }
-        public string Operation { get; set; }
-        public string Device { get; set; }
-        public string Storage { get; set; }
-        public string Folder { get; set; }
-        public string Name { get; set; }
-        public string ContentBase64 { get; set; }
-        public string BackupFolderName { get; set; }
-        public string[] CopiedNames { get; set; }
-        public string ActivityId { get; set; }
-        public string DiagnosticsPath { get; set; }
-        public int? ProgressProtocolVersion { get; set; }
-    }
-
-    public sealed class WpdSidecarProgressRecord
-    {
-        public int Version { get; set; }
-        public string OperationId { get; set; }
-        public string Stage { get; set; }
-        public int ObjectsScanned { get; set; }
-        public int FoldersCompleted { get; set; }
-        public int FoldersPending { get; set; }
-        public int MediaFilesFound { get; set; }
-        public long ElapsedMilliseconds { get; set; }
-    }
-
-    public sealed class WpdSidecarResponse
+    public sealed partial class WpdSidecarResponse
     {
         private static readonly string[] SupportedMediaExtensions =
         {
@@ -821,30 +964,6 @@ namespace Shmembee.Windows
             ".m4a", ".m4b", ".mp3", ".mp4", ".mpc", ".ogg", ".opus",
             ".wav", ".wma", ".wv"
         };
-        public int ProtocolVersion { get; set; }
-        public string OperationId { get; set; }
-        public bool Success { get; set; }
-        public bool Found { get; set; }
-        public string ContentBase64 { get; set; }
-        public string Error { get; set; }
-        public string Stage { get; set; }
-        public int? HResult { get; set; }
-        public string OriginalObjectId { get; set; }
-        public string CandidateObjectId { get; set; }
-        public string CandidateName { get; set; }
-        public string DeviceId { get; set; }
-        public string StorageId { get; set; }
-        public string FolderId { get; set; }
-        public string ObjectId { get; set; }
-        public string Sha256 { get; set; }
-        public int? ByteCount { get; set; }
-        public bool? RenameSupported { get; set; }
-        public string[] Objects { get; set; }
-        public string[] MediaPaths { get; set; }
-        public string[] MediaPathsBase64 { get; set; }
-        public WpdSidecarPlaylistContent[] Playlists { get; set; }
-        public string BackupFolderName { get; set; }
-        public string[] CopiedNames { get; set; }
 
         public IReadOnlyList<PhonePlaylistFile> EnumeratePlaylists()
         {
@@ -869,13 +988,9 @@ namespace Shmembee.Windows
                 }
 
                 string objectId = value.Substring(0, separator).Trim();
-                string name = value.Substring(separator + 1);
-                name = name.Trim();
-                string extension = Path.GetExtension(name);
+                string name = value.Substring(separator + 1).Trim();
                 if (objectId.Length > 0
-                    && string.Equals(Path.GetFileName(name), name, StringComparison.Ordinal)
-                    && (string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
-                        || string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase))
+                    && IsSafePlaylistFileName(name)
                     && seen.Add(name))
                 {
                     result.Add(new PhonePlaylistFile(objectId, name));
@@ -906,21 +1021,12 @@ namespace Shmembee.Windows
                 if (playlist == null
                     || string.IsNullOrWhiteSpace(playlist.ObjectId)
                     || string.IsNullOrWhiteSpace(playlist.Name)
-                    || !seen.Add(playlist.Name))
+                    || !seen.Add(playlist.Name!))
                 {
                     continue;
                 }
 
-                string extension = Path.GetExtension(playlist.Name);
-                if (!string.Equals(
-                        Path.GetFileName(playlist.Name),
-                        playlist.Name,
-                        StringComparison.Ordinal)
-                    || (!string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
-                        && !string.Equals(
-                            extension,
-                            ".m3u8",
-                            StringComparison.OrdinalIgnoreCase)))
+                if (!IsSafePlaylistFileName(playlist.Name!))
                 {
                     continue;
                 }
@@ -928,8 +1034,8 @@ namespace Shmembee.Windows
                 try
                 {
                     result.Add(new PhonePlaylistContent(
-                        playlist.ObjectId,
-                        playlist.Name,
+                        playlist.ObjectId!,
+                        playlist.Name!,
                         Convert.FromBase64String(playlist.ContentBase64 ?? string.Empty)));
                 }
                 catch (FormatException exception)
@@ -957,15 +1063,22 @@ namespace Shmembee.Windows
                     continue;
                 }
 
-                string normalized = value.Trim().Replace('\\', '/').Trim('/');
-                string extension = Path.GetExtension(normalized);
+                string trimmed = value.Trim().Replace('\\', '/');
+                if (trimmed.Length == 0
+                    || trimmed[0] == '/'
+                    || IsDriveRooted(trimmed))
+                {
+                    continue;
+                }
+
+                string normalized = trimmed.Trim('/');
+                string extension = GetExtensionSafe(normalized);
                 if (normalized.Length == 0
                     || normalized == "."
                     || normalized == ".."
                     || normalized.StartsWith("../", StringComparison.Ordinal)
+                    || normalized.EndsWith("/..", StringComparison.Ordinal)
                     || normalized.Contains("/../")
-                    || Path.IsPathRooted(normalized)
-                    || ContainsColon(normalized)
                     || !IsSupportedMediaExtension(extension)
                     || !seen.Add(normalized))
                 {
@@ -992,30 +1105,38 @@ namespace Shmembee.Windows
             }
         }
 
+        private static readonly char[] DirectorySeparators = { '/', '\\' };
+
+        private static bool IsSafePlaylistFileName(string name)
+        {
+            if (name.IndexOfAny(DirectorySeparators) >= 0 || name == "." || name == "..")
+            {
+                return false;
+            }
+
+            string extension = GetExtensionSafe(name);
+            return string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string GetExtensionSafe(string path)
+        {
+            int separator = Math.Max(path.LastIndexOf('/'), path.LastIndexOf('\\'));
+            string leaf = separator < 0 ? path : path.Substring(separator + 1);
+            int dot = leaf.LastIndexOf('.');
+            return dot <= 0 || dot == leaf.Length - 1
+                ? string.Empty
+                : leaf.Substring(dot);
+        }
+
+        private static bool IsDriveRooted(string path) =>
+            path.Length >= 2
+            && char.IsLetter(path[0])
+            && path[1] == ':';
+
         private static bool IsSupportedMediaExtension(string extension) =>
             SupportedMediaExtensions.Contains(
                 extension,
                 StringComparer.OrdinalIgnoreCase);
-
-        private static bool ContainsColon(string value)
-        {
-            foreach (char character in value)
-            {
-                if (character == ':')
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-    }
-
-    public sealed class WpdSidecarPlaylistContent
-    {
-        public string ObjectId { get; set; }
-        public string Name { get; set; }
-        public string ContentBase64 { get; set; }
-        public int ByteCount { get; set; }
     }
 }

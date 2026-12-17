@@ -9,7 +9,7 @@ namespace Shmembee.Application.Synchronization
     public sealed class SynchronizationCoordinator
     {
         private readonly IMusicBeePlaylistWriter musicBee;
-        private readonly IPhonePlaylistWriter phone;
+        private readonly IPhonePlaylistReader phone;
         private readonly IPhonePlaylistWriter generatedOutput;
         private readonly ISynchronizationHistory history;
 
@@ -23,7 +23,7 @@ namespace Shmembee.Application.Synchronization
 
         public SynchronizationCoordinator(
             IMusicBeePlaylistWriter musicBee,
-            IPhonePlaylistWriter phone,
+            IPhonePlaylistReader phone,
             IPhonePlaylistWriter generatedOutput,
             ISynchronizationHistory history)
         {
