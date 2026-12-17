@@ -9,6 +9,22 @@ namespace Shmembee.Application.Ports
         byte[]? Read(string backingName);
     }
 
+    public interface IPlaylistFileWriter
+    {
+        void Replace(string backingName, byte[] content, CancellationToken cancellationToken = default);
+
+        void Delete(string backingName, CancellationToken cancellationToken = default);
+    }
+
+    public interface IPlaylistFileTransport : IPlaylistFileReader, IPlaylistFileWriter
+    {
+    }
+
+    public interface IPhoneConnectionProbe
+    {
+        void Probe(CancellationToken cancellationToken = default);
+    }
+
     public interface IPhonePlaylistCatalogReader
     {
         IReadOnlyList<PhonePlaylistFile> ListPlaylists();

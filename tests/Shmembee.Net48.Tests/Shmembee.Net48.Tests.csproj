@@ -26,7 +26,6 @@
     <ProjectReference Include="..\..\src\Shmembee.Infrastructure\Shmembee.Infrastructure.csproj" />
     <ProjectReference Include="..\..\src\Shmembee.Windows\Shmembee.Windows.csproj" />
     <ProjectReference Include="..\..\src\Shmembee.MusicBee\Shmembee.MusicBee.csproj" />
-    <ProjectReference Include="..\..\src\Shmembee.WpdSidecar\Shmembee.WpdSidecar.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 
 </Project>

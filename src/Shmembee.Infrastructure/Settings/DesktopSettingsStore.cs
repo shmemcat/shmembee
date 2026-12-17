@@ -20,6 +20,9 @@ namespace Shmembee.Infrastructure.Settings
             @"D:\My Documents\Shmembee";
         public const string DefaultGeneratedPlaylistPath =
             @"D:\My Documents\Shmembee\Mobile Playlists";
+        public const string DefaultAdbPath =
+            @"C:\Users\emily\AppData\Local\Android\Sdk\platform-tools\adb.exe";
+        public const string DefaultAndroidStorageRoot = "/storage/emulated/0";
 
         public DesktopSettings()
         {
@@ -32,6 +35,9 @@ namespace Shmembee.Infrastructure.Settings
             BackupPath = string.Empty;
             PostSyncBackupPath = DefaultPostSyncBackupPath;
             GeneratedPlaylistPath = DefaultGeneratedPlaylistPath;
+            AdbPath = DefaultAdbPath;
+            DeviceSerial = string.Empty;
+            AndroidStorageRoot = DefaultAndroidStorageRoot;
             PlaylistAssociations = new List<PlaylistAssociation>();
         }
 
@@ -67,6 +73,15 @@ namespace Shmembee.Infrastructure.Settings
 
         [DataMember(Order = 11)]
         public string GeneratedPlaylistPath { get; set; }
+
+        [DataMember(Order = 12, EmitDefaultValue = false)]
+        public string AdbPath { get; set; }
+
+        [DataMember(Order = 13, EmitDefaultValue = false)]
+        public string DeviceSerial { get; set; }
+
+        [DataMember(Order = 14, EmitDefaultValue = false)]
+        public string AndroidStorageRoot { get; set; }
     }
 
     [DataContract]
@@ -222,7 +237,14 @@ namespace Shmembee.Infrastructure.Settings
                     DesktopSettings.DefaultPostSyncBackupPath),
                 GeneratedPlaylistPath = OptionalOrDefault(
                     settings.GeneratedPlaylistPath,
-                    DesktopSettings.DefaultGeneratedPlaylistPath)
+                    DesktopSettings.DefaultGeneratedPlaylistPath),
+                AdbPath = OptionalOrDefault(
+                    settings.AdbPath,
+                    DesktopSettings.DefaultAdbPath),
+                DeviceSerial = settings.DeviceSerial?.Trim() ?? string.Empty,
+                AndroidStorageRoot = ValidAndroidRootOrDefault(
+                    settings.AndroidStorageRoot,
+                    DesktopSettings.DefaultAndroidStorageRoot)
             };
         }
 
@@ -269,6 +291,28 @@ namespace Shmembee.Infrastructure.Settings
 
         private static string OptionalOrDefault(string? value, string defaultValue) =>
             string.IsNullOrWhiteSpace(value) ? defaultValue : value!.Trim();
+
+        private static string ValidAndroidRootOrDefault(
+            string? value,
+            string defaultValue)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return defaultValue;
+            }
+
+            string normalized = value!.Trim().Replace('\\', '/').TrimEnd('/');
+            if (normalized.Length == 0
+                || normalized[0] != '/'
+                || normalized.IndexOf("//", StringComparison.Ordinal) >= 0
+                || normalized.IndexOf("/../", StringComparison.Ordinal) >= 0
+                || normalized.EndsWith("/..", StringComparison.Ordinal))
+            {
+                return defaultValue;
+            }
+
+            return normalized;
+        }
 
         private static string ValidFolderOrDefault(
             string? value,

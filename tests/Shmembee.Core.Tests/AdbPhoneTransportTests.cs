@@ -1,0 +1,380 @@
+using System.Text;
+using Shmembee.Application.Ports;
+using Shmembee.Application.Synchronization;
+using Shmembee.Infrastructure.Playlists;
+using Shmembee.Windows;
+
+namespace Shmembee.Core.Tests;
+
+public sealed class AdbPhoneTransportTests : IDisposable
+{
+    private readonly string root = Path.Combine(
+        Path.GetTempPath(),
+        "shmembee-adb-tests-" + Guid.NewGuid().ToString("N"));
+
+    [Fact]
+    public void ResolveDeviceSerialSelectsSingleConnectedDeviceAndReportsClearErrors()
+    {
+        var readyRunner = new FakeAdbRunner((_, args, _) =>
+        {
+            Assert.Equal(["devices", "-l"], args);
+            return TextResult(
+                0,
+                "* daemon started successfully\n"
+                + "List of devices attached\n"
+                + "R5CX61K3EDV            device product:e3qsqw model:SM_S928U transport_id:1\n");
+        });
+        var readyTransport = CreateTransport(readyRunner);
+        Assert.Equal("R5CX61K3EDV", readyTransport.ResolveDeviceSerial());
+
+        var unauthorizedRunner = new FakeAdbRunner((_, _, _) => TextResult(
+            0,
+            "List of devices attached\nR5CX61K3EDV\tunauthorized\n"));
+        IOException authError = Assert.Throws<IOException>(() => CreateTransport(unauthorizedRunner).ResolveDeviceSerial());
+        Assert.Contains("Always allow from this computer", authError.Message, StringComparison.Ordinal);
+
+        var authorizingRunner = new FakeAdbRunner((_, _, _) => TextResult(
+            0,
+            "List of devices attached\nR5CX61K3EDV\tauthorizing\n"));
+        IOException authorizingError = Assert.Throws<IOException>(() => CreateTransport(authorizingRunner).ResolveDeviceSerial());
+        Assert.Contains("authorization", authorizingError.Message, StringComparison.Ordinal);
+
+        var offlineRunner = new FakeAdbRunner((_, _, _) => TextResult(
+            0,
+            "List of devices attached\nR5CX61K3EDV\toffline\n"));
+        IOException offlineError = Assert.Throws<IOException>(() => CreateTransport(offlineRunner).ResolveDeviceSerial());
+        Assert.Contains("offline", offlineError.Message, StringComparison.Ordinal);
+
+        var emptyRunner = new FakeAdbRunner((_, _, _) => TextResult(0, "List of devices attached\n\n"));
+        IOException emptyError = Assert.Throws<IOException>(() => CreateTransport(emptyRunner).ResolveDeviceSerial());
+        Assert.Contains("No Android device", emptyError.Message, StringComparison.Ordinal);
+
+        var multiRunner = new FakeAdbRunner((_, _, _) => TextResult(
+            0,
+            "List of devices attached\nSERIAL1\tdevice\nSERIAL2\tdevice\n"));
+        IOException multiError = Assert.Throws<IOException>(() => CreateTransport(multiRunner).ResolveDeviceSerial());
+        Assert.Contains("Multiple Android devices", multiError.Message, StringComparison.Ordinal);
+        Assert.Equal("SERIAL2", CreateTransport(multiRunner, serial: "SERIAL2").ResolveDeviceSerial());
+    }
+
+    [Fact]
+    public void ReadPlaylistSnapshotParsesFramedUtf8PlaylistsAndRejectsTruncatedStreams()
+    {
+        byte[] roadBytes = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/日本語/Café.mp3\r\n");
+        byte[] mixBytes = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/Track.flac\n");
+        byte[] frame = BuildSnapshotFrame(
+            ("Road.m3u", roadBytes),
+            ("日本語 Mix.m3u8", mixBytes),
+            ("notes.txt", Encoding.UTF8.GetBytes("ignored")));
+
+        var runner = new FakeAdbRunner((_, args, _) =>
+        {
+            if (args[0] == "devices")
+            {
+                return SingleDevice();
+            }
+
+            Assert.Equal("-s", args[0]);
+            Assert.Equal("R5CX61K3EDV", args[1]);
+            Assert.Equal("exec-out", args[2]);
+            return new AdbProcessResult(0, frame, string.Empty);
+        });
+
+        IReadOnlyList<PhonePlaylistContent> snapshot = CreateTransport(runner).ReadPlaylistSnapshot();
+        Assert.Equal(2, snapshot.Count);
+        Assert.Equal("Road.m3u", snapshot[0].BackingName);
+        Assert.Equal(roadBytes, snapshot[0].Content);
+        Assert.Equal("日本語 Mix.m3u8", snapshot[1].BackingName);
+        Assert.Equal(mixBytes, snapshot[1].Content);
+
+        byte[] truncated = frame.Take(frame.Length - 6).ToArray();
+        Assert.Throws<IOException>(() =>
+            AdbPhoneTransport.ParsePlaylistSnapshot(truncated, "/storage/emulated/0/gmmp/playlists"));
+    }
+
+    [Fact]
+    public void ReadMediaPathsStreamsLinesStripsAndroidRootAndRequiresEndSentinel()
+    {
+        var runner = new FakeAdbRunner(
+            (_, args, _) => SingleDevice(),
+            (_, args, onLine, _) =>
+            {
+                Assert.Equal("exec-out", args[2]);
+                onLine("/storage/emulated/0/Music/Artist/Album: Special/01 - 言ノ葉.mp3");
+                onLine("/storage/emulated/0/Music/Artist/Album/02 - Café.flac");
+                onLine("SHMEMBEE_END");
+                return new AdbProcessResult(0, Array.Empty<byte>(), string.Empty);
+            });
+
+        var reported = new List<PhoneMediaTraversalProgress>();
+        IReadOnlyList<string> paths = CreateTransport(runner).ReadMediaPaths(
+            CancellationToken.None,
+            new ProgressCapture<PhoneMediaTraversalProgress>(reported.Add));
+
+        Assert.Equal(
+            [
+                "Music/Artist/Album: Special/01 - 言ノ葉.mp3",
+                "Music/Artist/Album/02 - Café.flac"
+            ],
+            paths);
+        Assert.True(reported.Count >= 2);
+        Assert.Equal(2, reported[^1].MediaFilesFound);
+
+        var incompleteRunner = new FakeAdbRunner(
+            (_, _, _) => SingleDevice(),
+            (_, _, onLine, _) =>
+            {
+                onLine("/storage/emulated/0/Music/Artist/01.mp3");
+                return new AdbProcessResult(0, Array.Empty<byte>(), string.Empty);
+            });
+        Assert.Throws<IOException>(() => CreateTransport(incompleteRunner).ReadMediaPaths());
+    }
+
+    [Fact]
+    public void ReadHandlesExistingMissingAndCorruptedFrames()
+    {
+        byte[] content = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/Track.mp3\n");
+        var runner = new FakeAdbRunner((_, args, _) =>
+        {
+            if (args[0] == "devices")
+            {
+                return SingleDevice();
+            }
+
+            string script = args[^1];
+            if (script.Contains("Missing.m3u", StringComparison.Ordinal))
+            {
+                return TextResult(0, "MISSING\n");
+            }
+
+            using var stream = new MemoryStream();
+            byte[] header = Encoding.UTF8.GetBytes($"EXISTS\n{content.Length}\n");
+            stream.Write(header, 0, header.Length);
+            stream.Write(content, 0, content.Length);
+            return new AdbProcessResult(0, stream.ToArray(), string.Empty);
+        });
+
+        AdbPhoneTransport transport = CreateTransport(runner);
+        Assert.Equal(content, transport.Read("Road.m3u"));
+        Assert.Null(transport.Read("Missing.m3u"));
+        Assert.Throws<IOException>(() =>
+            AdbPhoneTransport.ParseSingleFileRead(Encoding.UTF8.GetBytes("EXISTS\n99\nabc"), "Road.m3u"));
+    }
+
+    [Fact]
+    public void ReplacePushesTempFileAtomicallyRenamesAndCleansUpTempOnFailure()
+    {
+        var calls = new List<IReadOnlyList<string>>();
+        byte[]? pushedBytes = null;
+        string? localTempPath = null;
+        string? remoteTempPath = null;
+
+        var runner = new FakeAdbRunner((_, args, _) =>
+        {
+            calls.Add(args);
+            if (args[0] == "devices")
+            {
+                return SingleDevice();
+            }
+
+            if (args[2] == "push")
+            {
+                localTempPath = args[3];
+                remoteTempPath = args[4];
+                pushedBytes = File.ReadAllBytes(localTempPath);
+                return TextResult(0, "1 file pushed.");
+            }
+
+            return TextResult(0, "SHMEMBEE_OK\n");
+        });
+
+        byte[] payload = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/日本語.mp3\n");
+        CreateTransport(runner).Replace("日本語.m3u", payload);
+
+        Assert.Equal(payload, pushedBytes);
+        Assert.NotNull(localTempPath);
+        Assert.False(File.Exists(localTempPath));
+        Assert.NotNull(remoteTempPath);
+        Assert.StartsWith("/storage/emulated/0/gmmp/playlists/.shmembee-", remoteTempPath!, StringComparison.Ordinal);
+        string moveCommand = calls.Last()[^1];
+        Assert.Contains("mv -f ", moveCommand, StringComparison.Ordinal);
+        Assert.Contains("base64 -d", moveCommand, StringComparison.Ordinal);
+
+        // Failure during mv must clean up remote temp file.
+        bool cleanedRemoteTemp = false;
+        var failingMoveRunner = new FakeAdbRunner((_, args, _) =>
+        {
+            if (args[0] == "devices")
+            {
+                return SingleDevice();
+            }
+
+            if (args[2] == "push")
+            {
+                return TextResult(0, "1 file pushed.");
+            }
+
+            string script = args[^1];
+            if (script.StartsWith("mv -f ", StringComparison.Ordinal))
+            {
+                return TextResult(1, string.Empty, "mv: permission denied");
+            }
+
+            if (script.StartsWith("rm -f ", StringComparison.Ordinal))
+            {
+                cleanedRemoteTemp = true;
+                return TextResult(0, string.Empty);
+            }
+
+            return TextResult(0, "SHMEMBEE_OK\n");
+        });
+
+        Assert.Throws<IOException>(() => CreateTransport(failingMoveRunner).Replace("Road.m3u", payload));
+        Assert.True(cleanedRemoteTemp);
+    }
+
+    [Fact]
+    public void DeleteAndProbeVerifyRemoteSentinel()
+    {
+        var scripts = new List<string>();
+        var runner = new FakeAdbRunner((_, args, _) =>
+        {
+            if (args[0] == "devices")
+            {
+                return SingleDevice();
+            }
+
+            scripts.Add(args[^1]);
+            return TextResult(0, "SHMEMBEE_OK\n");
+        });
+
+        AdbPhoneTransport transport = CreateTransport(runner);
+        transport.Probe();
+        transport.Delete("Road.m3u");
+
+        Assert.Contains(scripts, s => s.Contains("test -d '/storage/emulated/0/gmmp/playlists'", StringComparison.Ordinal));
+        Assert.Contains(scripts, s => s.Contains("rm -f '/storage/emulated/0/gmmp/playlists/Road.m3u'", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void QuoteArgumentAndPosixEncoderHandleSpecialCharacters()
+    {
+        Assert.Equal("simple", AdbProcessRunner.QuoteArgument("simple"));
+        Assert.Equal("\"with spaces\"", AdbProcessRunner.QuoteArgument("with spaces"));
+        Assert.Equal("\"a \\\"quote\\\" \\\\\"", AdbProcessRunner.QuoteArgument("a \"quote\" \\"));
+
+        Assert.Equal("'/storage/emulated/0/Music/It'\\''s Me.mp3'", AdbPhoneTransport.EncodePosixUtf8Arg("/storage/emulated/0/Music/It's Me.mp3"));
+        string encodedUnicode = AdbPhoneTransport.EncodePosixUtf8Arg("/storage/emulated/0/gmmp/playlists/Café.m3u");
+        Assert.Contains("base64 -d", encodedUnicode, StringComparison.Ordinal);
+        Assert.All(encodedUnicode, ch => Assert.InRange(ch, (char)0x20, (char)0x7E));
+    }
+
+    [Fact]
+    public void TransportPhonePlaylistWriterBacksUpLocallyReplacesDeletesAndRestores()
+    {
+        var store = new InMemoryTransport();
+        store.Files["Road.m3u"] = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/Old.mp3\n");
+        var writer = new TransportPhonePlaylistWriter(store, Path.Combine(root, "backups"));
+
+        Guid opId = Guid.NewGuid();
+        PlaylistBackup backup = writer.Backup("Road.m3u", opId);
+        Assert.True(backup.Existed);
+        Assert.True(File.Exists(backup.BackupLocation));
+
+        writer.Replace("Road.m3u", ["Music/New.mp3"], CancellationToken.None);
+        Assert.Equal(["Music/New.mp3"], writer.Read("Road.m3u").Entries);
+
+        writer.Restore(backup);
+        Assert.Equal(["Music/Old.mp3"], writer.Read("Road.m3u").Entries);
+
+        PlaylistBackup missingBackup = writer.Backup("Created.m3u", Guid.NewGuid());
+        Assert.False(missingBackup.Existed);
+        writer.Replace("Created.m3u", ["Music/New.mp3"], CancellationToken.None);
+        Assert.True(writer.Read("Created.m3u").Exists);
+        writer.Restore(missingBackup);
+        Assert.False(writer.Read("Created.m3u").Exists);
+
+        Assert.Throws<ArgumentException>(() => writer.Read("../escape.m3u"));
+        Assert.Throws<ArgumentException>(() => writer.Delete("notes.txt", CancellationToken.None));
+    }
+
+    private static AdbPhoneTransport CreateTransport(IAdbProcessRunner runner, string? serial = null) =>
+        new(
+            "adb",
+            "gmmp/playlists",
+            mediaFolder: "Music",
+            deviceSerial: serial,
+            timeout: TimeSpan.FromSeconds(5),
+            processRunner: runner);
+
+    private static AdbProcessResult SingleDevice() =>
+        TextResult(0, "List of devices attached\nR5CX61K3EDV\tdevice\n");
+
+    private static AdbProcessResult TextResult(int exitCode, string stdout, string stderr = "") =>
+        new(exitCode, Encoding.UTF8.GetBytes(stdout), stderr);
+
+    private static byte[] BuildSnapshotFrame(params (string Name, byte[] Bytes)[] entries)
+    {
+        using var stream = new MemoryStream();
+        foreach ((string name, byte[] bytes) in entries)
+        {
+            byte[] header = Encoding.UTF8.GetBytes($"FILE\n{name}\n{bytes.Length}\n");
+            stream.Write(header, 0, header.Length);
+            stream.Write(bytes, 0, bytes.Length);
+        }
+
+        byte[] end = Encoding.UTF8.GetBytes("END\n");
+        stream.Write(end, 0, end.Length);
+        return stream.ToArray();
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(root))
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private sealed class FakeAdbRunner(
+        Func<string, IReadOnlyList<string>, CancellationToken, AdbProcessResult> run,
+        Func<string, IReadOnlyList<string>, Action<string>, CancellationToken, AdbProcessResult>? stream = null)
+        : IAdbProcessRunner
+    {
+        public AdbProcessResult Run(
+            string executablePath,
+            IReadOnlyList<string> arguments,
+            TimeSpan timeout,
+            CancellationToken cancellationToken) =>
+            run(executablePath, arguments, cancellationToken);
+
+        public AdbProcessResult RunStreamingLines(
+            string executablePath,
+            IReadOnlyList<string> arguments,
+            TimeSpan timeout,
+            Action<string> onLine,
+            CancellationToken cancellationToken) =>
+            stream != null
+                ? stream(executablePath, arguments, onLine, cancellationToken)
+                : run(executablePath, arguments, cancellationToken);
+    }
+
+    private sealed class InMemoryTransport : IPlaylistFileTransport
+    {
+        public Dictionary<string, byte[]> Files { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public byte[]? Read(string backingName) =>
+            Files.TryGetValue(backingName, out byte[]? bytes) ? bytes : null;
+
+        public void Replace(string backingName, byte[] content, CancellationToken cancellationToken = default) =>
+            Files[backingName] = content.ToArray();
+
+        public void Delete(string backingName, CancellationToken cancellationToken = default) =>
+            Files.Remove(backingName);
+    }
+
+    private sealed class ProgressCapture<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
+    }
+}

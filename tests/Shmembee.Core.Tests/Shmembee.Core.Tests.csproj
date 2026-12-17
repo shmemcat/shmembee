@@ -25,14 +25,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="..\..\src\Shmembee.Windows\WpdProtocol.cs"
-             Link="Windows\WpdProtocol.cs" />
-    <Compile Include="..\..\src\Shmembee.Windows\WpdSidecarPlaylistTransport.cs"
-             Link="Windows\WpdSidecarPlaylistTransport.cs" />
-    <Compile Include="..\..\src\Shmembee.Windows\WpdDiagnosticJournal.cs"
-             Link="Windows\WpdDiagnosticJournal.cs" />
-    <Compile Include="..\..\src\Shmembee.WpdSidecar\WpdOperations.cs"
-             Link="WpdSidecar\WpdOperations.cs" />
+    <Compile Include="..\..\src\Shmembee.Windows\AdbPhoneTransport.cs"
+             Link="Windows\AdbPhoneTransport.cs" />
   </ItemGroup>
 
   <ItemGroup>

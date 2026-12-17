@@ -223,7 +223,9 @@ namespace Shmembee.Application.Synchronization
                 }
 
                 return SynchronizationLifecycleResult.Succeeded(
-                    "Mobile playlist file generated and verified; the phone was not changed.",
+                    ReferenceEquals(phone, generatedOutput)
+                        ? "Phone playlist created and verified."
+                        : "Mobile playlist file generated and verified; the phone was not changed.",
                     null,
                     verified);
             }
@@ -299,11 +301,15 @@ namespace Shmembee.Application.Synchronization
                 if (generatedOutput.Read(backingName).Exists)
                 {
                     throw new InvalidOperationException(
-                        "Generated mobile playlist deletion verification failed.");
+                        ReferenceEquals(phone, generatedOutput)
+                            ? "Phone playlist deletion verification failed."
+                            : "Generated mobile playlist deletion verification failed.");
                 }
 
                 return SynchronizationLifecycleResult.Succeeded(
-                    "Generated mobile playlist deleted; the phone was not changed.");
+                    ReferenceEquals(phone, generatedOutput)
+                        ? "Phone playlist deleted and verified."
+                        : "Generated mobile playlist deleted; the phone was not changed.");
             }
             catch (Exception exception)
             {

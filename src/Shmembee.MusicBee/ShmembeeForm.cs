@@ -1164,9 +1164,8 @@ namespace MusicBeePlugin
                     + (deletes == 0
                         ? string.Empty
                         : "\r\n\r\n" + deletes + " playlist deletion(s) are included.")
-                    + "\r\n\r\nShmembee will back up and update MusicBee playlists on this PC "
-                    + "and generate mobile M3Us from the loaded snapshot. "
-                    + "Copy them to the phone manually; no device access is needed. "
+                    + "\r\n\r\nShmembee will back up your MusicBee playlists locally, then sync "
+                    + "the reviewed changes directly to MusicBee and your phone over ADB. "
                     + "If a later item fails, earlier successful changes remain applied.",
                 "Apply all reviewed changes",
                 MessageBoxButtons.OKCancel,

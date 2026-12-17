@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Text;
+using System.Threading;
 using Microsoft.Data.Sqlite;
 using MusicBeePlugin;
 using Shmembee.Application.Synchronization;
@@ -14,6 +16,7 @@ namespace Shmembee.Net48.Tests
     {
         private static readonly string[] MusicTracks = { @"D:\Music\Track.mp3" };
         private static readonly string[] PhoneTracks = { "Music/Track.mp3" };
+        private static readonly string[] VersionArgs = { "version" };
         private readonly string root = Path.Combine(
             Path.GetTempPath(),
             "shmembee-net48-" + Guid.NewGuid().ToString("N"));
@@ -27,7 +30,7 @@ namespace Shmembee.Net48.Tests
             var migrator = new DatabaseMigrator(dbPath);
             Assert.Equal(DatabaseMigrator.LatestSchemaVersion, migrator.ApplyPending());
 
-            var history = new SynchronizationHistoryStore(dbPath, exportsOnly: true);
+            var history = new SynchronizationHistoryStore(dbPath, exportsOnly: false);
             var music = new PlaylistState(
                 true,
                 PlaylistChecksum.Compute(MusicTracks),
@@ -49,7 +52,6 @@ namespace Shmembee.Net48.Tests
 
             history.Started(plan);
             history.Completed(plan, music, phone);
-            Assert.True(history.ConfirmExport(@"D:\Playlists\Road.m3u", "Road.m3u", "pair-net48", music, phone));
             Assert.NotNull(new AcceptedBaselineStore(dbPath).Load("pair-net48"));
         }
 
@@ -62,10 +64,12 @@ namespace Shmembee.Net48.Tests
             DesktopSettings defaults = settingsStore.Load();
             Assert.Equal("MLE S24U", defaults.DeviceName);
             Assert.Equal(@"D:\My Documents\Shmembee", defaults.PostSyncBackupPath);
+            Assert.Equal(DesktopSettings.DefaultAdbPath, defaults.AdbPath);
+            Assert.Equal("/storage/emulated/0", defaults.AndroidStorageRoot);
             settingsStore.Save(defaults);
 
             // Verify UTF-8 BOM tolerance on net48 DataContractJsonSerializer.
-            File.WriteAllText(settingsPath, File.ReadAllText(settingsPath), System.Text.Encoding.UTF8);
+            File.WriteAllText(settingsPath, File.ReadAllText(settingsPath), Encoding.UTF8);
             Assert.Equal("MLE S24U", settingsStore.Load().DeviceName);
 
             var manualStore = new ManualTrackMatchStore(Path.Combine(root, "manual.json"));
@@ -76,67 +80,27 @@ namespace Shmembee.Net48.Tests
         }
 
         [Fact]
-        public void SidecarProcessRunnerRoundTripsUtf8OnNet48X86()
+        public void AdbProcessRunnerWorksOnNet48X86()
         {
-            string sidecarExe = FindSidecarExecutable();
-            Assert.True(
-                File.Exists(sidecarExe),
-                $"Expected built sidecar executable at '{sidecarExe}'.");
-
-            const string unicodeDevice = "Café 日本語 — MissingNet48Device";
-            var transport = new WpdSidecarPlaylistTransport(
-                sidecarExe,
-                unicodeDevice,
-                "Internal storage",
-                "gmmp/playlists",
-                TimeSpan.FromSeconds(15),
-                diagnosticsPath: Path.Combine(root, "diag"));
-
-            IOException failure = Assert.Throws<IOException>(() => transport.Probe());
-            Assert.Contains(unicodeDevice, failure.Message, StringComparison.Ordinal);
-        }
-
-        private static string FindSidecarExecutable()
-        {
-            string? current = AppDomain.CurrentDomain.BaseDirectory;
-            while (!string.IsNullOrEmpty(current))
+            var runner = new AdbProcessRunner();
+            string adbPath = DesktopSettings.DefaultAdbPath;
+            if (File.Exists(adbPath))
             {
-                if (File.Exists(Path.Combine(current, "Shmembee.sln")))
-                {
-#if DEBUG
-                    const string configuration = "Debug";
-#else
-                    const string configuration = "Release";
-#endif
-                    string configured = Path.Combine(
-                        current,
-                        "src",
-                        "Shmembee.WpdSidecar",
-                        "bin",
-                        "x86",
-                        configuration,
-                        "net48",
-                        "Shmembee.WpdSidecar.exe");
-                    if (File.Exists(configured))
-                    {
-                        return configured;
-                    }
-
-                    return Path.Combine(
-                        current,
-                        "src",
-                        "Shmembee.WpdSidecar",
-                        "bin",
-                        "x86",
-                        "Release",
-                        "net48",
-                        "Shmembee.WpdSidecar.exe");
-                }
-
-                current = Directory.GetParent(current)?.FullName;
+                AdbProcessResult result = runner.Run(
+                    adbPath,
+                    VersionArgs,
+                    TimeSpan.FromSeconds(10),
+                    CancellationToken.None);
+                Assert.Equal(0, result.ExitCode);
+                string versionOutput = Encoding.UTF8.GetString(result.StandardOutput);
+                Assert.Contains("Android Debug Bridge", versionOutput, StringComparison.Ordinal);
             }
-
-            throw new InvalidOperationException("Could not locate Shmembee.sln above test output directory.");
+            else
+            {
+                var transport = new AdbPhoneTransport("adb", "gmmp/playlists", "Music");
+                Assert.Equal("/storage/emulated/0/gmmp/playlists", transport.RemotePlaylistDirectory);
+                Assert.Equal("/storage/emulated/0/Music", transport.RemoteMediaDirectory);
+            }
         }
 
         public void Dispose()

@@ -4,6 +4,7 @@ using MusicBeePlugin;
 using Shmembee.Application.Ports;
 using Shmembee.Core.Reconciliation;
 using Shmembee.Infrastructure.Persistence;
+using Shmembee.Infrastructure.Playlists;
 using Shmembee.Infrastructure.Settings;
 
 namespace Shmembee.MusicBee.Tests;
@@ -14,7 +15,7 @@ public sealed class OfflineApplyTests : IDisposable
     private const string Second = @"D:\Music\Artist\Album\02 - Artist - Second.mp3";
     private const string PhoneFirst = "Music/Artist/Album/01 - Artist - First.mp3";
     private const string PhoneSecond = "Music/Artist/Album/02 - Artist - Second.mp3";
-    private readonly string root = Path.Combine(Path.GetTempPath(), "shmembee-offline-" + Guid.NewGuid().ToString("N"));
+    private readonly string root = Path.Combine(Path.GetTempPath(), "shmembee-sync-" + Guid.NewGuid().ToString("N"));
     private readonly Dictionary<string, string[]> playlists = new();
     private readonly FakePhone phone = new();
     private int libraryReads;
@@ -121,22 +122,24 @@ public sealed class OfflineApplyTests : IDisposable
     }
 
     [Fact]
-    public void MusicBeeOnlyPlaylistExportsOfflineWithOrderAndDuplicatesPreserved()
+    public void MusicBeeOnlyPlaylistSyncsDirectlyToPhoneWithOrderAndDuplicatesPreserved()
     {
         PlaylistSyncController controller = Controller("Road");
         playlists["Road"] = [First, Second, First];
         phone.Files.Clear();
         var row = Assert.Single(controller.RefreshPlaylistRows());
-        phone.Disconnected = true;
         var result = controller.ApplyAll([Draft(row, PlaylistLandingAction.TakeMusicBee)], default);
         Assert.Equal(1, result.SucceededCount);
-        string export = Assert.Single(Directory.GetFiles(Path.Combine(root, "exports"), "*.m3u", SearchOption.AllDirectories));
-        Assert.Equal(new[] { PhoneFirst, PhoneSecond, PhoneFirst }.Select(path => "/storage/emulated/0/" + path), File.ReadAllLines(export));
+        byte[]? written = phone.Read("Road.m3u");
+        Assert.NotNull(written);
+        Assert.Equal(
+            new[] { PhoneFirst, PhoneSecond, PhoneFirst }.Select(path => "/storage/emulated/0/" + path),
+            Encoding.UTF8.GetString(written!).Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries));
         Assert.Equal(0, writes);
     }
 
     [Fact]
-    public void PhoneOnlyPlaylistImportsIntoMusicBeeOfflineAndUpdatesCachedRow()
+    public void PhoneOnlyPlaylistImportsIntoMusicBeeWithoutPhoneAccess()
     {
         PlaylistSyncController controller = Controller("Road");
         playlists.Clear();
@@ -152,18 +155,31 @@ public sealed class OfflineApplyTests : IDisposable
     }
 
     [Fact]
-    public void MusicBeeBackupFailurePreventsAllMutations()
+    public void DisconnectedPhonePreflightPreventsMusicBeeMutations()
     {
         PlaylistSyncController controller = Controller("Road");
         var row = Assert.Single(controller.RefreshPlaylistRows());
         phone.Disconnected = true;
+        var result = controller.ApplyAll([Draft(row, PlaylistLandingAction.TakePhone)], default);
+        Assert.Equal(0, result.SucceededCount);
+        Assert.Equal(1, result.NotStartedCount);
+        Assert.Equal(1, result.FailedCount);
+        Assert.Equal(0, writes);
+        Assert.Equal([First], playlists["Road"]);
+    }
+
+    [Fact]
+    public void MusicBeeBackupFailurePreventsAllMutations()
+    {
+        PlaylistSyncController controller = Controller("Road");
+        var row = Assert.Single(controller.RefreshPlaylistRows());
         File.WriteAllText(Path.Combine(root, "backups", "MusicBee Playlists"), "blocks backup directory creation");
         var result = controller.ApplyAll([Draft(row, PlaylistLandingAction.TakePhone)], default);
         Assert.Equal(0, result.SucceededCount);
         Assert.Equal(1, result.NotStartedCount);
         Assert.Equal(1, result.FailedCount);
         Assert.Equal(0, writes);
-        Assert.Empty(Directory.GetFiles(Path.Combine(root, "exports"), "*.m3u", SearchOption.AllDirectories));
+        Assert.Equal(0, phone.WriteCount);
     }
 
     [Fact]
@@ -171,48 +187,55 @@ public sealed class OfflineApplyTests : IDisposable
     {
         PlaylistSyncController controller = Controller("Road");
         var row = Assert.Single(controller.RefreshPlaylistRows());
-        phone.Disconnected = true;
         var draft = Draft(row, PlaylistLandingAction.TakePhone);
         var result = controller.ApplyAll([draft, draft], default);
         Assert.Equal(0, result.SucceededCount);
         Assert.Equal(2, result.NotStartedCount);
         Assert.Equal(0, writes);
+        Assert.Equal(0, phone.WriteCount);
     }
 
     [Fact]
-    public void ApplySeveralBatchesAfterDisconnectDoesNotReadPhoneOrLibraryAgain()
+    public void ApplyDirectlyUpdatesPhoneAndMusicBeeAndCommitsBaselineImmediately()
     {
         PlaylistSyncController controller = Controller("Road", "Mix");
         var rows = controller.RefreshPlaylistRows();
         Assert.All(rows, row => Assert.NotNull(row.Diff));
-        phone.Disconnected = true;
-        var first = controller.ApplyAll([Draft(rows[0], PlaylistLandingAction.TakePhone)], default);
-        var second = controller.ApplyAll([Draft(rows[1], PlaylistLandingAction.TakeMusicBee)], default);
+
+        HarnessPlaylistRow roadRow = Assert.Single(rows, item => item.DisplayName == "Road");
+        HarnessPlaylistRow mixRow = Assert.Single(rows, item => item.DisplayName == "Mix");
+        var first = controller.ApplyAll([Draft(roadRow, PlaylistLandingAction.TakePhone)], default);
+        var second = controller.ApplyAll([Draft(mixRow, PlaylistLandingAction.TakeMusicBee)], default);
+
         Assert.Equal(1, first.SucceededCount);
         Assert.Equal(1, second.SucceededCount);
         Assert.Equal(0, first.FailedCount + second.FailedCount);
         Assert.Equal(1, phone.MediaReads);
         Assert.Equal(1, phone.PlaylistReads);
         Assert.Equal(1, libraryReads);
-        Assert.Equal(1, writes); // Taking the existing MusicBee order needs no MusicBee rewrite.
+        Assert.Equal(1, writes);
+        Assert.Equal(2, phone.WriteCount);
+        Assert.Equal([Second], playlists["Road"]);
+        Assert.Equal([First], playlists["Mix"]);
+        Assert.Contains(PhoneFirst, Encoding.UTF8.GetString(phone.Read("Mix.m3u")!), StringComparison.Ordinal);
         Assert.All(controller.LoadedRows, row => Assert.Null(row.Diff));
-        Assert.Equal(2, Directory.GetFiles(Path.Combine(root, "exports"), "*.m3u", SearchOption.AllDirectories).Length);
         Assert.Single(Directory.GetDirectories(Path.Combine(root, "backups", "Backups", "Mobile Playlist Backups")));
-        var before = Directory.GetFiles(Path.Combine(root, "backups", "MusicBee Playlists"), rows[0].DisplayName + ".m3u", SearchOption.AllDirectories);
+        var before = Directory.GetFiles(Path.Combine(root, "backups", "MusicBee Playlists"), roadRow.DisplayName + ".m3u", SearchOption.AllDirectories);
         Assert.Contains(before, path => File.ReadAllText(path).Contains(First, StringComparison.Ordinal));
-        Assert.Null(new AcceptedBaselineStore(Path.Combine(root, "shmembee.db")).Load(rows[0].RowId));
-        Assert.All(controller.ReadHistory(), item => Assert.Equal("exported", item.Status));
-        var retry = controller.ApplyAll([Draft(rows[0], PlaylistLandingAction.TakePhone)], default);
+        Assert.NotNull(new AcceptedBaselineStore(Path.Combine(root, "shmembee.db")).Load(roadRow.RowId));
+        Assert.NotNull(new AcceptedBaselineStore(Path.Combine(root, "shmembee.db")).Load(mixRow.RowId));
+        Assert.All(controller.ReadHistory(), item => Assert.Equal("completed", item.Status));
+
+        var retry = controller.ApplyAll([Draft(roadRow, PlaylistLandingAction.TakePhone)], default);
         Assert.Equal(0, retry.SucceededCount);
         Assert.Equal(1, retry.NotStartedCount);
     }
 
     [Fact]
-    public void FailedMusicBeeMutationRollsBackOnlyThatPlaylistAndKeepsOtherExports()
+    public void FailedMusicBeeMutationRollsBackOnlyThatPlaylistAndKeepsOtherPhoneSyncs()
     {
         PlaylistSyncController controller = Controller("A", "B", "C");
         var rows = controller.RefreshPlaylistRows();
-        phone.Disconnected = true;
         failPlaylist = "B";
         var result = controller.ApplyAll(rows.Select(row => Draft(row, PlaylistLandingAction.TakePhone)).ToList(), default);
         Assert.Equal(2, result.SucceededCount);
@@ -220,18 +243,47 @@ public sealed class OfflineApplyTests : IDisposable
         Assert.Equal([Second], playlists["A"]);
         Assert.Equal([First], playlists["B"]);
         Assert.Equal([Second], playlists["C"]);
-        var exports = Directory.GetFiles(Path.Combine(root, "exports"), "*.m3u", SearchOption.AllDirectories);
-        Assert.Equal(2, exports.Length);
-        Assert.DoesNotContain(exports, file => Path.GetFileName(file) == "B.m3u");
         Assert.Equal(1, phone.MediaReads);
     }
 
     [Fact]
-    public void CancellationDuringMutationRestoresMusicBeeAndLeavesNoExport()
+    public void PhoneWriteFailureRollsBackMusicBeeToOriginalState()
+    {
+        PlaylistSyncController controller = Controller("Road");
+        playlists["Road"] = [First];
+        var row = Assert.Single(controller.RefreshPlaylistRows());
+        phone.FailWriteBackingName = "Road.m3u";
+
+        // TakeMusicBee changes phone (fails), while MusicBee stays First.
+        // Force a merge that changes BOTH sides so MusicBee rollback is proven.
+        var draft = PlaylistReviewDraft.Create(row);
+        draft.Action = PlaylistLandingAction.Custom;
+        draft.OrderSide = PlaylistSide.MusicBee;
+        draft.IsConfirmed = true;
+        foreach (PlaylistOccurrence occurrence in row.Diff!.Occurrences)
+        {
+            if (occurrence.Membership == OccurrenceMembership.PhoneOnly)
+            {
+                draft.PhoneOccurrenceKeys.Add(occurrence.Key);
+            }
+            else
+            {
+                draft.MusicBeeOccurrenceKeys.Add(occurrence.Key);
+            }
+        }
+
+        var result = controller.ApplyAll([draft], default);
+        Assert.Equal(0, result.SucceededCount);
+        Assert.Equal(1, result.FailedCount);
+        Assert.Equal([First], playlists["Road"]);
+        Assert.Contains(PhoneSecond, Encoding.UTF8.GetString(phone.Read("Road.m3u")!), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CancellationDuringMutationRestoresMusicBeeAndLeavesPhoneUnchanged()
     {
         PlaylistSyncController controller = Controller("A", "B");
         var rows = controller.RefreshPlaylistRows();
-        phone.Disconnected = true;
         using var cancellation = new CancellationTokenSource();
         afterWrite = cancellation.Cancel;
         var result = controller.ApplyAll(rows.Select(row => Draft(row, PlaylistLandingAction.TakePhone)).ToList(), cancellation.Token);
@@ -239,39 +291,21 @@ public sealed class OfflineApplyTests : IDisposable
         Assert.Equal(1, result.NotStartedCount);
         Assert.Equal(0, result.SucceededCount);
         Assert.Equal([First], playlists["A"]);
-        Assert.Empty(Directory.GetFiles(Path.Combine(root, "exports"), "*.m3u", SearchOption.AllDirectories));
+        Assert.Equal(0, phone.WriteCount);
     }
 
     [Fact]
-    public void PhoneOnlyDeletionProducesManualInstructionsWithoutDeviceAccess()
+    public void PhoneOnlyDeletionRemovesPlaylistDirectlyFromPhoneAfterLocalBackup()
     {
         PlaylistSyncController controller = Controller("Road");
         phone.Files.Add(new PhonePlaylistContent("extra", "Extra.m3u", Encoding.UTF8.GetBytes(PhoneSecond + "\n")));
         var rows = controller.RefreshPlaylistRows();
-        phone.Disconnected = true;
         var extra = Assert.Single(rows, row => row.PhoneName == "Extra");
         var result = controller.ApplyAll([Draft(extra, PlaylistLandingAction.TakeMusicBee)], default);
         Assert.Equal(1, result.SucceededCount);
-        string manifest = Assert.Single(Directory.GetFiles(Path.Combine(root, "exports"), "TRANSFER.txt", SearchOption.AllDirectories));
-        Assert.Contains("DELETE MANUALLY from the phone playlist folder: Extra.m3u", File.ReadAllText(manifest), StringComparison.Ordinal);
-        Assert.Empty(Directory.GetFiles(Path.Combine(root, "exports"), "*.m3u", SearchOption.AllDirectories));
+        Assert.Null(phone.Read("Extra.m3u"));
         Assert.Equal(0, writes);
-    }
-
-    [Fact]
-    public void ExplicitRefreshConfirmsManualCopyEvenWhenPhoneObjectIdChanges()
-    {
-        PlaylistSyncController controller = Controller("Road");
-        var row = Assert.Single(controller.RefreshPlaylistRows());
-        var result = controller.ApplyAll([Draft(row, PlaylistLandingAction.TakeMusicBee)], default);
-        Assert.Equal(1, result.SucceededCount);
-        string export = Assert.Single(Directory.GetFiles(Path.Combine(root, "exports"), "*.m3u", SearchOption.AllDirectories));
-        phone.Files.Clear();
-        phone.Files.Add(new PhonePlaylistContent("new-object-id", "Road.m3u", File.ReadAllBytes(export)));
-        var refreshed = Assert.Single(controller.RefreshPlaylistRows());
-        Assert.NotEqual(row.RowId, refreshed.RowId);
-        Assert.NotNull(new AcceptedBaselineStore(Path.Combine(root, "shmembee.db")).Load(refreshed.RowId));
-        Assert.Equal("completed", Assert.Single(controller.ReadHistory()).Status);
+        Assert.NotEmpty(Directory.GetFiles(Path.Combine(root, "phone-backups"), "Extra.m3u", SearchOption.AllDirectories));
     }
 
     [Fact]
@@ -350,7 +384,7 @@ public sealed class OfflineApplyTests : IDisposable
             GeneratedPlaylistPath = Path.Combine(root, "exports"),
             PostSyncBackupPath = Path.Combine(root, "backups"),
             DatabasePath = Path.Combine(root, "shmembee.db"),
-            BackupPath = Path.Combine(root, "unused")
+            BackupPath = Path.Combine(root, "phone-backups")
         });
         foreach (string name in names)
         {
@@ -384,7 +418,11 @@ public sealed class OfflineApplyTests : IDisposable
                 _ => string.Empty
             }
         };
-        return new PlaylistSyncController(api, root, phone, phone);
+        var phoneWriter = new TransportPhonePlaylistWriter(
+            phone,
+            Path.Combine(root, "phone-backups"),
+            new DeterministicM3uWriter(pathPrefix: "/storage/emulated/0/"));
+        return new PlaylistSyncController(api, root, phone, phone, phoneWriter, phone);
     }
 
     private static PlaylistReviewDraft Draft(HarnessPlaylistRow row, PlaylistLandingAction action)
@@ -396,25 +434,68 @@ public sealed class OfflineApplyTests : IDisposable
         return draft;
     }
 
-    private sealed class FakePhone : IPhonePlaylistSnapshotReader, IProgressivePhoneMediaPathReader
+    private sealed class FakePhone :
+        IPhonePlaylistSnapshotReader,
+        IProgressivePhoneMediaPathReader,
+        IPlaylistFileTransport,
+        IPhoneConnectionProbe
     {
         public bool Disconnected { get; set; }
+        public string? FailWriteBackingName { get; set; }
         public int MediaReads { get; private set; }
         public int PlaylistReads { get; private set; }
+        public int WriteCount { get; private set; }
         public List<PhonePlaylistContent> Files { get; } = [];
+
+        public void Probe(CancellationToken cancellationToken = default)
+        {
+            if (Disconnected) { throw new IOException("Phone disconnected"); }
+        }
+
         public IReadOnlyList<PhonePlaylistContent> ReadPlaylistSnapshot()
         {
             if (Disconnected) { throw new IOException("Phone disconnected"); }
             PlaylistReads++;
-            return Files;
+            return Files.ToList();
         }
+
         public IReadOnlyList<string> ReadMediaPaths() => ReadMediaPaths(default);
+
         public IReadOnlyList<string> ReadMediaPaths(CancellationToken token, IProgress<PhoneMediaTraversalProgress>? progress = null)
         {
             if (Disconnected) { throw new IOException("Phone disconnected"); }
             token.ThrowIfCancellationRequested();
             MediaReads++;
             return [PhoneFirst, PhoneSecond];
+        }
+
+        public byte[]? Read(string backingName)
+        {
+            if (Disconnected) { throw new IOException("Phone disconnected"); }
+            return Files.FirstOrDefault(item =>
+                string.Equals(item.BackingName, backingName, StringComparison.OrdinalIgnoreCase))?.Content;
+        }
+
+        public void Replace(string backingName, byte[] content, CancellationToken cancellationToken = default)
+        {
+            if (Disconnected) { throw new IOException("Phone disconnected"); }
+            cancellationToken.ThrowIfCancellationRequested();
+            if (string.Equals(FailWriteBackingName, backingName, StringComparison.OrdinalIgnoreCase))
+            {
+                FailWriteBackingName = null;
+                throw new IOException("Simulated ADB push failure");
+            }
+
+            WriteCount++;
+            Files.RemoveAll(item => string.Equals(item.BackingName, backingName, StringComparison.OrdinalIgnoreCase));
+            Files.Add(new PhonePlaylistContent(backingName, backingName, content.ToArray()));
+        }
+
+        public void Delete(string backingName, CancellationToken cancellationToken = default)
+        {
+            if (Disconnected) { throw new IOException("Phone disconnected"); }
+            cancellationToken.ThrowIfCancellationRequested();
+            Files.RemoveAll(item => string.Equals(item.BackingName, backingName, StringComparison.OrdinalIgnoreCase));
         }
     }
 
