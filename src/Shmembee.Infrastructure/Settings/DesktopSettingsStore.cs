@@ -1,11 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
-using System.Text.RegularExpressions;
+using System.Xml;
 using Shmembee.Application.Desktop;
+using Shmembee.Infrastructure.Persistence;
 
 namespace Shmembee.Infrastructure.Settings
 {
@@ -158,7 +158,7 @@ namespace Shmembee.Infrastructure.Settings
 
             try
             {
-                using (FileStream stream = File.OpenRead(settingsPath))
+                using (MemoryStream stream = AtomicFileWriter.OpenJsonReadStream(settingsPath))
                 {
                     var serializer = new DataContractJsonSerializer(typeof(DesktopSettings));
                     var settings = serializer.ReadObject(stream) as DesktopSettings;
@@ -166,16 +166,15 @@ namespace Shmembee.Infrastructure.Settings
                 }
             }
             catch (Exception exception) when (
-                exception is IOException
-                || exception is SerializationException
-                || exception is InvalidDataContractException
-                || exception is UnauthorizedAccessException)
+                exception is SerializationException
+                || exception is XmlException
+                || exception is InvalidDataContractException)
             {
-                return LoadLegacyJson();
+                return new DesktopSettings();
             }
         }
 
-        public void Save(DesktopSettings settings)
+        public DesktopSettings Save(DesktopSettings settings)
         {
             if (settings == null)
             {
@@ -183,47 +182,19 @@ namespace Shmembee.Infrastructure.Settings
             }
 
             DesktopSettings validated = Validate(settings);
-            string? directory = Path.GetDirectoryName(settingsPath);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            string temporaryPath = settingsPath + ".tmp";
-            try
-            {
-                using (var stream = new FileStream(
-                    temporaryPath,
-                    FileMode.Create,
-                    FileAccess.Write,
-                    FileShare.None))
+            AtomicFileWriter.Write(
+                settingsPath,
+                stream =>
                 {
                     var serializer = new DataContractJsonSerializer(typeof(DesktopSettings));
                     serializer.WriteObject(stream, validated);
-                    stream.Flush();
-                }
-
-                if (File.Exists(settingsPath))
-                {
-                    File.Replace(temporaryPath, settingsPath, null);
-                }
-                else
-                {
-                    File.Move(temporaryPath, settingsPath);
-                }
-            }
-            finally
-            {
-                if (File.Exists(temporaryPath))
-                {
-                    File.Delete(temporaryPath);
-                }
-            }
+                });
+            return validated;
         }
 
         private static DesktopSettings Validate(DesktopSettings settings)
         {
-            var validated = new DesktopSettings
+            return new DesktopSettings
             {
                 DeviceName = OptionalOrDefault(
                     settings.DeviceName,
@@ -253,160 +224,6 @@ namespace Shmembee.Infrastructure.Settings
                     settings.GeneratedPlaylistPath,
                     DesktopSettings.DefaultGeneratedPlaylistPath)
             };
-            return validated;
-        }
-
-        private DesktopSettings LoadLegacy()
-        {
-            try
-            {
-                using (FileStream stream = File.OpenRead(settingsPath))
-                {
-                    var serializer = new DataContractJsonSerializer(
-                        typeof(LegacyDesktopSettings));
-                    var legacy = serializer.ReadObject(stream) as LegacyDesktopSettings;
-                    if (legacy == null)
-                    {
-                        return new DesktopSettings();
-                    }
-
-                    return Validate(new DesktopSettings
-                    {
-                        DeviceName = legacy.DeviceName ?? DesktopSettings.DefaultDeviceName,
-                        StorageName = legacy.StorageName ?? DesktopSettings.DefaultStorageName,
-                        PlaylistFolder =
-                            legacy.PlaylistFolder ?? DesktopSettings.DefaultPlaylistFolder,
-                        PhoneMediaFolder = DesktopSettings.DefaultPhoneMediaFolder,
-                        TimeoutSeconds = legacy.TimeoutSeconds,
-                        DatabasePath = legacy.DatabasePath ?? string.Empty,
-                        BackupPath = legacy.BackupPath ?? string.Empty,
-                        PlaylistSyncWarningAcknowledged =
-                            legacy.PlaylistSyncWarningAcknowledged,
-                        PlaylistAssociations = (legacy.PlaylistAssociations
-                                ?? new List<LegacyPlaylistAssociation>())
-                            .Select(item => new PlaylistAssociation(
-                                item.PlaylistId ?? string.Empty,
-                                item.PhoneBackingName ?? string.Empty,
-                                item.MusicBeePlaylistName))
-                            .ToList()
-                    });
-                }
-            }
-            catch (Exception exception) when (
-                exception is IOException
-                || exception is SerializationException
-                || exception is InvalidDataContractException
-                || exception is UnauthorizedAccessException)
-            {
-                return new DesktopSettings();
-            }
-        }
-
-        private DesktopSettings LoadLegacyJson()
-        {
-            try
-            {
-                string json = File.ReadAllText(settingsPath);
-                var settings = new DesktopSettings
-                {
-                    DeviceName = JsonString(json, "DeviceName")
-                        ?? DesktopSettings.DefaultDeviceName,
-                    StorageName = JsonString(json, "StorageName")
-                        ?? DesktopSettings.DefaultStorageName,
-                    PlaylistFolder = JsonString(json, "PlaylistFolder")
-                        ?? DesktopSettings.DefaultPlaylistFolder,
-                    PhoneMediaFolder = JsonString(json, "PhoneMediaFolder")
-                        ?? DesktopSettings.DefaultPhoneMediaFolder,
-                    DatabasePath = JsonString(json, "DatabasePath") ?? string.Empty,
-                    BackupPath = JsonString(json, "BackupPath") ?? string.Empty
-                };
-                string? timeout = JsonNumber(json, "TimeoutSeconds");
-                settings.TimeoutSeconds = int.TryParse(timeout, out int seconds)
-                    ? seconds
-                    : 300;
-                MatchCollection associations = Regex.Matches(
-                    json,
-                    "\\{[^{}]*\\\"PlaylistId\\\"\\s*:\\s*\\\"(?<id>[^\\\"]+)\\\""
-                        + "[^{}]*\\\"PhoneBackingName\\\"\\s*:\\s*\\\"(?<phone>[^\\\"]+)\\\""
-                        + "[^{}]*\\\"MusicBeePlaylistName\\\"\\s*:\\s*\\\"(?<name>[^\\\"]*)\\\""
-                        + "[^{}]*\\}",
-                    RegexOptions.CultureInvariant);
-                foreach (Match match in associations)
-                {
-                    settings.PlaylistAssociations.Add(new PlaylistAssociation(
-                        match.Groups["id"].Value,
-                        match.Groups["phone"].Value,
-                        match.Groups["name"].Value));
-                }
-
-                return Validate(settings);
-            }
-            catch (Exception exception) when (
-                exception is IOException || exception is UnauthorizedAccessException)
-            {
-                return new DesktopSettings();
-            }
-        }
-
-        private static string? JsonString(string json, string property)
-        {
-            Match match = Regex.Match(
-                json,
-                "\\\"" + Regex.Escape(property)
-                    + "\\\"\\s*:\\s*\\\"(?<value>[^\\\"]*)\\\"",
-                RegexOptions.CultureInvariant);
-            return match.Success ? match.Groups["value"].Value : null;
-        }
-
-        private static string? JsonNumber(string json, string property)
-        {
-            Match match = Regex.Match(
-                json,
-                "\\\"" + Regex.Escape(property)
-                    + "\\\"\\s*:\\s*(?<value>-?\\d+)",
-                RegexOptions.CultureInvariant);
-            return match.Success ? match.Groups["value"].Value : null;
-        }
-
-        [DataContract]
-        private sealed class LegacyDesktopSettings
-        {
-            [DataMember(Order = 1, EmitDefaultValue = false)]
-            public string? DeviceName { get; set; }
-
-            [DataMember(Order = 2, EmitDefaultValue = false)]
-            public string? StorageName { get; set; }
-
-            [DataMember(Order = 3, EmitDefaultValue = false)]
-            public string? PlaylistFolder { get; set; }
-
-            [DataMember(Order = 4)]
-            public int TimeoutSeconds { get; set; }
-
-            [DataMember(Order = 5, EmitDefaultValue = false)]
-            public string? DatabasePath { get; set; }
-
-            [DataMember(Order = 6, EmitDefaultValue = false)]
-            public string? BackupPath { get; set; }
-
-            [DataMember(Order = 7)]
-            public bool PlaylistSyncWarningAcknowledged { get; set; }
-
-            [DataMember(Order = 8, EmitDefaultValue = false)]
-            public List<LegacyPlaylistAssociation>? PlaylistAssociations { get; set; }
-        }
-
-        [DataContract]
-        private sealed class LegacyPlaylistAssociation
-        {
-            [DataMember(Order = 1, EmitDefaultValue = false)]
-            public string? PlaylistId { get; set; }
-
-            [DataMember(Order = 2, EmitDefaultValue = false)]
-            public string? PhoneBackingName { get; set; }
-
-            [DataMember(Order = 3, EmitDefaultValue = false)]
-            public string? MusicBeePlaylistName { get; set; }
         }
 
         private static List<PlaylistAssociation> ValidateAssociations(
@@ -465,7 +282,9 @@ namespace Shmembee.Infrastructure.Settings
             string folder = value!.Trim().Replace('\\', '/').Trim('/');
             if (folder.Length == 0
                 || folder == "."
+                || folder == ".."
                 || folder.IndexOf(':') >= 0
+                || folder.IndexOf("//", StringComparison.Ordinal) >= 0
                 || folder.StartsWith("./", StringComparison.Ordinal)
                 || folder.EndsWith("/.", StringComparison.Ordinal)
                 || folder.IndexOf("/./", StringComparison.Ordinal) >= 0

@@ -36,9 +36,20 @@ namespace Shmembee.Infrastructure.Persistence
             };
 
         public SynchronizationPlan ToPlan(string playlistId) => new SynchronizationPlan(
-            OperationId, playlistId, Name, MusicBeeUrl, PhoneBackingName, true,
-            MusicBeeChecksum, PhoneChecksum,
-            Tracks.Select(track => new SynchronizationTrack(track.Id, track.MusicBeeUrl, track.PhonePath)));
+            OperationId,
+            playlistId,
+            Name ?? string.Empty,
+            MusicBeeUrl ?? string.Empty,
+            PhoneBackingName ?? string.Empty,
+            true,
+            MusicBeeChecksum ?? string.Empty,
+            PhoneChecksum ?? string.Empty,
+            (Tracks ?? new List<PendingExportTrack>())
+                .Where(track => track != null)
+                .Select(track => new SynchronizationTrack(
+                    track.Id ?? string.Empty,
+                    track.MusicBeeUrl ?? string.Empty,
+                    track.PhonePath ?? string.Empty)));
     }
 
     [DataContract]

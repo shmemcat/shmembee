@@ -16,6 +16,7 @@
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
+    <Compile Include="../../src/Shmembee.MusicBee/PhoneTrackResolutionService.cs" Link="Host/PhoneTrackResolutionService.cs" />
     <Compile Include="../../src/Shmembee.MusicBee/PlaylistSyncController.cs" Link="Host/PlaylistSyncController.cs" />
     <Compile Include="../../src/Shmembee.MusicBee/PlaylistReviewDraft.cs" Link="Host/PlaylistReviewDraft.cs" />
     <Compile Include="../../src/Shmembee.MusicBee/MusicBeeInterface.cs" Link="Host/MusicBeeInterface.cs" />

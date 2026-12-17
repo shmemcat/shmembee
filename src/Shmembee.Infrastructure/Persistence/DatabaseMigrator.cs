@@ -8,6 +8,8 @@ namespace Shmembee.Infrastructure.Persistence
 {
     public sealed class DatabaseMigrator
     {
+        public const int LatestSchemaVersion = 5;
+
         private static readonly IReadOnlyList<Migration> Migrations = new[]
         {
             new Migration(
@@ -121,31 +123,34 @@ CREATE TABLE pending_playlist_exports (
     payload TEXT NOT NULL,
     PRIMARY KEY(musicbee_url, phone_backing_name)
 );
+"),
+            new Migration(
+                5,
+                "history and baseline indexes",
+                @"
+CREATE INDEX IF NOT EXISTS ix_sync_operations_started_utc
+    ON sync_operations(started_utc DESC, id DESC);
+CREATE INDEX IF NOT EXISTS ix_accepted_sync_baselines_operation_id
+    ON accepted_sync_baselines(operation_id);
 ")
         };
 
+        private readonly string databasePath;
         private readonly string connectionString;
 
         public DatabaseMigrator(string databasePath)
         {
-            if (string.IsNullOrWhiteSpace(databasePath))
+            this.databasePath = SqliteDatabase.ValidateDatabasePath(databasePath);
+            if (!SqliteDatabase.IsInMemory(this.databasePath))
             {
-                throw new ArgumentException(
-                    "A database path is required.",
-                    nameof(databasePath));
+                string? directory = Path.GetDirectoryName(this.databasePath);
+                if (!string.IsNullOrEmpty(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
             }
 
-            string? directory = Path.GetDirectoryName(Path.GetFullPath(databasePath));
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            connectionString = new SqliteConnectionStringBuilder
-            {
-                DataSource = databasePath,
-                Mode = SqliteOpenMode.ReadWriteCreate
-            }.ToString();
+            connectionString = SqliteDatabase.BuildConnectionString(this.databasePath);
         }
 
         public int ApplyPending()
@@ -153,38 +158,46 @@ CREATE TABLE pending_playlist_exports (
             using (var connection = new SqliteConnection(connectionString))
             {
                 connection.Open();
-                EnableForeignKeys(connection);
-                EnsureMigrationTable(connection);
-
-                int currentVersion = GetCurrentVersion(connection);
-                foreach (Migration migration in Migrations)
+                SqliteDatabase.ConfigureConnection(
+                    connection,
+                    enableWal: !SqliteDatabase.IsInMemory(databasePath));
+                using (SqliteTransaction transaction =
+                    SqliteDatabase.BeginImmediateTransaction(connection))
                 {
-                    if (migration.Version <= currentVersion)
+                    EnsureMigrationTable(connection, transaction);
+                    int currentVersion = GetCurrentVersion(connection, transaction);
+                    if (currentVersion > LatestSchemaVersion)
                     {
-                        continue;
+                        throw new InvalidOperationException(
+                            "Database schema version " + currentVersion
+                                + " is newer than supported version "
+                                + LatestSchemaVersion + ".");
                     }
 
-                    ApplyMigration(connection, migration);
-                    currentVersion = migration.Version;
+                    foreach (Migration migration in Migrations)
+                    {
+                        if (migration.Version <= currentVersion)
+                        {
+                            continue;
+                        }
+
+                        ApplyMigration(connection, transaction, migration);
+                        currentVersion = migration.Version;
+                    }
+
+                    transaction.Commit();
+                    return currentVersion;
                 }
-
-                return currentVersion;
             }
         }
 
-        private static void EnableForeignKeys(SqliteConnection connection)
+        private static void EnsureMigrationTable(
+            SqliteConnection connection,
+            SqliteTransaction transaction)
         {
             using (SqliteCommand command = connection.CreateCommand())
             {
-                command.CommandText = "PRAGMA foreign_keys = ON;";
-                command.ExecuteNonQuery();
-            }
-        }
-
-        private static void EnsureMigrationTable(SqliteConnection connection)
-        {
-            using (SqliteCommand command = connection.CreateCommand())
-            {
+                command.Transaction = transaction;
                 command.CommandText = @"
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version INTEGER PRIMARY KEY NOT NULL,
@@ -195,10 +208,13 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
             }
         }
 
-        private static int GetCurrentVersion(SqliteConnection connection)
+        private static int GetCurrentVersion(
+            SqliteConnection connection,
+            SqliteTransaction transaction)
         {
             using (SqliteCommand command = connection.CreateCommand())
             {
+                command.Transaction = transaction;
                 command.CommandText = "SELECT COALESCE(MAX(version), 0) FROM schema_migrations;";
                 return Convert.ToInt32(
                     command.ExecuteScalar(),
@@ -208,32 +224,28 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
         private static void ApplyMigration(
             SqliteConnection connection,
+            SqliteTransaction transaction,
             Migration migration)
         {
-            using (SqliteTransaction transaction = connection.BeginTransaction())
+            using (SqliteCommand schemaCommand = connection.CreateCommand())
             {
-                using (SqliteCommand schemaCommand = connection.CreateCommand())
-                {
-                    schemaCommand.Transaction = transaction;
-                    schemaCommand.CommandText = migration.Sql;
-                    schemaCommand.ExecuteNonQuery();
-                }
+                schemaCommand.Transaction = transaction;
+                schemaCommand.CommandText = migration.Sql;
+                schemaCommand.ExecuteNonQuery();
+            }
 
-                using (SqliteCommand recordCommand = connection.CreateCommand())
-                {
-                    recordCommand.Transaction = transaction;
-                    recordCommand.CommandText = @"
+            using (SqliteCommand recordCommand = connection.CreateCommand())
+            {
+                recordCommand.Transaction = transaction;
+                recordCommand.CommandText = @"
 INSERT INTO schema_migrations(version, name, applied_utc)
 VALUES ($version, $name, $appliedUtc);";
-                    recordCommand.Parameters.AddWithValue("$version", migration.Version);
-                    recordCommand.Parameters.AddWithValue("$name", migration.Name);
-                    recordCommand.Parameters.AddWithValue(
-                        "$appliedUtc",
-                        DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
-                    recordCommand.ExecuteNonQuery();
-                }
-
-                transaction.Commit();
+                recordCommand.Parameters.AddWithValue("$version", migration.Version);
+                recordCommand.Parameters.AddWithValue("$name", migration.Name);
+                recordCommand.Parameters.AddWithValue(
+                    "$appliedUtc",
+                    DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                recordCommand.ExecuteNonQuery();
             }
         }
 

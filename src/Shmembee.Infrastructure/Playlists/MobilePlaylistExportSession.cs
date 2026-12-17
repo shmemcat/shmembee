@@ -8,6 +8,8 @@ namespace Shmembee.Infrastructure.Playlists
 {
     public sealed class MobilePlaylistExportSession
     {
+        private static readonly UTF8Encoding Utf8WithoutBom = new UTF8Encoding(false);
+        private static readonly char[] DirectorySeparators = { '/', '\\' };
         private readonly object logLock = new object();
         private readonly Func<DateTimeOffset> now;
 
@@ -47,7 +49,7 @@ namespace Shmembee.Infrastructure.Playlists
                 + "The phone has not been changed by Shmembee.\r\n"
                 + "Only completed exports should be copied. See log/log.txt for results.\r\n"
                 + "After copying, explicitly Refresh Shmembee to read the phone again.\r\n",
-                new UTF8Encoding(false));
+                Utf8WithoutBom);
             Write("Run", "Mobile playlist export started.");
             Write("Run", "Output directory: " + OutputDirectory);
             Write("Run", "Diagnostic log: " + LogPath);
@@ -65,11 +67,24 @@ namespace Shmembee.Infrastructure.Playlists
 
         public void RecordManualDeletion(string backingName)
         {
-            // Use the writer's path validation before recording a manual file operation.
-            Writer.Read(backingName);
-            File.AppendAllText(Path.Combine(OutputDirectory, "TRANSFER.txt"),
-                "DELETE MANUALLY from the phone playlist folder: " + backingName
-                + Environment.NewLine, new UTF8Encoding(false));
+            if (string.IsNullOrWhiteSpace(backingName)
+                || backingName == "."
+                || backingName == ".."
+                || backingName.IndexOfAny(DirectorySeparators) >= 0)
+            {
+                throw new ArgumentException(
+                    "The backing name must be a single playlist filename.",
+                    nameof(backingName));
+            }
+
+            lock (logLock)
+            {
+                File.AppendAllText(
+                    Path.Combine(OutputDirectory, "TRANSFER.txt"),
+                    "DELETE MANUALLY from the phone playlist folder: " + backingName
+                        + Environment.NewLine,
+                    Utf8WithoutBom);
+            }
         }
 
         public void Write(string stage, string message)
@@ -86,7 +101,16 @@ namespace Shmembee.Infrastructure.Playlists
                 + Environment.NewLine;
             lock (logLock)
             {
-                File.AppendAllText(LogPath, line, new UTF8Encoding(false));
+                try
+                {
+                    File.AppendAllText(LogPath, line, Utf8WithoutBom);
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
             }
         }
 

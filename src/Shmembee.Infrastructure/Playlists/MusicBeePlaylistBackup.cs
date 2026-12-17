@@ -10,6 +10,15 @@ namespace Shmembee.Infrastructure.Playlists
 {
     public sealed class MusicBeePlaylistBackup
     {
+        private const int MaximumBaseFileNameLength = 80;
+        private static readonly HashSet<string> ReservedDeviceNames = new HashSet<string>(
+            new[]
+            {
+                "CON", "PRN", "AUX", "NUL",
+                "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+            },
+            StringComparer.OrdinalIgnoreCase);
         private static readonly UTF8Encoding Utf8WithoutBom = new UTF8Encoding(false);
         private static readonly char[] LineBreaks = { '\r', '\n' };
         private readonly Func<IReadOnlyList<MusicPlaylist>> readPlaylists;
@@ -46,8 +55,9 @@ namespace Shmembee.Infrastructure.Playlists
             Directory.CreateDirectory(dateDirectory);
 
             string time = timestamp.ToString("HH-mm-ss", CultureInfo.InvariantCulture);
-            string finalDirectory = UniqueDirectory(dateDirectory, time);
-            string temporaryDirectory = finalDirectory + ".tmp-" + Guid.NewGuid().ToString("N");
+            string temporaryDirectory = Path.Combine(
+                dateDirectory,
+                ".tmp-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(temporaryDirectory);
             try
             {
@@ -62,31 +72,59 @@ namespace Shmembee.Infrastructure.Playlists
                         WritePlaylist(playlist.TrackUrls));
                 }
 
-                Directory.Move(temporaryDirectory, finalDirectory);
-                return finalDirectory;
+                return MoveToUniqueDirectory(temporaryDirectory, dateDirectory, time);
             }
             finally
             {
-                if (Directory.Exists(temporaryDirectory))
-                {
-                    Directory.Delete(temporaryDirectory, recursive: true);
-                }
+                TryDeleteDirectory(temporaryDirectory);
             }
         }
 
-        private static string UniqueDirectory(string parent, string name)
+        private static string MoveToUniqueDirectory(
+            string temporaryDirectory,
+            string parent,
+            string name)
         {
-            string candidate = Path.Combine(parent, name);
-            int suffix = 2;
-            while (Directory.Exists(candidate) || File.Exists(candidate))
+            for (int suffix = 1; suffix < 1000; suffix++)
             {
-                candidate = Path.Combine(
-                    parent,
-                    name + "-" + suffix.ToString("00", CultureInfo.InvariantCulture));
-                suffix++;
+                string candidate = suffix == 1
+                    ? Path.Combine(parent, name)
+                    : Path.Combine(
+                        parent,
+                        name + "-" + suffix.ToString("00", CultureInfo.InvariantCulture));
+                if (Directory.Exists(candidate) || File.Exists(candidate))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    Directory.Move(temporaryDirectory, candidate);
+                    return candidate;
+                }
+                catch (IOException) when (Directory.Exists(candidate) || File.Exists(candidate))
+                {
+                }
             }
 
-            return candidate;
+            throw new IOException("Could not allocate a unique MusicBee backup directory.");
+        }
+
+        private static void TryDeleteDirectory(string path)
+        {
+            try
+            {
+                if (Directory.Exists(path))
+                {
+                    Directory.Delete(path, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
         }
 
         private static string SafeFileName(string name)
@@ -98,7 +136,26 @@ namespace Shmembee.Infrastructure.Playlists
             }
 
             value = value.TrimEnd(' ', '.');
-            return (value.Length == 0 ? "Unnamed Playlist" : value) + ".m3u";
+            if (value.Length == 0)
+            {
+                value = "Unnamed Playlist";
+            }
+
+            if (value.Length > MaximumBaseFileNameLength)
+            {
+                value = value.Substring(0, MaximumBaseFileNameLength).TrimEnd(' ', '.');
+                if (value.Length == 0)
+                {
+                    value = "Unnamed Playlist";
+                }
+            }
+
+            if (ReservedDeviceNames.Contains(value))
+            {
+                value = "_" + value;
+            }
+
+            return value + ".m3u";
         }
 
         private static string UniqueFileName(string fileName, HashSet<string> usedNames)

@@ -46,8 +46,8 @@ namespace Shmembee.Infrastructure.Playlists
                     nameof(filePath));
             }
 
-            List<LibraryTrack> indexedLibrary = library?.ToList()
-                ?? throw new ArgumentNullException(nameof(library));
+            TrackResolverIndex resolverIndex = resolver.CreateIndex(
+                library ?? throw new ArgumentNullException(nameof(library)));
             ParsedPlaylist parsed;
             using (FileStream stream = File.OpenRead(filePath))
             {
@@ -60,12 +60,11 @@ namespace Shmembee.Infrastructure.Playlists
             var entries = parsed.Entries
                 .Select(entry => new M3uImportPreviewEntry(
                     entry,
-                    resolver.Resolve(
+                    resolverIndex.Resolve(
                         new TrackReference(
                             entry.NormalizedPhonePath,
                             title: entry.Title,
                             durationSeconds: entry.DurationSeconds),
-                        indexedLibrary,
                         approvedMappings)))
                 .ToList();
             return new M3uImportPreview(parsed, entries);

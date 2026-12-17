@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Text;
+using System.Xml;
 using Microsoft.Data.Sqlite;
 using Shmembee.Application.Synchronization;
 
@@ -12,24 +14,16 @@ namespace Shmembee.Infrastructure.Persistence
     public sealed class SynchronizationHistoryStore : ISynchronizationHistory
     {
         private readonly string databasePath;
-        private readonly string connectionString;
         private readonly bool exportsOnly;
 
         public SynchronizationHistoryStore(string databasePath, bool exportsOnly = false)
         {
             this.exportsOnly = exportsOnly;
-            this.databasePath = databasePath;
-            connectionString = new SqliteConnectionStringBuilder
-            {
-                DataSource = databasePath,
-                Mode = SqliteOpenMode.ReadWriteCreate,
-                ForeignKeys = true
-            }.ToString();
+            this.databasePath = SqliteDatabase.ValidateDatabasePath(databasePath);
         }
 
         public void Started(SynchronizationPlan plan)
         {
-            new DatabaseMigrator(databasePath).ApplyPending();
             Execute(
                 @"
 INSERT INTO sync_operations(
@@ -72,6 +66,7 @@ VALUES (
                 RecordExport(plan, musicBeeResult, phoneResult);
                 return;
             }
+
             AcceptBaseline(plan, musicBeeResult, phoneResult);
         }
 
@@ -80,15 +75,32 @@ VALUES (
             PlaylistState musicBeeResult,
             PlaylistState phoneResult)
         {
-            using (var connection = new SqliteConnection(connectionString))
+            using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
+            using (SqliteTransaction transaction =
+                SqliteDatabase.BeginImmediateTransaction(connection))
             {
-                connection.Open();
-                using (SqliteTransaction transaction = connection.BeginTransaction())
-                {
-                    using (SqliteCommand command = connection.CreateCommand())
-                    {
-                        command.Transaction = transaction;
-                        command.CommandText = @"
+                AcceptBaselineInTransaction(
+                    connection,
+                    transaction,
+                    plan,
+                    musicBeeResult,
+                    phoneResult);
+                transaction.Commit();
+            }
+        }
+
+        private static void AcceptBaselineInTransaction(
+            SqliteConnection connection,
+            SqliteTransaction transaction,
+            SynchronizationPlan plan,
+            PlaylistState musicBeeResult,
+            PlaylistState phoneResult)
+        {
+            string now = UtcNow();
+            using (SqliteCommand command = connection.CreateCommand())
+            {
+                command.Transaction = transaction;
+                command.CommandText = @"
 UPDATE sync_operations
 SET completed_utc = $completedUtc,
     status = 'completed',
@@ -97,24 +109,24 @@ SET completed_utc = $completedUtc,
     verified_musicbee_checksum = $musicBeeChecksum,
     verified_phone_checksum = $phoneChecksum
 WHERE id = $id;";
-                        command.Parameters.AddWithValue("$completedUtc", UtcNow());
-                        command.Parameters.AddWithValue("$playlistId", plan.PlaylistId);
-                        command.Parameters.AddWithValue(
-                            "$musicBeeChecksum",
-                            musicBeeResult.Checksum);
-                        command.Parameters.AddWithValue(
-                            "$phoneChecksum",
-                            phoneResult.Checksum);
-                        command.Parameters.AddWithValue(
-                            "$id",
-                            plan.OperationId.ToString("D"));
-                        command.ExecuteNonQuery();
-                    }
+                command.Parameters.AddWithValue("$completedUtc", now);
+                command.Parameters.AddWithValue("$playlistId", plan.PlaylistId);
+                command.Parameters.AddWithValue("$musicBeeChecksum", musicBeeResult.Checksum);
+                command.Parameters.AddWithValue("$phoneChecksum", phoneResult.Checksum);
+                command.Parameters.AddWithValue("$id", plan.OperationId.ToString("D"));
+                int updated = command.ExecuteNonQuery();
+                if (updated == 0)
+                {
+                    throw new InvalidOperationException(
+                        "Cannot accept baseline for unknown synchronization operation "
+                            + plan.OperationId.ToString("D") + ".");
+                }
+            }
 
-                    using (SqliteCommand baselineCommand = connection.CreateCommand())
-                    {
-                        baselineCommand.Transaction = transaction;
-                        baselineCommand.CommandText = @"
+            using (SqliteCommand baselineCommand = connection.CreateCommand())
+            {
+                baselineCommand.Transaction = transaction;
+                baselineCommand.CommandText = @"
 INSERT INTO accepted_sync_baselines(
     playlist_id,
     operation_id,
@@ -132,41 +144,36 @@ ON CONFLICT(playlist_id) DO UPDATE SET
     accepted_utc = excluded.accepted_utc,
     musicbee_checksum = excluded.musicbee_checksum,
     phone_checksum = excluded.phone_checksum;";
-                        baselineCommand.Parameters.AddWithValue(
-                            "$playlistId",
-                            plan.PlaylistId);
-                        baselineCommand.Parameters.AddWithValue(
-                            "$operationId",
-                            plan.OperationId.ToString("D"));
-                        baselineCommand.Parameters.AddWithValue("$acceptedUtc", UtcNow());
-                        baselineCommand.Parameters.AddWithValue(
-                            "$musicBeeChecksum",
-                            musicBeeResult.Checksum);
-                        baselineCommand.Parameters.AddWithValue(
-                            "$phoneChecksum",
-                            phoneResult.Checksum);
-                        baselineCommand.ExecuteNonQuery();
-                    }
+                baselineCommand.Parameters.AddWithValue("$playlistId", plan.PlaylistId);
+                baselineCommand.Parameters.AddWithValue(
+                    "$operationId",
+                    plan.OperationId.ToString("D"));
+                baselineCommand.Parameters.AddWithValue("$acceptedUtc", now);
+                baselineCommand.Parameters.AddWithValue(
+                    "$musicBeeChecksum",
+                    musicBeeResult.Checksum);
+                baselineCommand.Parameters.AddWithValue(
+                    "$phoneChecksum",
+                    phoneResult.Checksum);
+                baselineCommand.ExecuteNonQuery();
+            }
 
-                    using (SqliteCommand deleteEntries = connection.CreateCommand())
-                    {
-                        deleteEntries.Transaction = transaction;
-                        deleteEntries.CommandText = @"
+            using (SqliteCommand deleteEntries = connection.CreateCommand())
+            {
+                deleteEntries.Transaction = transaction;
+                deleteEntries.CommandText = @"
 DELETE FROM accepted_sync_baseline_entries
 WHERE playlist_id = $playlistId;";
-                        deleteEntries.Parameters.AddWithValue(
-                            "$playlistId",
-                            plan.PlaylistId);
-                        deleteEntries.ExecuteNonQuery();
-                    }
+                deleteEntries.Parameters.AddWithValue("$playlistId", plan.PlaylistId);
+                deleteEntries.ExecuteNonQuery();
+            }
 
-                    for (int position = 0; position < plan.Tracks.Count; position++)
-                    {
-                        SynchronizationTrack track = plan.Tracks[position];
-                        using (SqliteCommand entryCommand = connection.CreateCommand())
-                        {
-                            entryCommand.Transaction = transaction;
-                            entryCommand.CommandText = @"
+            if (plan.Tracks.Count > 0)
+            {
+                using (SqliteCommand entryCommand = connection.CreateCommand())
+                {
+                    entryCommand.Transaction = transaction;
+                    entryCommand.CommandText = @"
 INSERT INTO accepted_sync_baseline_entries(
     playlist_id,
     position,
@@ -179,110 +186,183 @@ VALUES (
     $trackId,
     $musicBeeUrl,
     $phonePath);";
-                            entryCommand.Parameters.AddWithValue(
-                                "$playlistId",
-                                plan.PlaylistId);
-                            entryCommand.Parameters.AddWithValue("$position", position);
-                            entryCommand.Parameters.AddWithValue("$trackId", track.TrackId);
-                            entryCommand.Parameters.AddWithValue(
-                                "$musicBeeUrl",
-                                track.MusicBeeUrl);
-                            entryCommand.Parameters.AddWithValue(
-                                "$phonePath",
-                                track.PhonePath);
-                            entryCommand.ExecuteNonQuery();
-                        }
-                    }
+                    SqliteParameter playlistIdParam = entryCommand.Parameters.AddWithValue(
+                        "$playlistId",
+                        plan.PlaylistId);
+                    SqliteParameter positionParam = entryCommand.Parameters.Add(
+                        "$position",
+                        SqliteType.Integer);
+                    SqliteParameter trackIdParam = entryCommand.Parameters.Add(
+                        "$trackId",
+                        SqliteType.Text);
+                    SqliteParameter musicBeeUrlParam = entryCommand.Parameters.Add(
+                        "$musicBeeUrl",
+                        SqliteType.Text);
+                    SqliteParameter phonePathParam = entryCommand.Parameters.Add(
+                        "$phonePath",
+                        SqliteType.Text);
+                    _ = playlistIdParam;
+                    entryCommand.Prepare();
 
-                    using (SqliteCommand clearPending = connection.CreateCommand())
+                    for (int position = 0; position < plan.Tracks.Count; position++)
                     {
-                        clearPending.Transaction = transaction;
-                        clearPending.CommandText = @"
-DELETE FROM pending_playlist_exports
-WHERE musicbee_url = $url AND phone_backing_name = $name;";
-                        clearPending.Parameters.AddWithValue("$url", plan.MusicBeePlaylistUrl);
-                        clearPending.Parameters.AddWithValue("$name", plan.PhoneBackingName);
-                        clearPending.ExecuteNonQuery();
+                        SynchronizationTrack track = plan.Tracks[position];
+                        positionParam.Value = position;
+                        trackIdParam.Value = track.TrackId;
+                        musicBeeUrlParam.Value = track.MusicBeeUrl;
+                        phonePathParam.Value = track.PhonePath;
+                        entryCommand.ExecuteNonQuery();
                     }
-                    transaction.Commit();
                 }
+            }
+
+            using (SqliteCommand clearPending = connection.CreateCommand())
+            {
+                clearPending.Transaction = transaction;
+                clearPending.CommandText = @"
+DELETE FROM pending_playlist_exports
+WHERE musicbee_url = $url COLLATE NOCASE
+  AND phone_backing_name = $name COLLATE NOCASE;";
+                clearPending.Parameters.AddWithValue("$url", plan.MusicBeePlaylistUrl);
+                clearPending.Parameters.AddWithValue("$name", plan.PhoneBackingName);
+                clearPending.ExecuteNonQuery();
             }
         }
 
         private void RecordExport(
-            SynchronizationPlan plan, PlaylistState musicBee, PlaylistState generatedPhone)
+            SynchronizationPlan plan,
+            PlaylistState musicBee,
+            PlaylistState generatedPhone)
         {
             string payload;
             using (var stream = new MemoryStream())
             {
                 new DataContractJsonSerializer(typeof(PendingPlaylistExport)).WriteObject(
-                    stream, PendingPlaylistExport.From(plan, musicBee, generatedPhone));
+                    stream,
+                    PendingPlaylistExport.From(plan, musicBee, generatedPhone));
                 payload = Encoding.UTF8.GetString(stream.ToArray());
             }
-            using (var connection = new SqliteConnection(connectionString))
+
+            using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
+            using (SqliteTransaction transaction =
+                SqliteDatabase.BeginImmediateTransaction(connection))
+            using (SqliteCommand command = connection.CreateCommand())
             {
-                connection.Open();
-                using (SqliteTransaction transaction = connection.BeginTransaction())
-                using (SqliteCommand command = connection.CreateCommand())
-                {
-                    command.Transaction = transaction;
-                    command.CommandText = @"
+                command.Transaction = transaction;
+                command.CommandText = @"
 UPDATE sync_operations SET status = 'exported', completed_utc = $time,
     verified_musicbee_checksum = $checksum,
     details = 'Exported locally; awaiting manual phone copy and explicit refresh.'
 WHERE id = $id;
+DELETE FROM pending_playlist_exports
+WHERE musicbee_url = $url COLLATE NOCASE
+  AND phone_backing_name = $name COLLATE NOCASE;
 INSERT INTO pending_playlist_exports(musicbee_url, phone_backing_name, payload)
-VALUES ($url, $name, $payload)
-ON CONFLICT(musicbee_url, phone_backing_name) DO UPDATE SET payload = excluded.payload;";
-                    command.Parameters.AddWithValue("$time", UtcNow());
-                    command.Parameters.AddWithValue("$checksum", musicBee.Checksum);
-                    command.Parameters.AddWithValue("$id", plan.OperationId.ToString("D"));
-                    command.Parameters.AddWithValue("$url", plan.MusicBeePlaylistUrl);
-                    command.Parameters.AddWithValue("$name", plan.PhoneBackingName);
-                    command.Parameters.AddWithValue("$payload", payload);
-                    command.ExecuteNonQuery();
-                    transaction.Commit();
-                }
+VALUES ($url, $name, $payload);";
+                command.Parameters.AddWithValue("$time", UtcNow());
+                command.Parameters.AddWithValue("$checksum", musicBee.Checksum);
+                command.Parameters.AddWithValue("$id", plan.OperationId.ToString("D"));
+                command.Parameters.AddWithValue("$url", plan.MusicBeePlaylistUrl);
+                command.Parameters.AddWithValue("$name", plan.PhoneBackingName);
+                command.Parameters.AddWithValue("$payload", payload);
+                command.ExecuteNonQuery();
+                transaction.Commit();
             }
         }
 
         public bool ConfirmExport(
-            string musicBeeUrl, string backingName, string currentPlaylistId,
-            PlaylistState musicBee, PlaylistState observedPhone)
+            string musicBeeUrl,
+            string backingName,
+            string currentPlaylistId,
+            PlaylistState musicBee,
+            PlaylistState observedPhone)
         {
-            new DatabaseMigrator(databasePath).ApplyPending();
-            string? payload;
-            using (var connection = new SqliteConnection(connectionString))
+            using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
+            using (SqliteTransaction transaction =
+                SqliteDatabase.BeginImmediateTransaction(connection))
             {
-                connection.Open();
+                string? payload;
                 using (SqliteCommand command = connection.CreateCommand())
                 {
+                    command.Transaction = transaction;
                     command.CommandText = @"
 SELECT payload FROM pending_playlist_exports
-WHERE musicbee_url = $url AND phone_backing_name = $name COLLATE NOCASE;";
+WHERE musicbee_url = $url COLLATE NOCASE
+  AND phone_backing_name = $name COLLATE NOCASE;";
                     command.Parameters.AddWithValue("$url", musicBeeUrl);
                     command.Parameters.AddWithValue("$name", backingName);
                     payload = command.ExecuteScalar() as string;
                 }
+
+                if (string.IsNullOrWhiteSpace(payload))
+                {
+                    return false;
+                }
+
+                PendingPlaylistExport? pending = TryDeserializePendingExport(payload!);
+                if (pending == null)
+                {
+                    using (SqliteCommand deleteCorrupt = connection.CreateCommand())
+                    {
+                        deleteCorrupt.Transaction = transaction;
+                        deleteCorrupt.CommandText = @"
+DELETE FROM pending_playlist_exports
+WHERE musicbee_url = $url COLLATE NOCASE
+  AND phone_backing_name = $name COLLATE NOCASE;";
+                        deleteCorrupt.Parameters.AddWithValue("$url", musicBeeUrl);
+                        deleteCorrupt.Parameters.AddWithValue("$name", backingName);
+                        deleteCorrupt.ExecuteNonQuery();
+                    }
+
+                    transaction.Commit();
+                    return false;
+                }
+
+                if (!musicBee.Exists
+                    || !observedPhone.Exists
+                    || !string.Equals(musicBee.Checksum, pending.MusicBeeChecksum, StringComparison.Ordinal)
+                    || !string.Equals(observedPhone.Checksum, pending.PhoneChecksum, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                AcceptBaselineInTransaction(
+                    connection,
+                    transaction,
+                    pending.ToPlan(currentPlaylistId),
+                    musicBee,
+                    observedPhone);
+                transaction.Commit();
+                return true;
             }
-            if (payload == null)
+        }
+
+        private static PendingPlaylistExport? TryDeserializePendingExport(string payload)
+        {
+            try
             {
-                return false;
+                using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(payload)))
+                {
+                    var pending = new DataContractJsonSerializer(typeof(PendingPlaylistExport))
+                        .ReadObject(stream) as PendingPlaylistExport;
+                    if (pending == null
+                        || pending.OperationId == Guid.Empty
+                        || string.IsNullOrWhiteSpace(pending.MusicBeeChecksum)
+                        || string.IsNullOrWhiteSpace(pending.PhoneChecksum))
+                    {
+                        return null;
+                    }
+
+                    return pending;
+                }
             }
-            PendingPlaylistExport pending;
-            using (var stream = new MemoryStream(Encoding.UTF8.GetBytes(payload)))
+            catch (Exception exception) when (
+                exception is SerializationException
+                || exception is XmlException
+                || exception is InvalidDataContractException)
             {
-                pending = (PendingPlaylistExport)new DataContractJsonSerializer(
-                    typeof(PendingPlaylistExport)).ReadObject(stream)!;
+                return null;
             }
-            if (!musicBee.Exists || !observedPhone.Exists
-                || musicBee.Checksum != pending.MusicBeeChecksum
-                || observedPhone.Checksum != pending.PhoneChecksum)
-            {
-                return false;
-            }
-            AcceptBaseline(pending.ToPlan(currentPlaylistId), musicBee, observedPhone);
-            return true;
         }
 
         public void Failed(SynchronizationPlan plan, string details)
@@ -309,32 +389,28 @@ WHERE musicbee_url = $url AND phone_backing_name = $name COLLATE NOCASE;";
                 throw new ArgumentOutOfRangeException(nameof(offset));
             }
 
-            new DatabaseMigrator(databasePath).ApplyPending();
             var items = new List<SynchronizationHistoryListItem>();
-            using (var connection = new SqliteConnection(connectionString))
+            using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
+            using (SqliteCommand command = connection.CreateCommand())
             {
-                connection.Open();
-                using (SqliteCommand command = connection.CreateCommand())
-                {
-                    command.CommandText = @"
+                command.CommandText = @"
 SELECT id, playlist_id, started_utc, completed_utc, status, details
 FROM sync_operations
 ORDER BY started_utc DESC, id DESC
 LIMIT $limit OFFSET $offset;";
-                    command.Parameters.AddWithValue("$limit", limit);
-                    command.Parameters.AddWithValue("$offset", offset);
-                    using (SqliteDataReader reader = command.ExecuteReader())
+                command.Parameters.AddWithValue("$limit", limit);
+                command.Parameters.AddWithValue("$offset", offset);
+                using (SqliteDataReader reader = command.ExecuteReader())
+                {
+                    while (reader.Read())
                     {
-                        while (reader.Read())
-                        {
-                            items.Add(new SynchronizationHistoryListItem(
-                                Guid.Parse(reader.GetString(0)),
-                                NullableString(reader, 1),
-                                ParseTimestamp(reader.GetString(2)),
-                                NullableTimestamp(reader, 3),
-                                reader.GetString(4),
-                                NullableString(reader, 5)));
-                        }
+                        items.Add(new SynchronizationHistoryListItem(
+                            Guid.Parse(reader.GetString(0)),
+                            NullableString(reader, 1),
+                            ParseTimestamp(reader.GetString(2)),
+                            NullableTimestamp(reader, 3),
+                            reader.GetString(4),
+                            NullableString(reader, 5)));
                     }
                 }
             }
@@ -344,13 +420,10 @@ LIMIT $limit OFFSET $offset;";
 
         public SynchronizationHistoryDetail? Get(Guid operationId)
         {
-            new DatabaseMigrator(databasePath).ApplyPending();
-            using (var connection = new SqliteConnection(connectionString))
+            using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
+            using (SqliteCommand command = connection.CreateCommand())
             {
-                connection.Open();
-                using (SqliteCommand command = connection.CreateCommand())
-                {
-                    command.CommandText = @"
+                command.CommandText = @"
 SELECT id,
        playlist_id,
        started_utc,
@@ -364,27 +437,26 @@ SELECT id,
        verified_phone_checksum
 FROM sync_operations
 WHERE id = $id;";
-                    command.Parameters.AddWithValue("$id", operationId.ToString("D"));
-                    using (SqliteDataReader reader = command.ExecuteReader())
+                command.Parameters.AddWithValue("$id", operationId.ToString("D"));
+                using (SqliteDataReader reader = command.ExecuteReader())
+                {
+                    if (!reader.Read())
                     {
-                        if (!reader.Read())
-                        {
-                            return null;
-                        }
-
-                        return new SynchronizationHistoryDetail(
-                            Guid.Parse(reader.GetString(0)),
-                            NullableString(reader, 1),
-                            ParseTimestamp(reader.GetString(2)),
-                            NullableTimestamp(reader, 3),
-                            reader.GetString(4),
-                            NullableString(reader, 5),
-                            NullableString(reader, 6),
-                            NullableString(reader, 7),
-                            NullableString(reader, 8),
-                            NullableString(reader, 9),
-                            NullableString(reader, 10));
+                        return null;
                     }
+
+                    return new SynchronizationHistoryDetail(
+                        Guid.Parse(reader.GetString(0)),
+                        NullableString(reader, 1),
+                        ParseTimestamp(reader.GetString(2)),
+                        NullableTimestamp(reader, 3),
+                        reader.GetString(4),
+                        NullableString(reader, 5),
+                        NullableString(reader, 6),
+                        NullableString(reader, 7),
+                        NullableString(reader, 8),
+                        NullableString(reader, 9),
+                        NullableString(reader, 10));
                 }
             }
         }
@@ -414,15 +486,12 @@ WHERE id = $id;",
 
         private void Execute(string sql, Action<SqliteCommand> configure)
         {
-            using (var connection = new SqliteConnection(connectionString))
+            using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
+            using (SqliteCommand command = connection.CreateCommand())
             {
-                connection.Open();
-                using (SqliteCommand command = connection.CreateCommand())
-                {
-                    command.CommandText = sql;
-                    configure(command);
-                    command.ExecuteNonQuery();
-                }
+                command.CommandText = sql;
+                configure(command);
+                command.ExecuteNonQuery();
             }
         }
 

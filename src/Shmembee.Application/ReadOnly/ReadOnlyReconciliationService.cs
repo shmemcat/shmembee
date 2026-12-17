@@ -28,12 +28,11 @@ namespace Shmembee.Application.Reconciliation
             IEnumerable<LibraryTrack> library,
             IReadOnlyDictionary<string, string>? approvedMappings = null)
         {
-            List<LibraryTrack> indexedLibrary = library.ToList();
+            TrackResolverIndex resolverIndex = resolver.CreateIndex(library);
             List<TrackReference> indexedPhoneEntries = phoneEntries.ToList();
             var resolutions = indexedPhoneEntries
-                .Select(reference => resolver.Resolve(
+                .Select(reference => resolverIndex.Resolve(
                     reference,
-                    indexedLibrary,
                     approvedMappings))
                 .ToList();
 

@@ -4,8 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Text;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 using Shmembee.Application.Desktop;
@@ -132,34 +130,24 @@ namespace MusicBeePlugin
 
     internal sealed class PlaylistSyncController
     {
-        public const string PlaylistName = "Shmembee Phase 3 Test";
-        public const string PhoneBackingName = "Shmembee Phase 3 Test.m3u";
-        public static bool RealApplyEnabled => true;
-        private const string LegacyPlaylistId = "phase3-disposable-test";
-
         private readonly MusicBeeLibraryReader libraryReader;
-        private readonly MusicBeePlaylistWriter directMusicBeeWriter;
         private readonly IMusicBeePlaylistWriter musicBeeWriter;
-        private readonly PhonePlaylistStateReader phoneWriter;
+        private readonly PhonePlaylistStateReader phoneReader;
         private readonly FileSystemPhonePlaylistWriter generatedPlaylistWriter;
         private readonly string generatedPlaylistBackupPath;
         private readonly IPhonePlaylistCatalogReader phoneCatalogReader;
-        private readonly IPhonePlaylistSnapshotReader? phoneSnapshotReader;
-        private readonly IPhoneMediaPathReader? phoneMediaPathReader;
+        private readonly IPhonePlaylistSnapshotReader phoneSnapshotReader;
+        private readonly IPhoneMediaPathReader phoneMediaPathReader;
         private readonly PostSyncPlaylistBackup? postSyncBackup;
         private readonly MusicBeePlaylistBackup? musicBeePlaylistBackup;
         private readonly AcceptedBaselineStore baselineStore;
         private readonly SynchronizationHistoryStore history;
-        private readonly string playlistId;
-        private readonly string playlistName;
-        private readonly string phoneBackingName;
         private readonly DesktopSettings settings;
         private readonly PhoneReadSnapshot phoneReadSnapshot = new PhoneReadSnapshot();
         private readonly IPhonePlaylistSnapshotReader devicePlaylistReader;
         private readonly IProgressivePhoneMediaPathReader deviceMediaReader;
-        private IReadOnlyList<HarnessPlaylistRow> loadedRows = Array.Empty<HarnessPlaylistRow>();
-        private IReadOnlyList<LibraryTrack>? loadedLibrary;
         private readonly ManualTrackMatchStore manualMatchStore;
+        private IReadOnlyList<HarnessPlaylistRow> loadedRows = Array.Empty<HarnessPlaylistRow>();
         private IReadOnlyDictionary<string, string> manualMatches;
         private string? phoneSnapshotBackupLocation;
         private Control? uiDispatcher;
@@ -171,34 +159,25 @@ namespace MusicBeePlugin
             IProgressivePhoneMediaPathReader? mediaReader = null)
         {
             libraryReader = new MusicBeeLibraryReader(api);
-            manualMatchStore = new ManualTrackMatchStore(Path.Combine(storagePath, "manual-track-matches.json"));
+            manualMatchStore = new ManualTrackMatchStore(
+                Path.Combine(storagePath, "manual-track-matches.json"));
             manualMatches = manualMatchStore.Load();
-            directMusicBeeWriter = new MusicBeePlaylistWriter(api);
+            var directMusicBeeWriter = new MusicBeePlaylistWriter(api);
             musicBeeWriter = new DispatchedMusicBeePlaylistWriter(
                 directMusicBeeWriter,
                 InvokeOnMusicBeeThread,
                 InvokeOnMusicBeeThread);
             var settingsStore = new DesktopSettingsStore(
-                System.IO.Path.Combine(storagePath, "settings.json"));
+                Path.Combine(storagePath, "settings.json"));
             settings = settingsStore.Load();
-            PlaylistAssociation? association = settings.PlaylistAssociations.FirstOrDefault();
-            playlistId = association?.PlaylistId ?? LegacyPlaylistId;
-            playlistName = association?.MusicBeePlaylistName ?? PlaylistName;
-            phoneBackingName = association?.PhoneBackingName ?? PhoneBackingName;
             var transport = new WpdSidecarPlaylistTransport(
-                System.IO.Path.Combine(
-                    AppDomain.CurrentDomain.BaseDirectory,
-                    "Plugins",
-                    "Shmembee.WpdSidecar",
-                    "Shmembee.WpdSidecar.exe"),
+                ResolveSidecarPath(),
                 settings.DeviceName,
                 settings.StorageName,
                 settings.PlaylistFolder,
                 TimeSpan.FromSeconds(settings.TimeoutSeconds),
                 mediaFolderPath: settings.PhoneMediaFolder,
-                diagnosticsPath: System.IO.Path.Combine(
-                    storagePath,
-                    "diagnostics"));
+                diagnosticsPath: Path.Combine(storagePath, "diagnostics"));
             devicePlaylistReader = playlistReader ?? transport;
             deviceMediaReader = mediaReader ?? transport;
             phoneCatalogReader = phoneReadSnapshot;
@@ -214,17 +193,16 @@ namespace MusicBeePlugin
                 : new MusicBeePlaylistBackup(
                     () => InvokeOnMusicBeeThread(() => libraryReader.ReadPlaylists()),
                     settings.PostSyncBackupPath);
-            phoneWriter = new PhonePlaylistStateReader(phoneReadSnapshot);
-            generatedPlaylistBackupPath = System.IO.Path.Combine(
+            phoneReader = new PhonePlaylistStateReader(phoneReadSnapshot);
+            generatedPlaylistBackupPath = Path.Combine(
                 storagePath,
                 "generated-playlist-backups");
             generatedPlaylistWriter = new FileSystemPhonePlaylistWriter(
                 settings.GeneratedPlaylistPath,
                 generatedPlaylistBackupPath,
-                new DeterministicM3uWriter(
-                    pathPrefix: "/storage/emulated/0/"));
+                new DeterministicM3uWriter(pathPrefix: "/storage/emulated/0/"));
             string databasePath = string.IsNullOrWhiteSpace(settings.DatabasePath)
-                ? System.IO.Path.Combine(storagePath, "shmembee.db")
+                ? Path.Combine(storagePath, "shmembee.db")
                 : settings.DatabasePath;
             baselineStore = new AcceptedBaselineStore(databasePath);
             history = new SynchronizationHistoryStore(databasePath, exportsOnly: true);
@@ -232,76 +210,478 @@ namespace MusicBeePlugin
 
         public IReadOnlyList<HarnessPlaylistRow> LoadedRows => loadedRows;
 
-        public void MatchTracksManually(string rowId, string musicBeeOccurrenceKey, string phoneOccurrenceKey)
-        {
-            HarnessPlaylistRow row = loadedRows.Single(item => item.RowId == rowId);
-            PlaylistOccurrence musicBee = row.Diff!.Occurrences.Single(item => item.Key == musicBeeOccurrenceKey);
-            PlaylistOccurrence phone = row.Diff.Occurrences.Single(item => item.Key == phoneOccurrenceKey);
-            if (musicBee.Membership != OccurrenceMembership.MusicBeeOnly
-                || phone.Membership != OccurrenceMembership.PhoneOnly)
-            {
-                throw new InvalidOperationException("Select one MusicBee-only row and one phone-only row.");
-            }
-            string url = musicBee.MusicBeeEntry!.MusicBeeValue ?? musicBee.MusicBeeEntry.SourceValue;
-            manualMatchStore.Save(phone.PhoneEntry!.SourceValue, url);
-            manualMatches = manualMatchStore.Load();
-        }
-
-        public string ConfiguredPlaylistName => playlistName;
-
-        public string ConfiguredPhoneBackingName => phoneBackingName;
-
         public DesktopSettings Settings => settings;
 
         public IReadOnlyList<SynchronizationHistoryListItem> ReadHistory(int limit = 100) =>
             history.List(limit);
 
-        public IReadOnlyList<PlaylistCatalogViewRow> ReadPlaylistCatalog()
+        public void AttachUiDispatcher(Control dispatcher)
         {
+            uiDispatcher = dispatcher
+                ?? throw new ArgumentNullException(nameof(dispatcher));
+        }
+
+        public void MatchTracksManually(
+            string rowId,
+            string musicBeeOccurrenceKey,
+            string phoneOccurrenceKey)
+        {
+            HarnessPlaylistRow row = loadedRows.Single(item => item.RowId == rowId);
+            PlaylistOccurrence musicBee = row.Diff!.Occurrences.Single(
+                item => item.Key == musicBeeOccurrenceKey);
+            PlaylistOccurrence phone = row.Diff.Occurrences.Single(
+                item => item.Key == phoneOccurrenceKey);
+            if (musicBee.Membership != OccurrenceMembership.MusicBeeOnly
+                || phone.Membership != OccurrenceMembership.PhoneOnly)
+            {
+                throw new InvalidOperationException(
+                    "Select one MusicBee-only row and one phone-only row.");
+            }
+
+            string url = musicBee.MusicBeeEntry!.MusicBeeValue
+                ?? musicBee.MusicBeeEntry.SourceValue;
+            manualMatchStore.Save(phone.PhoneEntry!.SourceValue, url);
+            manualMatches = manualMatchStore.Load();
+        }
+
+        public IReadOnlyList<HarnessPlaylistRow> RefreshPlaylistRows(
+            IProgress<HarnessOperationProgress>? progress = null,
+            CancellationToken cancellationToken = default,
+            bool reloadPhoneSnapshot = true)
+        {
+            loadedRows = Array.Empty<HarnessPlaylistRow>();
+            if (reloadPhoneSnapshot)
+            {
+                phoneSnapshotBackupLocation = null;
+                phoneReadSnapshot.Invalidate();
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            ReportProgress(progress, 0, "Starting");
             IReadOnlyList<MusicPlaylist> playlists = InvokeOnMusicBeeThread(
                 () => libraryReader.ReadPlaylists());
+            ReportProgress(progress, 10, "MusicBee playlists read");
+            IReadOnlyList<LibraryTrack> library = ToResolutionLibrary(
+                InvokeOnMusicBeeThread(() => libraryReader.ReadLibrary()));
+            ReportProgress(progress, 25, "MusicBee library read");
+            library = AddMissingPlaylistTracks(
+                library,
+                playlists.SelectMany(item => item.TrackUrls));
+            TrackResolverIndex resolverIndex = new TrackResolver().CreateIndex(library);
+            var traversalProgress = new InlineProgress<PhoneMediaTraversalProgress>(update =>
+                ReportProgress(
+                    progress,
+                    25,
+                    "Scanning phone media — "
+                        + update.ObjectsScanned.ToString("N0")
+                        + " objects, "
+                        + update.FoldersCompleted.ToString("N0")
+                        + " folders scanned, "
+                        + update.FoldersPending.ToString("N0")
+                        + " pending, "
+                        + update.MediaFilesFound.ToString("N0")
+                        + " files found"));
+            if (reloadPhoneSnapshot)
+            {
+                phoneReadSnapshot.Capture(
+                    devicePlaylistReader,
+                    deviceMediaReader,
+                    cancellationToken,
+                    traversalProgress);
+            }
+
+            if (postSyncBackup != null && reloadPhoneSnapshot)
+            {
+                ReportProgress(progress, 40, "Saving phone snapshot locally");
+                phoneSnapshotBackupLocation = postSyncBackup.Create();
+            }
+
+            IReadOnlyDictionary<string, string> mediaPaths =
+                PhoneTrackResolutionService.ResolvePhoneMediaPaths(
+                    phoneMediaPathReader,
+                    resolverIndex,
+                    settings.PhoneMediaFolder,
+                    manualMatches,
+                    playlists.SelectMany(item => item.TrackUrls),
+                    cancellationToken,
+                    traversalProgress,
+                    out HashSet<string> observedMediaPaths);
+            cancellationToken.ThrowIfCancellationRequested();
+            ReportProgress(progress, 45, "Phone media paths resolved");
+            IReadOnlyList<PhonePlaylistContent> phoneSnapshot =
+                phoneSnapshotReader.ReadPlaylistSnapshot();
+            ReportProgress(progress, 65, "Phone playlists read");
             var service = new PlaylistCatalogService(
                 new SnapshotMusicLibraryReader(playlists),
-                phoneCatalogReader);
+                new SnapshotPhonePlaylistCatalogReader(phoneSnapshot));
             IReadOnlyList<PlaylistPairingCorrection> corrections = settings
                 .PlaylistAssociations
                 .Where(item => item.IsExplicitCorrection)
                 .Select(item => item.ToPairingCorrection())
                 .ToList();
-            return service.Build(corrections).Rows
-                .Select(BuildCatalogViewRow)
-                .ToList();
-        }
-
-        public PlaylistDetailDiff LoadPlaylistDetail(PlaylistPairContext context)
-        {
-            if (context == null)
+            IReadOnlyList<PlaylistCatalogRow> catalogRows = service
+                .Build(corrections)
+                .Rows;
+            var phoneStates = new Dictionary<string, PlaylistState>(
+                StringComparer.OrdinalIgnoreCase);
+            foreach (PhonePlaylistContent playlist in phoneSnapshot)
             {
-                throw new ArgumentNullException(nameof(context));
+                phoneStates[playlist.BackingName] = phoneReader.Parse(
+                    playlist.BackingName,
+                    playlist.Content);
             }
 
+            if (reloadPhoneSnapshot)
+            {
+                foreach (PlaylistCatalogRow catalog in catalogRows)
+                {
+                    if (catalog.MusicBeePlaylist != null
+                        && catalog.PhonePlaylist != null
+                        && phoneStates.TryGetValue(
+                            catalog.PhonePlaylist.BackingName,
+                            out PlaylistState? phoneState))
+                    {
+                        history.ConfirmExport(
+                            catalog.MusicBeePlaylist.Url,
+                            catalog.PhonePlaylist.BackingName,
+                            catalog.RowId,
+                            StateFromPlaylist(catalog.MusicBeePlaylist),
+                            phoneState);
+                    }
+                }
+            }
+
+            var rows = new List<HarnessPlaylistRow>(catalogRows.Count);
+            for (int index = 0; index < catalogRows.Count; index++)
+            {
+                PlaylistCatalogRow catalog = catalogRows[index];
+                rows.Add(BuildHarnessPlaylistRow(
+                    catalog,
+                    resolverIndex,
+                    mediaPaths,
+                    phoneStates,
+                    observedMediaPaths));
+                ReportProgress(
+                    progress,
+                    65 + ((index + 1) * 35 / Math.Max(1, catalogRows.Count)),
+                    "Comparing playlists "
+                        + (index + 1)
+                        + " of "
+                        + catalogRows.Count);
+            }
+
+            ReportProgress(progress, 100, "Playlist comparison complete");
+            loadedRows = rows;
+            return rows;
+        }
+
+        public HarnessBatchApplyResult ApplyAll(
+            IReadOnlyList<PlaylistReviewDraft> drafts,
+            CancellationToken cancellationToken,
+            IProgress<int>? progress = null,
+            IProgress<HarnessOperationProgress>? stageProgress = null)
+        {
+            var elapsed = Stopwatch.StartNew();
+            var succeeded = new List<string>();
+            var errors = new List<string>();
+            var warnings = new List<string>();
+            int attempted = 0;
+            int rolledBack = 0;
+            bool cancelled = false;
+            progress?.Report(0);
+            ReportProgress(stageProgress, 0, "Checking reviewed snapshot");
+            var currentRows = loadedRows.ToDictionary(row => row.RowId, StringComparer.Ordinal);
+            var selectedRows = new HashSet<string>(StringComparer.Ordinal);
+            var outputNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (PlaylistReviewDraft draft in drafts)
+            {
+                if (!draft.IsConfirmed
+                    || draft.IsStale
+                    || !currentRows.TryGetValue(draft.RowId, out HarnessPlaylistRow? row)
+                    || row.Diff == null
+                    || row.MusicBeeChecksum != draft.MusicBeeChecksum
+                    || row.PhoneChecksum != draft.PhoneChecksum)
+                {
+                    errors.Add(draft.RowId + ": Load and review this playlist before applying.");
+                    continue;
+                }
+
+                if (!selectedRows.Add(draft.RowId)
+                    || (NeedsMobileExport(row, draft)
+                        && !outputNames.Add(row.PhoneBackingName!)))
+                {
+                    errors.Add(row.DisplayName + ": Duplicate playlist or export filename in this batch.");
+                }
+            }
+
+            if (errors.Count > 0 || drafts.Count == 0)
+            {
+                return new HarnessBatchApplyResult(
+                    0,
+                    errors.Count,
+                    "No changes were made." + Environment.NewLine + string.Join(Environment.NewLine, errors),
+                    succeeded,
+                    notStartedCount: drafts.Count);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var exportSession = new MobilePlaylistExportSession(
+                settings.GeneratedPlaylistPath,
+                generatedPlaylistBackupPath);
+            exportSession.Write(
+                "Apply",
+                "Applying " + drafts.Count + " reviews from the loaded snapshot. No device access.");
+            ReportProgress(stageProgress, 5, "Backing up MusicBee playlists locally");
+            // This must succeed before the first MusicBee mutation, even in a partial batch.
+            string musicBeeBackup;
+            try
+            {
+                musicBeeBackup = musicBeePlaylistBackup?.Create()
+                    ?? throw new InvalidOperationException(
+                        "Configure a local playlist backup folder before applying.");
+            }
+            catch (Exception exception)
+            {
+                string details = "No changes were made because the local MusicBee backup failed: "
+                    + exception.Message;
+                exportSession.Write("Result", details);
+                return new HarnessBatchApplyResult(
+                    0,
+                    1,
+                    details + Environment.NewLine + ExportLocations(exportSession),
+                    succeeded,
+                    notStartedCount: drafts.Count);
+            }
+
+            exportSession.Write("Backup", "Original MusicBee playlists: " + musicBeeBackup);
+            if (phoneSnapshotBackupLocation != null)
+            {
+                exportSession.Write("Backup", "Original phone snapshot: " + phoneSnapshotBackupLocation);
+            }
+
+            foreach (PlaylistReviewDraft draft in drafts)
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    cancelled = true;
+                    break;
+                }
+
+                HarnessPlaylistRow row = currentRows[draft.RowId];
+                var playlistElapsed = Stopwatch.StartNew();
+                ReportProgress(
+                    stageProgress,
+                    10 + (attempted * 85 / Math.Max(1, drafts.Count)),
+                    "Applying and exporting " + row.DisplayName);
+                exportSession.Write("Playlist", "Starting " + row.DisplayName);
+                try
+                {
+                    SynchronizationApplyStatus status;
+                    string details;
+                    PlaylistState? musicBeeResult;
+                    string? createdMusicBeeUrl = null;
+                    if (row.IsPaired)
+                    {
+                        PlaylistDetailDiff detail = LoadPlaylistDetail(row.PairContext!);
+                        var reviewed = new ReviewedPlaylistDraft(
+                            row.PairContext!.Pair,
+                            draft.MusicBeeChecksum,
+                            draft.PhoneChecksum,
+                            draft.OrderSide,
+                            draft.Action == PlaylistLandingAction.TakeMusicBee
+                                ? PlaylistSide.MusicBee
+                                : draft.Action == PlaylistLandingAction.TakePhone
+                                    ? PlaylistSide.Phone
+                                    : (PlaylistSide?)null,
+                            draft.DecisionsFor(row.Diff!.Occurrences));
+                        SynchronizationApplyResult result = ApplyReviewedResult(
+                            detail,
+                            reviewed,
+                            cancellationToken,
+                            exportSession.Writer);
+                        status = result.Status;
+                        details = result.Details;
+                        musicBeeResult = result.MusicBeeState;
+                    }
+                    else
+                    {
+                        SynchronizationLifecycleResult result = ApplyOneSided(
+                            row,
+                            draft,
+                            cancellationToken,
+                            exportSession.Writer);
+                        status = result.Status;
+                        details = result.Details;
+                        musicBeeResult = result.MusicBeeState;
+                        createdMusicBeeUrl = result.CreatedMusicBeePlaylistUrl;
+                    }
+
+                    if (status != SynchronizationApplyStatus.Succeeded
+                        && status != SynchronizationApplyStatus.CommitPending)
+                    {
+                        if (row.PhoneBackingName != null)
+                        {
+                            exportSession.Writer.Delete(row.PhoneBackingName, CancellationToken.None);
+                        }
+
+                        if (status == SynchronizationApplyStatus.Cancelled)
+                        {
+                            cancelled = true;
+                            exportSession.Write("Cancelled", row.DisplayName + ": " + details);
+                            if (details.IndexOf("Rollback error:", StringComparison.Ordinal) >= 0)
+                            {
+                                errors.Add(row.DisplayName + ": " + details);
+                                MarkApplied(row, null, "ATTENTION — RESTORE FROM LOCAL BACKUP");
+                            }
+                            else
+                            {
+                                rolledBack++;
+                            }
+
+                            break;
+                        }
+
+                        throw new InvalidOperationException(details);
+                    }
+
+                    bool manualDeletion = !row.IsPaired
+                        && row.MusicBeePlaylistId == null
+                        && draft.Action == PlaylistLandingAction.TakeMusicBee;
+                    if (manualDeletion)
+                    {
+                        exportSession.RecordManualDeletion(row.PhoneBackingName!);
+                    }
+
+                    succeeded.Add(row.RowId);
+                    // Completed rows cannot be applied a second time against the old phone snapshot.
+                    MarkApplied(
+                        row,
+                        musicBeeResult,
+                        manualDeletion
+                            ? "DELETE FROM PHONE MANUALLY"
+                            : NeedsMobileExport(row, draft)
+                                ? "EXPORTED — COPY TO PHONE"
+                                : "APPLIED LOCALLY",
+                        createdMusicBeeUrl,
+                        !row.IsPaired
+                            && row.MusicBeePlaylistId != null
+                            && draft.Action == PlaylistLandingAction.TakePhone);
+                    if (status == SynchronizationApplyStatus.CommitPending
+                        || details.StartsWith("WARNING:", StringComparison.Ordinal))
+                    {
+                        warnings.Add(row.DisplayName + ": " + details);
+                    }
+
+                    exportSession.Write(
+                        "Playlist",
+                        row.DisplayName
+                            + " succeeded in "
+                            + playlistElapsed.Elapsed.TotalSeconds.ToString("F2", CultureInfo.InvariantCulture)
+                            + " seconds. "
+                            + details);
+                }
+                catch (OperationCanceledException)
+                {
+                    cancelled = true;
+                    break;
+                }
+                catch (Exception exception)
+                {
+                    errors.Add(row.DisplayName + ": " + exception.Message);
+                    exportSession.Write("Error", row.DisplayName + ": " + exception);
+                    if (exception.Message.IndexOf("Rollback error:", StringComparison.Ordinal) >= 0)
+                    {
+                        MarkApplied(row, null, "ATTENTION — RESTORE FROM LOCAL BACKUP");
+                        break;
+                    }
+                }
+                finally
+                {
+                    attempted++;
+                    progress?.Report(attempted * 100 / Math.Max(1, drafts.Count));
+                }
+            }
+
+            int notStarted = Math.Max(0, drafts.Count - attempted);
+            string summary = succeeded.Count + " playlist change(s) applied; "
+                + notStarted + " not started."
+                + (cancelled ? " Cancelled." : string.Empty)
+                + Environment.NewLine + "MusicBee backup: " + musicBeeBackup
+                + Environment.NewLine + "Phone contents were not changed. Copy the exported M3Us manually."
+                + Environment.NewLine + "See TRANSFER.txt for manual deletion instructions.";
+            if (errors.Count > 0)
+            {
+                summary += Environment.NewLine + "Errors:" + Environment.NewLine
+                    + string.Join(Environment.NewLine, errors);
+            }
+
+            if (warnings.Count > 0)
+            {
+                summary += Environment.NewLine + "Warnings:" + Environment.NewLine
+                    + string.Join(Environment.NewLine, warnings);
+            }
+
+            summary += Environment.NewLine + ExportLocations(exportSession);
+            exportSession.Write(
+                "Result",
+                summary + Environment.NewLine
+                    + "Elapsed seconds: "
+                    + elapsed.Elapsed.TotalSeconds.ToString("F2", CultureInfo.InvariantCulture));
+            ReportProgress(stageProgress, 100, "Local apply and export complete");
+            return new HarnessBatchApplyResult(
+                succeeded.Count,
+                errors.Count,
+                summary,
+                succeeded,
+                cancelled,
+                rolledBack,
+                notStarted);
+        }
+
+        private static string ResolveSidecarPath()
+        {
+            string? assemblyDirectory = Path.GetDirectoryName(
+                typeof(PlaylistSyncController).Assembly.Location);
+            if (!string.IsNullOrWhiteSpace(assemblyDirectory))
+            {
+                string besidePlugin = Path.Combine(
+                    assemblyDirectory!,
+                    "Shmembee.WpdSidecar",
+                    "Shmembee.WpdSidecar.exe");
+                if (File.Exists(besidePlugin))
+                {
+                    return besidePlugin;
+                }
+            }
+
+            return Path.Combine(
+                AppDomain.CurrentDomain.BaseDirectory,
+                "Plugins",
+                "Shmembee.WpdSidecar",
+                "Shmembee.WpdSidecar.exe");
+        }
+
+        private PlaylistDetailDiff LoadPlaylistDetail(PlaylistPairContext context)
+        {
             HarnessPlaylistRow row = loadedRows.SingleOrDefault(item =>
                 item.RowId == context.PairId && item.Diff != null)
-                ?? throw new InvalidOperationException("Load or refresh this playlist before reviewing it.");
+                ?? throw new InvalidOperationException(
+                    "Load or refresh this playlist before reviewing it.");
             return new PlaylistDetailDiff(
                 context,
                 row.DisplayName,
                 musicBeeWriter.Read(context.MusicBeePlaylistId),
-                phoneWriter.Read(context.PhoneBackingName),
+                phoneReader.Read(context.PhoneBackingName),
                 row.Diff!);
         }
-        public ReviewedPlanResult FinalizeReviewedResult(
+
+        private ReviewedPlanResult FinalizeReviewedResult(
             PlaylistDetailDiff detail,
             ReviewedPlaylistDraft draft)
         {
-            if (detail == null)
-            {
-                throw new ArgumentNullException(nameof(detail));
-            }
-
             PlaylistState currentMusicBee = musicBeeWriter.Read(
                 detail.Context.MusicBeePlaylistId);
-            PlaylistState currentPhone = phoneWriter.Read(
+            PlaylistState currentPhone = phoneReader.Read(
                 detail.Context.PhoneBackingName);
             return ReviewedPlaylistPlanningService.Finalize(
                 detail.Diff,
@@ -311,22 +691,11 @@ namespace MusicBeePlugin
                 currentPhone.Checksum);
         }
 
-        public SynchronizationApplyResult ApplyReviewedResult(
-            PlaylistDetailDiff detail,
-            ReviewedPlaylistDraft draft,
-            CancellationToken cancellationToken) =>
-            ApplyReviewedResult(
-                detail,
-                draft,
-                cancellationToken,
-                true);
-
         private SynchronizationApplyResult ApplyReviewedResult(
             PlaylistDetailDiff detail,
             ReviewedPlaylistDraft draft,
             CancellationToken cancellationToken,
-            bool createLocalBackup,
-            IPhonePlaylistWriter? generatedOutput = null)
+            IPhonePlaylistWriter generatedOutput)
         {
             ReviewedPlanResult finalized = FinalizeReviewedResult(detail, draft);
             if (!finalized.IsReady || finalized.Plan == null)
@@ -343,7 +712,7 @@ namespace MusicBeePlugin
                     "At least one selected track has no proven phone path.");
             }
 
-            SynchronizationPlan plan = new SynchronizationPlan(
+            var plan = new SynchronizationPlan(
                 Guid.NewGuid(),
                 detail.Context.PairId,
                 detail.PlaylistName,
@@ -358,206 +727,236 @@ namespace MusicBeePlugin
                         musicBeeUrl,
                         musicBeeUrl,
                         phonePath)));
-            return createLocalBackup
-                ? ApplyLocalPlan(plan, cancellationToken)
-                : Coordinator(generatedOutput).Apply(plan, cancellationToken);
+            return Coordinator(generatedOutput).Apply(plan, cancellationToken);
         }
 
-        public IReadOnlyList<PlaylistApplyAllResult> ApplyAll(
-            IEnumerable<ReviewedPlaylistApplyRequest> requests,
-            CancellationToken cancellationToken)
+        private SynchronizationLifecycleResult ApplyOneSided(
+            HarnessPlaylistRow row,
+            PlaylistReviewDraft draft,
+            CancellationToken cancellationToken,
+            IPhonePlaylistWriter generatedOutput)
         {
-            var selected = requests.Where(request => request.IsChecked).ToList();
-            foreach (ReviewedPlaylistApplyRequest request in selected)
+            if (row.MusicBeePlaylistId != null)
             {
-                if (!FinalizeReviewedResult(request.Detail, request.Draft).IsReady)
+                if (draft.Action == PlaylistLandingAction.TakePhone)
                 {
-                    return selected.Select(item => new PlaylistApplyAllResult(item.Detail.Context,
-                        SynchronizationApplyResult.Failed("Review is stale; no changes were made."))).ToList();
+                    return Coordinator(generatedOutput).DeleteMusicBee(
+                        row.MusicBeePlaylistId,
+                        row.MusicBeeName ?? row.DisplayName,
+                        draft.MusicBeeChecksum,
+                        cancellationToken);
                 }
-            }
-            cancellationToken.ThrowIfCancellationRequested();
-            musicBeePlaylistBackup?.Create();
-            var results = new List<PlaylistApplyAllResult>();
-            foreach (ReviewedPlaylistApplyRequest request in selected)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                results.Add(new PlaylistApplyAllResult(request.Detail.Context,
-                    ApplyReviewedResult(request.Detail, request.Draft, cancellationToken, false)));
-            }
-            return results;
-        }
-        public SynchronizationLifecycleResult CreatePhonePlaylist(
-            string backingName,
-            string expectedMissingChecksum,
-            IReadOnlyList<string> provenPhonePaths,
-            CancellationToken cancellationToken) =>
-            CreatePhonePlaylist(
-                backingName,
-                expectedMissingChecksum,
-                provenPhonePaths,
-                cancellationToken,
-                true);
 
-        private SynchronizationLifecycleResult CreatePhonePlaylist(
-            string backingName,
-            string expectedMissingChecksum,
-            IReadOnlyList<string> provenPhonePaths,
-            CancellationToken cancellationToken,
-            bool createLocalBackup,
-            IPhonePlaylistWriter? generatedOutput = null)
-        {
-            if (provenPhonePaths.Any(string.IsNullOrWhiteSpace))
-            {
-                return SynchronizationLifecycleResult.Failed(
-                    "Phone creation requires a proven path for every track.");
-            }
+                IReadOnlyList<PlaylistOccurrence> ordered =
+                    OrderOccurrences(row.Diff!, PlaylistSide.MusicBee);
+                List<PlaylistSideEntry> available = ordered
+                    .Where(item => item.MusicBeeEntry?.ValueFor(PlaylistSide.Phone) != null)
+                    .Select(item => item.MusicBeeEntry!)
+                    .ToList();
+                List<PlaylistOccurrence> skipped = ordered
+                    .Where(item => item.MusicBeeEntry?.ValueFor(PlaylistSide.Phone) == null)
+                    .ToList();
+                if (available.Count == 0)
+                {
+                    return SynchronizationLifecycleResult.Failed(
+                        "No tracks in this MusicBee playlist could be matched "
+                            + "to existing files in the configured phone media folder.");
+                }
 
-            Func<SynchronizationLifecycleResult> operation = () =>
-                Coordinator(generatedOutput).CreatePhone(
-                backingName,
-                expectedMissingChecksum,
-                provenPhonePaths,
-                cancellationToken);
-            return createLocalBackup
-                ? ExecuteLocalLifecycle(cancellationToken, operation)
-                : operation();
-        }
+                List<string> provenPhonePaths = available
+                    .Select(item => item.ValueFor(PlaylistSide.Phone) ?? string.Empty)
+                    .ToList();
+                if (provenPhonePaths.Any(string.IsNullOrWhiteSpace))
+                {
+                    return SynchronizationLifecycleResult.Failed(
+                        "Phone creation requires a proven path for every track.");
+                }
 
-        public SynchronizationLifecycleResult CreateMusicBeePlaylist(
-            string name,
-            IReadOnlyList<string> musicBeeUrls,
-            CancellationToken cancellationToken) =>
-            Coordinator().CreateMusicBee(name, musicBeeUrls, cancellationToken);
-
-        public SynchronizationLifecycleResult DeletePhonePlaylist(
-            string backingName,
-            string expectedChecksum,
-            CancellationToken cancellationToken) =>
-            DeletePhonePlaylist(
-                backingName,
-                expectedChecksum,
-                cancellationToken,
-                true);
-
-        private SynchronizationLifecycleResult DeletePhonePlaylist(
-            string backingName,
-            string expectedChecksum,
-            CancellationToken cancellationToken,
-            bool createLocalBackup,
-            IPhonePlaylistWriter? generatedOutput = null)
-        {
-            Func<SynchronizationLifecycleResult> operation = () =>
-                Coordinator(generatedOutput).DeletePhone(
-                    backingName,
-                    expectedChecksum,
+                SynchronizationLifecycleResult created = Coordinator(generatedOutput).CreatePhone(
+                    row.PhoneBackingName!,
+                    draft.PhoneChecksum,
+                    provenPhonePaths,
                     cancellationToken);
-            return createLocalBackup
-                ? ExecuteLocalLifecycle(cancellationToken, operation)
-                : operation();
+                if (created.Status != SynchronizationApplyStatus.Succeeded || skipped.Count == 0)
+                {
+                    return created;
+                }
+
+                return SynchronizationLifecycleResult.Succeeded(
+                    "WARNING: Mobile M3U exported and verified, but "
+                        + skipped.Count
+                        + " unresolved track occurrence(s) were skipped: "
+                        + string.Join(
+                            "; ",
+                            skipped.Select(item =>
+                                item.MusicBeeEntry?.MusicBeeValue ?? item.Track.Value)),
+                    created.MusicBeeState,
+                    created.PhoneState,
+                    created.CreatedMusicBeePlaylistUrl);
+            }
+
+            if (draft.Action == PlaylistLandingAction.TakeMusicBee)
+            {
+                return Coordinator(generatedOutput).DeletePhone(
+                    row.PhoneBackingName!,
+                    draft.PhoneChecksum,
+                    cancellationToken);
+            }
+
+            PlaylistBuildResult phoneBuilt = PlaylistResultBuilder.TakeCompleteSide(
+                row.Diff!,
+                PlaylistSide.Phone,
+                PlaylistSide.Phone);
+            return phoneBuilt.IsBlocked
+                ? SynchronizationLifecycleResult.Failed(
+                    string.Join(Environment.NewLine, phoneBuilt.BlockedReasons))
+                : Coordinator(generatedOutput).CreateMusicBee(
+                    row.PhoneName ?? row.DisplayName,
+                    phoneBuilt.Entries
+                        .Select(item => item.ValueFor(PlaylistSide.MusicBee) ?? string.Empty)
+                        .ToList(),
+                    cancellationToken);
         }
 
-        public SynchronizationLifecycleResult DeleteMusicBeePlaylist(
-            string playlistUrl,
-            string playlistName,
-            string expectedChecksum,
-            CancellationToken cancellationToken) =>
-            Coordinator().DeleteMusicBee(
-                playlistUrl,
-                playlistName,
-                expectedChecksum,
-                cancellationToken);
-
-        private SynchronizationCoordinator Coordinator(
-            IPhonePlaylistWriter? generatedOutput = null) =>
+        private SynchronizationCoordinator Coordinator(IPhonePlaylistWriter? generatedOutput = null) =>
             new SynchronizationCoordinator(
                 musicBeeWriter,
-                phoneWriter,
+                phoneReader,
                 generatedOutput ?? generatedPlaylistWriter,
                 history);
 
-        private SynchronizationApplyResult ApplyLocalPlan(
-            SynchronizationPlan plan,
-            CancellationToken cancellationToken)
+        private HarnessPlaylistRow BuildHarnessPlaylistRow(
+            PlaylistCatalogRow catalog,
+            TrackResolverIndex resolverIndex,
+            IReadOnlyDictionary<string, string> mediaPaths,
+            IDictionary<string, PlaylistState> phoneStates,
+            ISet<string> observedMediaPaths)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            musicBeePlaylistBackup?.Create();
-            return Coordinator().Apply(plan, cancellationToken);
-        }
-
-        private SynchronizationLifecycleResult ExecuteLocalLifecycle(
-            CancellationToken cancellationToken,
-            Func<SynchronizationLifecycleResult> operation)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            musicBeePlaylistBackup?.Create();
-            return operation();
-        }
-        private PlaylistCatalogViewRow BuildCatalogViewRow(PlaylistCatalogRow row)
-        {
-            PlaylistDifferenceKind? difference = null;
-            string? detailError = row.Error;
-            if (row.IsActionable
-                && row.MusicBeePlaylist != null
-                && row.PhonePlaylist != null)
+            MusicPlaylist? musicBee = catalog.MusicBeePlaylist;
+            PhonePlaylistFile? phone = catalog.PhonePlaylist;
+            string? generatedBackingName = musicBee == null
+                ? null
+                : PlaylistCatalogService.CreatePhoneBackingName(musicBee.Name);
+            try
             {
-                try
+                if (catalog.Status == PlaylistPairingStatus.Paired
+                    && musicBee != null
+                    && phone != null)
                 {
-                    difference = LoadPlaylistDetail(new PlaylistPairContext(
-                        row.RowId,
-                        row.MusicBeePlaylist.Url,
-                        row.PhonePlaylist.Id,
-                        row.PhonePlaylist.BackingName)).Diff.Kind;
+                    var context = new PlaylistPairContext(
+                        catalog.RowId,
+                        musicBee.Url,
+                        phone.Id,
+                        phone.BackingName);
+                    PlaylistState musicBeeState = StateFromPlaylist(musicBee);
+                    PlaylistState phoneState = ReadPhoneState(phone.BackingName, phoneStates);
+                    if (!phoneState.Exists)
+                    {
+                        throw new InvalidOperationException(
+                            "Phone playlist was not found: " + phone.BackingName);
+                    }
+
+                    AcceptedBaseline? baseline = baselineStore.Load(context.PairId);
+                    IReadOnlyList<ResolvedHarnessTrack> phoneTracks =
+                        PhoneTrackResolutionService.ResolvePhoneTracks(
+                            phoneState,
+                            resolverIndex,
+                            baseline,
+                            manualMatches,
+                            musicBeeState.Entries,
+                            settings.PhoneMediaFolder,
+                            mediaPaths,
+                            observedMediaPaths);
+                    IReadOnlyList<ResolvedHarnessTrack> musicBeeTracks =
+                        PhoneTrackResolutionService.PairMusicBeeOccurrences(
+                            musicBeeState.Entries,
+                            phoneTracks,
+                            baseline,
+                            mediaPaths);
+                    PlaylistDiff diff = PlaylistDiffEngine.Compare(
+                        musicBeeTracks.Select(ToMusicBeeDiffEntry),
+                        phoneTracks.Select(ToPhoneDiffEntry),
+                        baseline?.Tracks.Select(track => new TrackIdentity(track.TrackId)));
+                    return RowFromDiff(
+                        catalog,
+                        musicBeeState,
+                        phoneState,
+                        diff,
+                        context,
+                        musicBee.Url,
+                        phone.BackingName);
                 }
-                catch (Exception exception)
+
+                if (catalog.Status == PlaylistPairingStatus.MusicBeeOnly && musicBee != null)
                 {
-                    detailError = exception.Message;
+                    PlaylistState musicBeeState = StateFromPlaylist(musicBee);
+                    var phoneState = new PlaylistState(
+                        exists: false,
+                        PlaylistChecksum.Compute(Array.Empty<string>()),
+                        Array.Empty<string>());
+                    IReadOnlyList<ResolvedHarnessTrack> tracks =
+                        PhoneTrackResolutionService.PairMusicBeeOccurrences(
+                            musicBeeState.Entries,
+                            Array.Empty<ResolvedHarnessTrack>(),
+                            baselineStore.Load(catalog.RowId),
+                            mediaPaths);
+                    PlaylistDiff diff = PlaylistDiffEngine.Compare(
+                        tracks.Select(ToMusicBeeDiffEntry),
+                        Array.Empty<PlaylistSideEntry>());
+                    return RowFromDiff(
+                        catalog,
+                        musicBeeState,
+                        phoneState,
+                        diff,
+                        null,
+                        musicBee.Url,
+                        generatedBackingName);
                 }
+
+                if (catalog.Status == PlaylistPairingStatus.PhoneOnly && phone != null)
+                {
+                    PlaylistState phoneState = ReadPhoneState(phone.BackingName, phoneStates);
+                    var missingMusicBee = new PlaylistState(
+                        false,
+                        PlaylistChecksum.Compute(Array.Empty<string>()),
+                        Array.Empty<string>());
+                    IReadOnlyList<ResolvedHarnessTrack> tracks =
+                        PhoneTrackResolutionService.ResolvePhoneTracks(
+                            phoneState,
+                            resolverIndex,
+                            baselineStore.Load(catalog.RowId),
+                            manualMatches,
+                            mediaFolder: settings.PhoneMediaFolder,
+                            mediaPaths: mediaPaths,
+                            observedMediaPaths: observedMediaPaths);
+                    PlaylistDiff diff = PlaylistDiffEngine.Compare(
+                        Array.Empty<PlaylistSideEntry>(),
+                        tracks.Select(ToPhoneDiffEntry));
+                    return RowFromDiff(
+                        catalog,
+                        missingMusicBee,
+                        phoneState,
+                        diff,
+                        null,
+                        null,
+                        phone.BackingName);
+                }
+
+                return AttentionRow(catalog, catalog.Error ?? DescribeCatalogAttention(catalog));
             }
-
-            return new PlaylistCatalogViewRow(row, difference, detailError);
+            catch (Exception exception)
+            {
+                return AttentionRow(catalog, exception.Message);
+            }
         }
-
-        private IReadOnlyList<LibraryTrack> ReadResolutionLibrary(
-            PlaylistState musicBeeState)
-        {
-            return AddMissingPlaylistTracks(
-                loadedLibrary ?? throw new InvalidOperationException(
-                    "Load or refresh the playlists first."),
-                musicBeeState.Entries);
-        }
-
-        private static IReadOnlyList<LibraryTrack> ToResolutionLibrary(
-            IEnumerable<MusicLibraryTrack> tracks) =>
-            tracks.Select(track => new LibraryTrack(
-                    track.Url,
-                    track.Url,
-                    track.Artist,
-                    track.Title,
-                    track.DurationSeconds,
-                    albumArtist: track.AlbumArtist,
-                    album: track.Album,
-                    discNumber: track.DiscNumber,
-                    trackNumber: track.TrackNumber))
-                .ToList();
 
         private IReadOnlyList<LibraryTrack> AddMissingPlaylistTracks(
             IReadOnlyList<LibraryTrack> library,
             IEnumerable<string> playlistEntries)
         {
-            return AddMissingPlaylistTracks(
-                library,
-                new HashSet<string>(
-                    library.Select(track => track.Url),
-                    StringComparer.OrdinalIgnoreCase),
-                playlistEntries);
-        }
-
-        private IReadOnlyList<LibraryTrack> AddMissingPlaylistTracks(
-            IReadOnlyList<LibraryTrack> library,
-            ISet<string> libraryUrls,
-            IEnumerable<string> playlistEntries)
-        {
+            var libraryUrls = new HashSet<string>(
+                library.Select(track => track.Url),
+                StringComparer.OrdinalIgnoreCase);
             List<string> missing = playlistEntries
                 .Where(url => !libraryUrls.Contains(url))
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -588,345 +987,79 @@ namespace MusicBeePlugin
             return result;
         }
 
-        private IReadOnlyList<ResolvedHarnessTrack> ResolvePhoneTracks(
-            PlaylistState phoneState,
-            IReadOnlyList<LibraryTrack> library,
-            AcceptedBaseline? baseline,
-            IEnumerable<string>? preferredUrls = null,
-            string mediaFolder = DesktopSettings.DefaultPhoneMediaFolder,
-            IReadOnlyDictionary<string, string>? mediaPaths = null)
-        {
-            return ResolvePhoneTracks(
-                phoneState,
-                new TrackResolver().CreateIndex(library),
-                baseline,
-                preferredUrls,
-                mediaFolder,
-                mediaPaths);
-        }
-
-        private IReadOnlyList<ResolvedHarnessTrack> ResolvePhoneTracks(
-            PlaylistState phoneState,
-            TrackResolverIndex resolver,
-            AcceptedBaseline? baseline,
-            IEnumerable<string>? preferredUrls = null,
-            string mediaFolder = DesktopSettings.DefaultPhoneMediaFolder,
-            IReadOnlyDictionary<string, string>? mediaPaths = null,
-            ISet<string>? observedMediaPaths = null)
-        {
-            var knownMappings = new Dictionary<string, string>(
-                StringComparer.OrdinalIgnoreCase);
-            if (mediaPaths != null)
-            {
-                foreach (IGrouping<string, KeyValuePair<string, string>> group
-                    in mediaPaths.GroupBy(
-                        item => TrackPathNormalizer.NormalizePhonePath(item.Value),
-                        StringComparer.OrdinalIgnoreCase))
-                {
-                    List<string> urls = group
-                        .Select(item => item.Key)
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .ToList();
-                    if (urls.Count == 1)
-                    {
-                        knownMappings[group.Key] = urls[0];
-                    }
-                }
-            }
-
-            if (baseline != null)
-            {
-                foreach (KeyValuePair<string, string> item in baseline.Tracks
-                    .GroupBy(track => TrackPathNormalizer.NormalizePhonePath(
-                        track.PhonePath))
-                    .Where(group => group
-                        .Select(track => track.MusicBeeUrl)
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .Count() == 1)
-                    .ToDictionary(
-                        group => group.Key,
-                        group => group.First().MusicBeeUrl,
-                        StringComparer.OrdinalIgnoreCase))
-                {
-                    knownMappings[item.Key] = item.Value;
-                }
-            }
-
-            HashSet<string>? preferredUrlKeys =
-                TrackResolverIndex.CreatePreferredUrlKeys(preferredUrls);
-            foreach (KeyValuePair<string, string> match in manualMatches)
-            {
-                knownMappings[match.Key] = match.Value;
-            }
-            IReadOnlyDictionary<string, string>? approvedMappings =
-                knownMappings.Count == 0 ? null : knownMappings;
-            var baselineTombstones = new BaselineTombstoneMatcher(
-                baseline?.Tracks ?? Array.Empty<SynchronizationTrack>());
-            var resolved = new List<ResolvedHarnessTrack>();
-            for (int index = 0; index < phoneState.Entries.Count; index++)
-            {
-                string path = phoneState.Entries[index];
-                PlaylistEntryMetadata? metadata =
-                    index < phoneState.EntryMetadata.Count
-                        ? phoneState.EntryMetadata[index]
-                        : null;
-                if (metadata != null
-                    && !string.Equals(
-                        TrackPathNormalizer.NormalizePhonePath(metadata.Path),
-                        TrackPathNormalizer.NormalizePhonePath(path),
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    metadata = null;
-                }
-
-                TrackReference reference = CreatePhoneReference(
-                    path,
-                    mediaFolder);
-                ResolutionResult result = resolver.Resolve(
-                    reference,
-                    approvedMappings,
-                    preferredUrlKeys);
-                if (result.Status != ResolutionStatus.Matched
-                    && !string.IsNullOrWhiteSpace(metadata?.Title))
-                {
-                    TrackReference extendedReference = CreatePhoneReference(
-                        path,
-                        mediaFolder,
-                        title: metadata!.Title!.Trim(),
-                        durationSeconds: metadata.DurationSeconds);
-                    ResolutionResult extendedResult = resolver.Resolve(
-                        extendedReference,
-                        approvedMappings,
-                        preferredUrlKeys);
-                    if (IsBetterResolution(extendedResult, result))
-                    {
-                        result = extendedResult;
-                        reference = extendedReference;
-                    }
-
-                    string extractedTitle = ExtractExtendedInfoTitle(
-                        metadata.Title);
-                    if (result.Status != ResolutionStatus.Matched
-                        && !string.Equals(
-                            extractedTitle,
-                            extendedReference.Title,
-                            StringComparison.Ordinal))
-                    {
-                        TrackReference extractedReference = CreatePhoneReference(
-                            path,
-                            mediaFolder,
-                            title: extractedTitle,
-                            durationSeconds: metadata.DurationSeconds);
-                        ResolutionResult extractedResult = resolver.Resolve(
-                            extractedReference,
-                            approvedMappings,
-                            preferredUrlKeys);
-                        if (IsBetterResolution(extractedResult, result))
-                        {
-                            result = extractedResult;
-                            reference = extractedReference;
-                        }
-                    }
-                }
-
-                if (result.Status != ResolutionStatus.Matched || result.Match == null)
-                {
-                    bool sourceFileExists = observedMediaPaths != null
-                        && observedMediaPaths.Contains(
-                            TrackPathNormalizer.NormalizePhonePath(path));
-                    string reason = "Phone track could not be resolved safely ("
-                        + result.Status
-                        + ": "
-                        + result.Reason
-                        + ")."
-                        + DescribeResolutionCandidates(result)
-                        + DescribePhoneReference(reference)
-                        + (sourceFileExists
-                            ? " Its existing path was found in the live phone-media scan."
-                            : " Exclude it to remove this stale playlist entry.");
-                    if (sourceFileExists)
-                    {
-                        resolved.Add(new ResolvedHarnessTrack(
-                            path,
-                            path,
-                            path,
-                            isResolved: false,
-                            unavailableReason: reason,
-                            sourcePhonePath: path,
-                            phonePathIsCurrent: true));
-                    }
-                    else if (baselineTombstones.TryConsume(
-                        path,
-                        out SynchronizationTrack? baselineTrack))
-                    {
-                        resolved.Add(ResolvedHarnessTrack.BaselineTombstone(
-                            baselineTrack!,
-                            path,
-                            reason));
-                    }
-                    else
-                    {
-                        resolved.Add(ResolvedHarnessTrack.UnresolvedPhone(path, reason));
-                    }
-                    continue;
-                }
-
-                string? currentMediaPath = string.Empty;
-                bool resolvedMediaPath = mediaPaths != null
-                    && mediaPaths.TryGetValue(
-                        result.Match.Url,
-                        out currentMediaPath);
-                bool sourcePathIsCurrent = observedMediaPaths != null
-                    && observedMediaPaths.Contains(
-                        TrackPathNormalizer.NormalizePhonePath(path));
-                resolved.Add(new ResolvedHarnessTrack(
-                    result.Match.Id,
-                    result.Match.Url,
-                    resolvedMediaPath
-                        ? currentMediaPath!
-                        : path,
-                    sourcePhonePath: path,
-                    phonePathIsCurrent: resolvedMediaPath || sourcePathIsCurrent));
-            }
-
-            return resolved;
-        }
-
-        private static bool BaselineUniquelyMaps(
-            AcceptedBaseline baseline,
-            string phonePath,
-            string musicBeeUrl)
-        {
-            string normalizedPath =
-                TrackPathNormalizer.NormalizePhonePath(phonePath);
-            List<string> mappedUrls = baseline.Tracks
-                .Where(track => string.Equals(
-                    TrackPathNormalizer.NormalizePhonePath(track.PhonePath),
-                    normalizedPath,
-                    StringComparison.OrdinalIgnoreCase))
-                .Select(track => track.MusicBeeUrl)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
+        private static IReadOnlyList<LibraryTrack> ToResolutionLibrary(
+            IEnumerable<MusicLibraryTrack> tracks) =>
+            tracks.Select(track => new LibraryTrack(
+                    track.Url,
+                    track.Url,
+                    track.Artist,
+                    track.Title,
+                    track.DurationSeconds,
+                    albumArtist: track.AlbumArtist,
+                    album: track.Album,
+                    discNumber: track.DiscNumber,
+                    trackNumber: track.TrackNumber))
                 .ToList();
-            return mappedUrls.Count == 1
-                && string.Equals(
-                    mappedUrls[0],
-                    musicBeeUrl,
-                    StringComparison.OrdinalIgnoreCase);
-        }
 
-        private static bool IsBetterResolution(
-            ResolutionResult candidate,
-            ResolutionResult current)
+        private PlaylistState ReadPhoneState(
+            string backingName,
+            IDictionary<string, PlaylistState> states)
         {
-            return ResolutionRank(candidate.Status) > ResolutionRank(current.Status);
-        }
-
-        private static int ResolutionRank(ResolutionStatus status)
-        {
-            switch (status)
+            if (!states.TryGetValue(backingName, out PlaylistState? state))
             {
-                case ResolutionStatus.Matched:
-                    return 2;
-                case ResolutionStatus.Ambiguous:
-                    return 1;
-                default:
-                    return 0;
-            }
-        }
-
-        private IReadOnlyDictionary<string, string> ResolvePhoneMediaPaths(
-            IReadOnlyList<LibraryTrack> library,
-            IEnumerable<string>? preferredUrls,
-            out HashSet<string> observedMediaPaths)
-        {
-            return ResolvePhoneMediaPaths(
-                new TrackResolver().CreateIndex(library),
-                preferredUrls,
-                cancellationToken: default,
-                progress: null,
-                out observedMediaPaths);
-        }
-
-        private IReadOnlyDictionary<string, string> ResolvePhoneMediaPaths(
-            TrackResolverIndex resolver,
-            IEnumerable<string>? preferredUrls = null,
-            CancellationToken cancellationToken = default,
-            IProgress<PhoneMediaTraversalProgress>? progress = null) =>
-            ResolvePhoneMediaPaths(
-                resolver,
-                preferredUrls,
-                cancellationToken,
-                progress,
-                out _);
-
-        private IReadOnlyDictionary<string, string> ResolvePhoneMediaPaths(
-            TrackResolverIndex resolver,
-            IEnumerable<string>? preferredUrls,
-            CancellationToken cancellationToken,
-            IProgress<PhoneMediaTraversalProgress>? progress,
-            out HashSet<string> observedMediaPaths)
-        {
-            observedMediaPaths = new HashSet<string>(
-                StringComparer.OrdinalIgnoreCase);
-            if (phoneMediaPathReader == null)
-            {
-                return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                state = phoneReader.Read(backingName);
+                states.Add(backingName, state);
             }
 
-            HashSet<string>? preferredUrlKeys =
-                TrackResolverIndex.CreatePreferredUrlKeys(preferredUrls);
-            var matches = new Dictionary<string, HashSet<string>>(
-                StringComparer.OrdinalIgnoreCase);
-            IReadOnlyList<string> mediaPaths =
-                phoneMediaPathReader is IProgressivePhoneMediaPathReader progressive
-                    ? progressive.ReadMediaPaths(cancellationToken, progress)
-                    : phoneMediaPathReader.ReadMediaPaths();
-            foreach (string path in mediaPaths)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                observedMediaPaths.Add(
-                    TrackPathNormalizer.NormalizePhonePath(path));
-                ResolutionResult result = resolver.Resolve(
-                    CreatePhoneReference(path, settings.PhoneMediaFolder),
-                    approvedMappings: manualMatches,
-                    preferredUrlKeys);
-                if (result.Status != ResolutionStatus.Matched || result.Match == null)
-                {
-                    continue;
-                }
-
-                if (!matches.TryGetValue(result.Match.Url, out HashSet<string>? paths))
-                {
-                    paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    matches.Add(result.Match.Url, paths);
-                }
-
-                paths.Add(TrackPathNormalizer.NormalizePhonePath(path));
-            }
-
-            return matches
-                .Where(item => item.Value.Count == 1)
-                .ToDictionary(
-                    item => item.Key,
-                    item => item.Value.Single(),
-                    StringComparer.OrdinalIgnoreCase);
+            return state;
         }
 
-        private static PlaylistSideEntry ToMusicBeeDiffEntry(
-            ResolvedHarnessTrack track) =>
+        private void MarkApplied(
+            HarnessPlaylistRow row,
+            PlaylistState? musicBeeState,
+            string status,
+            string? createdMusicBeeUrl = null,
+            bool deletedMusicBee = false)
+        {
+            loadedRows = loadedRows.Select(item => item.RowId != row.RowId ? item :
+                new HarnessPlaylistRow(
+                    row.RowId,
+                    row.DisplayName,
+                    deletedMusicBee
+                        ? null
+                        : createdMusicBeeUrl != null
+                            ? row.PhoneName
+                            : row.MusicBeeName,
+                    row.PhoneName,
+                    deletedMusicBee
+                        ? PlaylistChecksum.Compute(Array.Empty<string>())
+                        : musicBeeState?.Checksum ?? row.MusicBeeChecksum,
+                    row.PhoneChecksum,
+                    status,
+                    HarnessPlaylistVisualState.Unchanged,
+                    null,
+                    row.PairContext,
+                    deletedMusicBee ? null : createdMusicBeeUrl ?? row.MusicBeePlaylistId,
+                    row.PhoneBackingName)).ToList();
+        }
+
+        private static PlaylistState StateFromPlaylist(MusicPlaylist playlist) =>
+            new PlaylistState(
+                exists: true,
+                PlaylistChecksum.Compute(playlist.TrackUrls),
+                playlist.TrackUrls);
+
+        private static PlaylistSideEntry ToMusicBeeDiffEntry(ResolvedHarnessTrack track) =>
             new PlaylistSideEntry(
                 new TrackIdentity(track.TrackId),
                 track.MusicBeeUrl,
                 musicBeeValue: track.MusicBeeUrl,
-                phoneValue: string.IsNullOrWhiteSpace(track.PhonePath)
-                    ? null
-                    : track.PhonePath,
+                phoneValue: string.IsNullOrWhiteSpace(track.PhonePath) ? null : track.PhonePath,
                 phonePathProof: string.IsNullOrWhiteSpace(track.PhonePath)
                     ? PhonePathProof.Unknown
                     : PhonePathProof.Proven);
 
-        private static PlaylistSideEntry ToPhoneDiffEntry(
-            ResolvedHarnessTrack track) =>
+        private static PlaylistSideEntry ToPhoneDiffEntry(ResolvedHarnessTrack track) =>
             new PlaylistSideEntry(
                 new TrackIdentity(track.TrackId),
                 track.SourcePhonePath,
@@ -940,309 +1073,6 @@ namespace MusicBeePlugin
                     ?? (track.PhonePathIsCurrent
                         ? null
                         : "The playlist entry resolved to a track, but no unique current phone media path was discovered."));
-
-        public void AttachUiDispatcher(Control dispatcher)
-        {
-            uiDispatcher = dispatcher
-                ?? throw new ArgumentNullException(nameof(dispatcher));
-        }
-
-        public IReadOnlyList<HarnessPlaylistRow> RefreshPlaylistRows(
-            IProgress<HarnessOperationProgress>? progress = null,
-            CancellationToken cancellationToken = default,
-            bool reloadPhoneSnapshot = true)
-        {
-            loadedRows = Array.Empty<HarnessPlaylistRow>();
-            loadedLibrary = null;
-            if (reloadPhoneSnapshot)
-            {
-                phoneSnapshotBackupLocation = null;
-                phoneReadSnapshot.Invalidate();
-            }
-            cancellationToken.ThrowIfCancellationRequested();
-            ReportProgress(progress, 0, "Starting");
-            IReadOnlyList<MusicPlaylist> playlists = InvokeOnMusicBeeThread(
-                () => libraryReader.ReadPlaylists());
-            ReportProgress(progress, 10, "MusicBee playlists read");
-            IReadOnlyList<LibraryTrack> library = ToResolutionLibrary(
-                InvokeOnMusicBeeThread(() => libraryReader.ReadLibrary()));
-            ReportProgress(progress, 25, "MusicBee library read");
-            library = AddMissingPlaylistTracks(
-                library,
-                playlists.SelectMany(item => item.TrackUrls));
-            var libraryUrls = new HashSet<string>(
-                library.Select(track => track.Url),
-                StringComparer.OrdinalIgnoreCase);
-            TrackResolverIndex resolverIndex = new TrackResolver().CreateIndex(library);
-            var traversalProgress = new InlineProgress<PhoneMediaTraversalProgress>(update =>
-                ReportProgress(
-                    progress,
-                    25,
-                    "Scanning phone media — "
-                        + update.ObjectsScanned.ToString("N0")
-                        + " objects, "
-                        + update.FoldersCompleted.ToString("N0")
-                        + " folders scanned, "
-                        + update.FoldersPending.ToString("N0")
-                        + " pending, "
-                        + update.MediaFilesFound.ToString("N0")
-                        + " files found"));
-            if (reloadPhoneSnapshot)
-            {
-                phoneReadSnapshot.Capture(
-                    devicePlaylistReader, deviceMediaReader, cancellationToken, traversalProgress);
-            }
-            if (postSyncBackup != null && reloadPhoneSnapshot)
-            {
-                ReportProgress(progress, 40, "Saving phone snapshot locally");
-                phoneSnapshotBackupLocation = postSyncBackup.Create();
-            }
-            IReadOnlyDictionary<string, string> mediaPaths =
-                ResolvePhoneMediaPaths(
-                    resolverIndex,
-                    playlists.SelectMany(item => item.TrackUrls),
-                    cancellationToken,
-                    traversalProgress,
-                    out HashSet<string> observedMediaPaths);
-            cancellationToken.ThrowIfCancellationRequested();
-            ReportProgress(progress, 45, "Phone media paths resolved");
-            IReadOnlyList<PhonePlaylistContent>? phoneSnapshot =
-                phoneSnapshotReader?.ReadPlaylistSnapshot();
-            ReportProgress(progress, 65, "Phone playlists read");
-            IPhonePlaylistCatalogReader catalogReader = phoneSnapshot == null
-                ? phoneCatalogReader
-                : new SnapshotPhonePlaylistCatalogReader(phoneSnapshot);
-            var service = new PlaylistCatalogService(
-                new SnapshotMusicLibraryReader(playlists),
-                catalogReader);
-            IReadOnlyList<PlaylistPairingCorrection> corrections = settings
-                .PlaylistAssociations
-                .Where(item => item.IsExplicitCorrection)
-                .Select(item => item.ToPairingCorrection())
-                .ToList();
-            IReadOnlyList<PlaylistCatalogRow> catalogRows = service
-                .Build(corrections)
-                .Rows;
-            var phoneStates = new Dictionary<string, PlaylistState>(
-                StringComparer.OrdinalIgnoreCase);
-            if (phoneSnapshot != null)
-            {
-                foreach (PhonePlaylistContent playlist in phoneSnapshot)
-                {
-                    phoneStates[playlist.BackingName] = phoneWriter.Parse(
-                        playlist.BackingName,
-                        playlist.Content);
-                }
-            }
-            if (reloadPhoneSnapshot)
-            {
-                foreach (PlaylistCatalogRow catalog in catalogRows)
-                {
-                    if (catalog.MusicBeePlaylist != null
-                        && catalog.PhonePlaylist != null
-                        && phoneStates.TryGetValue(
-                            catalog.PhonePlaylist.BackingName,
-                            out PlaylistState? phoneState))
-                    {
-                        history.ConfirmExport(
-                            catalog.MusicBeePlaylist.Url,
-                            catalog.PhonePlaylist.BackingName,
-                            catalog.RowId,
-                            StateFromPlaylist(catalog.MusicBeePlaylist),
-                            phoneState);
-                    }
-                }
-            }
-            var rows = new List<HarnessPlaylistRow>();
-            for (int index = 0; index < catalogRows.Count; index++)
-            {
-                PlaylistCatalogRow catalog = catalogRows[index];
-                rows.Add(BuildHarnessPlaylistRow(
-                    new PlaylistCatalogViewRow(catalog, null, catalog.Error),
-                    library,
-                    libraryUrls,
-                    resolverIndex,
-                    mediaPaths,
-                    phoneStates,
-                    observedMediaPaths));
-                ReportProgress(
-                    progress,
-                    65 + ((index + 1) * 35 / Math.Max(1, catalogRows.Count)),
-                    "Comparing playlists "
-                        + (index + 1)
-                        + " of "
-                        + catalogRows.Count);
-            }
-
-            ReportProgress(progress, 100, "Playlist comparison complete");
-            loadedLibrary = library;
-            loadedRows = rows;
-            return rows;
-        }
-
-        private static void ReportProgress(
-            IProgress<HarnessOperationProgress>? progress,
-            int percentage,
-            string status) =>
-            progress?.Report(new HarnessOperationProgress(percentage, status));
-
-        private HarnessPlaylistRow BuildHarnessPlaylistRow(
-            PlaylistCatalogViewRow view,
-            IReadOnlyList<LibraryTrack> resolutionLibrary,
-            ISet<string> libraryUrls,
-            TrackResolverIndex resolverIndex,
-            IReadOnlyDictionary<string, string> mediaPaths,
-            IDictionary<string, PlaylistState> phoneStates,
-            ISet<string> observedMediaPaths)
-        {
-            PlaylistCatalogRow catalog = view.CatalogRow;
-            MusicPlaylist? musicBee = catalog.MusicBeePlaylist;
-            PhonePlaylistFile? phone = catalog.PhonePlaylist;
-            string? generatedBackingName = musicBee == null
-                ? null
-                : PlaylistCatalogService.CreatePhoneBackingName(musicBee.Name);
-            try
-            {
-                if (catalog.Status == PlaylistPairingStatus.Paired
-                    && musicBee != null
-                    && phone != null)
-                {
-                    var context = new PlaylistPairContext(
-                        catalog.RowId,
-                        musicBee.Url,
-                        phone.Id,
-                        phone.BackingName);
-                    PlaylistState musicBeeState = StateFromPlaylist(musicBee);
-                    PlaylistState phoneState = ReadPhoneState(
-                        phone.BackingName,
-                        phoneStates);
-                    if (!phoneState.Exists)
-                    {
-                        throw new InvalidOperationException(
-                            "Phone playlist was not found: " + phone.BackingName);
-                    }
-
-                    AcceptedBaseline? baseline = baselineStore.Load(context.PairId);
-                    IReadOnlyList<LibraryTrack> effectiveLibrary =
-                        AddMissingPlaylistTracks(
-                            resolutionLibrary,
-                            libraryUrls,
-                            musicBeeState.Entries);
-                    TrackResolverIndex effectiveResolver =
-                        effectiveLibrary.Count == resolutionLibrary.Count
-                            ? resolverIndex
-                            : new TrackResolver().CreateIndex(effectiveLibrary);
-                    IReadOnlyList<ResolvedHarnessTrack> phoneTracks = ResolvePhoneTracks(
-                        phoneState,
-                        effectiveResolver,
-                        baseline,
-                        musicBeeState.Entries,
-                        settings.PhoneMediaFolder,
-                        mediaPaths,
-                        observedMediaPaths);
-                    IReadOnlyList<ResolvedHarnessTrack> musicBeeTracks =
-                        PairMusicBeeOccurrences(
-                            musicBeeState.Entries,
-                            phoneTracks,
-                            baseline,
-                            mediaPaths);
-                    PlaylistDiff diff = PlaylistDiffEngine.Compare(
-                        musicBeeTracks.Select(ToMusicBeeDiffEntry),
-                        phoneTracks.Select(ToPhoneDiffEntry),
-                        baseline?.Tracks.Select(track => new TrackIdentity(track.TrackId)));
-                    return RowFromDiff(
-                        catalog,
-                        musicBeeState,
-                        phoneState,
-                        diff,
-                        context,
-                        musicBee.Url,
-                        phone.BackingName);
-                }
-
-                if (catalog.Status == PlaylistPairingStatus.MusicBeeOnly
-                    && musicBee != null)
-                {
-                    PlaylistState musicBeeState = StateFromPlaylist(musicBee);
-                    var phoneState = new PlaylistState(
-                        exists: false,
-                        PlaylistChecksum.Compute(Array.Empty<string>()),
-                        Array.Empty<string>());
-                    IReadOnlyList<ResolvedHarnessTrack> tracks = PairMusicBeeOccurrences(
-                        musicBeeState.Entries,
-                        Array.Empty<ResolvedHarnessTrack>(),
-                        baselineStore.Load(catalog.RowId),
-                        mediaPaths);
-                    PlaylistDiff diff = PlaylistDiffEngine.Compare(
-                        tracks.Select(ToMusicBeeDiffEntry),
-                        Array.Empty<PlaylistSideEntry>());
-                    return RowFromDiff(
-                        catalog,
-                        musicBeeState,
-                        phoneState,
-                        diff,
-                        null,
-                        musicBee.Url,
-                        generatedBackingName);
-                }
-
-                if (catalog.Status == PlaylistPairingStatus.PhoneOnly
-                    && phone != null)
-                {
-                    PlaylistState phoneState = ReadPhoneState(
-                        phone.BackingName,
-                        phoneStates);
-                    var missingMusicBee = new PlaylistState(
-                        false,
-                        PlaylistChecksum.Compute(Array.Empty<string>()),
-                        Array.Empty<string>());
-                    IReadOnlyList<ResolvedHarnessTrack> tracks = ResolvePhoneTracks(
-                        phoneState,
-                        resolverIndex,
-                        baselineStore.Load(catalog.RowId),
-                        mediaFolder: settings.PhoneMediaFolder,
-                        mediaPaths: mediaPaths,
-                        observedMediaPaths: observedMediaPaths);
-                    PlaylistDiff diff = PlaylistDiffEngine.Compare(
-                        Array.Empty<PlaylistSideEntry>(),
-                        tracks.Select(ToPhoneDiffEntry));
-                    return RowFromDiff(
-                        catalog,
-                        missingMusicBee,
-                        phoneState,
-                        diff,
-                        null,
-                        null,
-                        phone.BackingName);
-                }
-
-                return AttentionRow(catalog, view.DetailError ?? DescribeCatalogAttention(catalog));
-            }
-            catch (Exception exception)
-            {
-                return AttentionRow(catalog, exception.Message);
-            }
-        }
-
-        private static PlaylistState StateFromPlaylist(MusicPlaylist playlist) =>
-            new PlaylistState(
-                exists: true,
-                PlaylistChecksum.Compute(playlist.TrackUrls),
-                playlist.TrackUrls);
-
-        private PlaylistState ReadPhoneState(
-            string backingName,
-            IDictionary<string, PlaylistState> states)
-        {
-            PlaylistState? state;
-            if (!states.TryGetValue(backingName, out state))
-            {
-                state = phoneWriter.Read(backingName);
-                states.Add(backingName, state);
-            }
-
-            return state;
-        }
 
         private static HarnessPlaylistRow RowFromDiff(
             PlaylistCatalogRow catalog,
@@ -1258,9 +1088,8 @@ namespace MusicBeePlugin
             HarnessPlaylistVisualState state = oneSided
                 ? HarnessPlaylistVisualState.OneSided
                 : diff.Kind == PlaylistDifferenceKind.Membership
+                    || diff.Kind == PlaylistDifferenceKind.PhonePath
                     ? HarnessPlaylistVisualState.Changed
-                    : diff.Kind == PlaylistDifferenceKind.PhonePath
-                        ? HarnessPlaylistVisualState.Changed
                     : diff.Kind == PlaylistDifferenceKind.OrderOnly
                         ? HarnessPlaylistVisualState.OrderOnly
                         : HarnessPlaylistVisualState.Unchanged;
@@ -1270,9 +1099,9 @@ namespace MusicBeePlugin
                     ? "TRACKS DIFFER"
                     : diff.Kind == PlaylistDifferenceKind.PhonePath
                         ? "PHONE PATHS CHANGED"
-                    : diff.Kind == PlaylistDifferenceKind.OrderOnly
-                        ? "ORDER DIFFERS"
-                        : "UP TO DATE";
+                        : diff.Kind == PlaylistDifferenceKind.OrderOnly
+                            ? "ORDER DIFFERS"
+                            : "UP TO DATE";
             return new HarnessPlaylistRow(
                 catalog.RowId,
                 catalog.DisplayName,
@@ -1307,361 +1136,9 @@ namespace MusicBeePlugin
                 ? "Multiple playlists have the same normalized name."
                 : row.Error ?? "The playlist row cannot be reviewed.";
 
-        public HarnessBatchApplyResult ApplyAll(
-            IReadOnlyList<PlaylistReviewDraft> drafts,
-            CancellationToken cancellationToken,
-            IProgress<int>? progress = null,
-            IProgress<HarnessOperationProgress>? stageProgress = null)
-        {
-            var elapsed = Stopwatch.StartNew();
-            var succeeded = new List<string>();
-            var errors = new List<string>();
-            var warnings = new List<string>();
-            int processed = 0;
-            int rolledBack = 0;
-            bool cancelled = false;
-            progress?.Report(0);
-            ReportProgress(stageProgress, 0, "Checking reviewed snapshot");
-            var currentRows = loadedRows.ToDictionary(row => row.RowId, StringComparer.Ordinal);
-            var selectedRows = new HashSet<string>(StringComparer.Ordinal);
-            var outputNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (PlaylistReviewDraft draft in drafts)
-            {
-                if (!draft.IsConfirmed || draft.IsStale
-                    || !currentRows.TryGetValue(draft.RowId, out HarnessPlaylistRow? row)
-                    || row.Diff == null
-                    || row.MusicBeeChecksum != draft.MusicBeeChecksum
-                    || row.PhoneChecksum != draft.PhoneChecksum)
-                {
-                    errors.Add(draft.RowId + ": Load and review this playlist before applying.");
-                    continue;
-                }
-                HarnessPlaylistRow selectedRow = currentRows[draft.RowId];
-                if (!selectedRows.Add(draft.RowId)
-                    || (NeedsMobileExport(selectedRow, draft)
-                        && !outputNames.Add(selectedRow.PhoneBackingName!)))
-                {
-                    errors.Add(selectedRow.DisplayName + ": Duplicate playlist or export filename in this batch.");
-                }
-            }
-            if (errors.Count > 0 || drafts.Count == 0)
-            {
-                return new HarnessBatchApplyResult(0, errors.Count,
-                    "No changes were made." + Environment.NewLine + string.Join(Environment.NewLine, errors),
-                    succeeded, notStartedCount: drafts.Count);
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-            var exportSession = new MobilePlaylistExportSession(
-                settings.GeneratedPlaylistPath, generatedPlaylistBackupPath);
-            exportSession.Write("Apply", "Applying " + drafts.Count + " reviews from the loaded snapshot. No device access.");
-            ReportProgress(stageProgress, 5, "Backing up MusicBee playlists locally");
-            // This must succeed before the first MusicBee mutation, even in a partial batch.
-            string musicBeeBackup;
-            try
-            {
-                musicBeeBackup = musicBeePlaylistBackup?.Create()
-                    ?? throw new InvalidOperationException("Configure a local playlist backup folder before applying.");
-            }
-            catch (Exception exception)
-            {
-                string details = "No changes were made because the local MusicBee backup failed: " + exception.Message;
-                exportSession.Write("Result", details);
-                return new HarnessBatchApplyResult(0, 1, details + Environment.NewLine + ExportLocations(exportSession),
-                    succeeded, notStartedCount: drafts.Count);
-            }
-            exportSession.Write("Backup", "Original MusicBee playlists: " + musicBeeBackup);
-            if (phoneSnapshotBackupLocation != null)
-            {
-                exportSession.Write("Backup", "Original phone snapshot: " + phoneSnapshotBackupLocation);
-            }
-
-            foreach (PlaylistReviewDraft draft in drafts)
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    cancelled = true;
-                    break;
-                }
-                HarnessPlaylistRow row = currentRows[draft.RowId];
-                var playlistElapsed = Stopwatch.StartNew();
-                ReportProgress(stageProgress, 10 + processed * 85 / Math.Max(1, drafts.Count),
-                    "Applying and exporting " + row.DisplayName);
-                exportSession.Write("Playlist", "Starting " + row.DisplayName);
-                try
-                {
-                    SynchronizationApplyStatus status;
-                    string details;
-                    PlaylistState? musicBeeResult;
-                    string? createdMusicBeeUrl = null;
-                    if (row.IsPaired)
-                    {
-                        PlaylistDetailDiff detail = LoadPlaylistDetail(row.PairContext!);
-                        var reviewed = new ReviewedPlaylistDraft(
-                            row.PairContext!.Pair, draft.MusicBeeChecksum, draft.PhoneChecksum,
-                            draft.OrderSide,
-                            draft.Action == PlaylistLandingAction.TakeMusicBee ? PlaylistSide.MusicBee
-                                : draft.Action == PlaylistLandingAction.TakePhone ? PlaylistSide.Phone
-                                : (PlaylistSide?)null,
-                            draft.DecisionsFor(row.Diff!.Occurrences));
-                        SynchronizationApplyResult result = ApplyReviewedResult(
-                            detail, reviewed, cancellationToken, createLocalBackup: false,
-                            generatedOutput: exportSession.Writer);
-                        status = result.Status;
-                        details = result.Details;
-                        musicBeeResult = result.MusicBeeState;
-                    }
-                    else
-                    {
-                        SynchronizationLifecycleResult result = ApplyOneSided(
-                            row, draft, cancellationToken, createLocalBackup: false,
-                            generatedOutput: exportSession.Writer);
-                        status = result.Status;
-                        details = result.Details;
-                        musicBeeResult = result.MusicBeeState;
-                        createdMusicBeeUrl = result.CreatedMusicBeePlaylistUrl;
-                    }
-
-                    if (status != SynchronizationApplyStatus.Succeeded
-                        && status != SynchronizationApplyStatus.CommitPending)
-                    {
-                        if (row.PhoneBackingName != null)
-                        {
-                            exportSession.Writer.Delete(row.PhoneBackingName, CancellationToken.None);
-                        }
-                        if (status == SynchronizationApplyStatus.Cancelled)
-                        {
-                            cancelled = true;
-                            exportSession.Write("Cancelled", row.DisplayName + ": " + details);
-                            if (details.IndexOf("Rollback error:", StringComparison.Ordinal) >= 0)
-                            {
-                                errors.Add(row.DisplayName + ": " + details);
-                                MarkApplied(row, null, "ATTENTION — RESTORE FROM LOCAL BACKUP");
-                            }
-                            else
-                            {
-                                rolledBack++;
-                            }
-                            break;
-                        }
-                        throw new InvalidOperationException(details);
-                    }
-
-                    bool manualDeletion = !row.IsPaired && row.MusicBeePlaylistId == null
-                        && draft.Action == PlaylistLandingAction.TakeMusicBee;
-                    if (manualDeletion)
-                    {
-                        exportSession.RecordManualDeletion(row.PhoneBackingName!);
-                    }
-                    succeeded.Add(row.RowId);
-                    // Completed rows cannot be applied a second time against the old phone snapshot.
-                    MarkApplied(row, musicBeeResult,
-                        manualDeletion ? "DELETE FROM PHONE MANUALLY"
-                            : NeedsMobileExport(row, draft) ? "EXPORTED — COPY TO PHONE" : "APPLIED LOCALLY",
-                        createdMusicBeeUrl,
-                        !row.IsPaired && row.MusicBeePlaylistId != null
-                            && draft.Action == PlaylistLandingAction.TakePhone);
-                    if (status == SynchronizationApplyStatus.CommitPending
-                        || details.StartsWith("WARNING:", StringComparison.Ordinal))
-                    {
-                        warnings.Add(row.DisplayName + ": " + details);
-                    }
-                    exportSession.Write("Playlist", row.DisplayName + " succeeded in "
-                        + playlistElapsed.Elapsed.TotalSeconds.ToString("F2", CultureInfo.InvariantCulture)
-                        + " seconds. " + details);
-                }
-                catch (OperationCanceledException)
-                {
-                    cancelled = true;
-                    break;
-                }
-                catch (Exception exception)
-                {
-                    errors.Add(row.DisplayName + ": " + exception.Message);
-                    exportSession.Write("Error", row.DisplayName + ": " + exception);
-                    if (exception.Message.IndexOf("Rollback error:", StringComparison.Ordinal) >= 0)
-                    {
-                        MarkApplied(row, null, "ATTENTION — RESTORE FROM LOCAL BACKUP");
-                        break;
-                    }
-                }
-                finally
-                {
-                    processed++;
-                    progress?.Report(processed * 100 / Math.Max(1, drafts.Count));
-                }
-            }
-
-            string summary = succeeded.Count + " playlist change(s) applied; "
-                + (drafts.Count - processed) + " not started."
-                + (cancelled ? " Cancelled." : string.Empty)
-                + Environment.NewLine + "MusicBee backup: " + musicBeeBackup
-                + Environment.NewLine + "Phone contents were not changed. Copy the exported M3Us manually."
-                + Environment.NewLine + "See TRANSFER.txt for manual deletion instructions.";
-            if (errors.Count > 0)
-            {
-                summary += Environment.NewLine + "Errors:" + Environment.NewLine + string.Join(Environment.NewLine, errors);
-            }
-            if (warnings.Count > 0)
-            {
-                summary += Environment.NewLine + "Warnings:" + Environment.NewLine + string.Join(Environment.NewLine, warnings);
-            }
-            summary += Environment.NewLine + ExportLocations(exportSession);
-            exportSession.Write("Result", summary + Environment.NewLine
-                + "Elapsed seconds: " + elapsed.Elapsed.TotalSeconds.ToString("F2", CultureInfo.InvariantCulture));
-            ReportProgress(stageProgress, 100, "Local apply and export complete");
-            return new HarnessBatchApplyResult(succeeded.Count, errors.Count, summary,
-                succeeded, cancelled, rolledBack, drafts.Count - processed);
-        }
-
-        private void MarkApplied(
-            HarnessPlaylistRow row, PlaylistState? musicBeeState, string status,
-            string? createdMusicBeeUrl = null, bool deletedMusicBee = false)
-        {
-            loadedRows = loadedRows.Select(item => item.RowId != row.RowId ? item :
-                new HarnessPlaylistRow(row.RowId, row.DisplayName,
-                    deletedMusicBee ? null : createdMusicBeeUrl != null ? row.PhoneName : row.MusicBeeName,
-                    row.PhoneName,
-                    deletedMusicBee ? PlaylistChecksum.Compute(Array.Empty<string>())
-                        : musicBeeState?.Checksum ?? row.MusicBeeChecksum,
-                    row.PhoneChecksum,
-                    status, HarnessPlaylistVisualState.Unchanged, null,
-                    row.PairContext,
-                    deletedMusicBee ? null : createdMusicBeeUrl ?? row.MusicBeePlaylistId,
-                    row.PhoneBackingName)).ToList();
-        }
         private static string ExportLocations(MobilePlaylistExportSession session) =>
             "Mobile playlist export: " + session.OutputDirectory
             + Environment.NewLine + "Diagnostic log: " + session.LogPath;
-
-        private static bool IsHungWpdDeviceFailure(string details) =>
-            !string.IsNullOrEmpty(details)
-            && (details.IndexOf("0x802A0006", StringComparison.OrdinalIgnoreCase) >= 0
-                || details.IndexOf("-2144731130", StringComparison.Ordinal) >= 0
-                || details.IndexOf(
-                    "E_WPD_DEVICE_IS_HUNG",
-                    StringComparison.OrdinalIgnoreCase) >= 0);
-
-        private static string DescribeApplyFailure(string details)
-        {
-            if (string.IsNullOrWhiteSpace(details))
-            {
-                return "The change could not be applied.";
-            }
-
-            if (IsHungWpdDeviceFailure(details))
-            {
-                return "The phone stopped responding during an MTP file operation "
-                    + "(WPD 0x802A0006). The operation was stopped; its final phone "
-                    + "state could not be confirmed.";
-            }
-
-            if (details.IndexOf("0x80042009", StringComparison.OrdinalIgnoreCase) >= 0
-                || details.IndexOf("-2147213303", StringComparison.Ordinal) >= 0)
-            {
-                return "The phone invalidated an MTP file reference, usually after a "
-                    + "disconnect or media refresh (0x80042009). Refresh the playlists "
-                    + "before retrying.";
-            }
-
-            string readable = Regex.Replace(
-                details,
-                @"WPD sidecar operation [0-9a-f]{32} failed(?: at ([a-z0-9-]+))?",
-                match => string.IsNullOrEmpty(match.Groups[1].Value)
-                    ? "A phone file operation failed"
-                    : "A phone file operation failed during "
-                        + match.Groups[1].Value.Replace('-', ' '),
-                RegexOptions.IgnoreCase);
-            readable = Regex.Replace(readable, @"\s*\[[^\]]+\]\s*", " ");
-            readable = Regex.Replace(readable, @"\s+", " ").Trim();
-            return readable;
-        }
-
-        private SynchronizationLifecycleResult ApplyOneSided(
-            HarnessPlaylistRow row,
-            PlaylistReviewDraft draft,
-            CancellationToken cancellationToken,
-            bool createLocalBackup = true,
-            IPhonePlaylistWriter? generatedOutput = null)
-        {
-            if (row.MusicBeePlaylistId != null)
-            {
-                if (draft.Action == PlaylistLandingAction.TakePhone)
-                {
-                    return DeleteMusicBeePlaylist(
-                        row.MusicBeePlaylistId,
-                        row.MusicBeeName ?? row.DisplayName,
-                        draft.MusicBeeChecksum,
-                        cancellationToken);
-                }
-
-                IReadOnlyList<PlaylistOccurrence> ordered =
-                    OrderOccurrences(row.Diff!, PlaylistSide.MusicBee);
-                List<PlaylistSideEntry> available = ordered
-                    .Where(item => item.MusicBeeEntry?.ValueFor(PlaylistSide.Phone) != null)
-                    .Select(item => item.MusicBeeEntry!)
-                    .ToList();
-                List<PlaylistOccurrence> skipped = ordered
-                    .Where(item => item.MusicBeeEntry?.ValueFor(PlaylistSide.Phone) == null)
-                    .ToList();
-                if (available.Count == 0)
-                {
-                    return SynchronizationLifecycleResult.Failed(
-                        "No tracks in this MusicBee playlist could be matched "
-                            + "to existing files in the configured phone media folder.");
-                }
-
-                SynchronizationLifecycleResult created = CreatePhonePlaylist(
-                    row.PhoneBackingName!,
-                    draft.PhoneChecksum,
-                    available.Select(item =>
-                        item.ValueFor(PlaylistSide.Phone) ?? string.Empty).ToList(),
-                    cancellationToken,
-                    createLocalBackup,
-                    generatedOutput);
-                if (created.Status != SynchronizationApplyStatus.Succeeded
-                    || skipped.Count == 0)
-                {
-                    return created;
-                }
-
-                return SynchronizationLifecycleResult.Succeeded(
-                    "WARNING: Mobile M3U exported and verified, but "
-                        + skipped.Count
-                        + " unresolved track occurrence(s) were skipped: "
-                        + string.Join(
-                            "; ",
-                            skipped.Select(item =>
-                                item.MusicBeeEntry?.MusicBeeValue
-                                    ?? item.Track.Value)),
-                    created.MusicBeeState,
-                    created.PhoneState,
-                    created.CreatedMusicBeePlaylistUrl);
-            }
-
-            if (draft.Action == PlaylistLandingAction.TakeMusicBee)
-            {
-                return DeletePhonePlaylist(
-                    row.PhoneBackingName!,
-                    draft.PhoneChecksum,
-                    cancellationToken,
-                    createLocalBackup,
-                    generatedOutput);
-            }
-
-            PlaylistBuildResult phoneBuilt = PlaylistResultBuilder.TakeCompleteSide(
-                row.Diff!,
-                PlaylistSide.Phone,
-                PlaylistSide.Phone);
-            return phoneBuilt.IsBlocked
-                ? SynchronizationLifecycleResult.Failed(
-                    string.Join(Environment.NewLine, phoneBuilt.BlockedReasons))
-                : CreateMusicBeePlaylist(
-                    row.PhoneName ?? row.DisplayName,
-                    phoneBuilt.Entries.Select(item =>
-                        item.ValueFor(PlaylistSide.MusicBee) ?? string.Empty).ToList(),
-                    cancellationToken);
-        }
 
         private static bool NeedsMobileExport(
             HarnessPlaylistRow row,
@@ -1696,505 +1173,11 @@ namespace MusicBeePlugin
                 .ToList();
         }
 
-        private static PlaylistSideEntry ToDiffMusicBeeEntry(ResolvedHarnessTrack track) =>
-            new PlaylistSideEntry(
-                new TrackIdentity(track.TrackId),
-                track.MusicBeeUrl,
-                musicBeeValue: track.MusicBeeUrl,
-                phoneValue: string.IsNullOrWhiteSpace(track.PhonePath)
-                    ? null
-                    : track.PhonePath,
-                phonePathProof: string.IsNullOrWhiteSpace(track.PhonePath)
-                    ? PhonePathProof.Unknown
-                    : PhonePathProof.Proven);
-
-        private static PlaylistSideEntry ToDiffPhoneEntry(ResolvedHarnessTrack track) =>
-            new PlaylistSideEntry(
-                new TrackIdentity(track.TrackId),
-                track.PhonePath,
-                musicBeeValue: track.MusicBeeUrl,
-                phoneValue: track.PhonePath,
-                phonePathProof: PhonePathProof.Proven);
-
-        public HarnessPreview Refresh(bool capturePhone = true)
-        {
-            if (capturePhone)
-            {
-                RefreshPlaylistRows();
-            }
-            MusicPlaylist playlist = InvokeOnMusicBeeThread(
-                    () => libraryReader.ReadPlaylists())
-                .SingleOrDefault(item => string.Equals(
-                    item.Name,
-                    playlistName,
-                    StringComparison.Ordinal))
-                ?? throw new InvalidOperationException(
-                    "MusicBee playlist was not found: " + playlistName);
-            PlaylistState musicBeeState = musicBeeWriter.Read(playlist.Url);
-            PlaylistState phoneState = phoneWriter.Read(phoneBackingName);
-            if (!phoneState.Exists)
-            {
-                throw new InvalidOperationException(
-                    "Phone playlist was not found: " + phoneBackingName);
-            }
-
-            AcceptedBaseline? baseline = baselineStore.Load(playlistId);
-            IReadOnlyList<LibraryTrack> library = ReadResolutionLibrary(musicBeeState);
-            var resolver = new TrackResolver();
-            IReadOnlyDictionary<string, string>? approvedMappings = baseline == null
-                ? null
-                : baseline.Tracks
-                    .GroupBy(track => TrackPathNormalizer.NormalizePhonePath(
-                        track.PhonePath))
-                    .Where(group => group
-                        .Select(track => track.MusicBeeUrl)
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .Count() == 1)
-                    .ToDictionary(
-                        group => group.Key,
-                        group => group.First().MusicBeeUrl,
-                        StringComparer.OrdinalIgnoreCase);
-            var combinedMappings = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            if (approvedMappings != null)
-            {
-                foreach (KeyValuePair<string, string> match in approvedMappings)
-                {
-                    combinedMappings[match.Key] = match.Value;
-                }
-            }
-            foreach (KeyValuePair<string, string> match in manualMatches)
-            {
-                combinedMappings[match.Key] = match.Value;
-            }
-            approvedMappings = combinedMappings;
-            var resolvedPhone = new List<ResolvedHarnessTrack>();
-            foreach (string phonePath in phoneState.Entries)
-            {
-                ResolutionResult result = resolver.Resolve(
-                    CreatePhoneReference(phonePath),
-                    library,
-                    approvedMappings);
-                if (result.Status != ResolutionStatus.Matched || result.Match == null)
-                {
-                    throw new InvalidOperationException(
-                        "Phone track could not be resolved safely: "
-                            + phonePath
-                            + " ("
-                            + result.Status
-                            + ")."
-                            + DescribeResolutionCandidates(result)
-                            + " MusicBee supplied "
-                            + library.Count
-                            + " candidate library URLs; filename candidates: "
-                            + DescribeFileNameCandidates(phonePath, library));
-                }
-
-                resolvedPhone.Add(new ResolvedHarnessTrack(
-                    result.Match.Id,
-                    result.Match.Url,
-                    phonePath));
-            }
-
-            IReadOnlyList<ResolvedHarnessTrack> musicBeeTracks =
-                PairMusicBeeOccurrences(
-                    musicBeeState.Entries,
-                    resolvedPhone,
-                    baseline);
-            ReconciliationResult? reconciliation = null;
-            IReadOnlyList<ResolvedHarnessTrack> proposed =
-                Array.Empty<ResolvedHarnessTrack>();
-            if (baseline != null)
-            {
-                Guid playlistId = StablePlaylistGuid();
-                PlaylistSnapshot commonBase = Snapshot(
-                    playlistId,
-                    baseline.Tracks.Select(track => track.TrackId));
-                PlaylistSnapshot musicBeeSnapshot = Snapshot(
-                    playlistId,
-                    musicBeeTracks.Select(track => track.TrackId));
-                PlaylistSnapshot phoneSnapshot = Snapshot(
-                    playlistId,
-                    resolvedPhone.Select(track => track.TrackId));
-                reconciliation = new ThreeWayPlaylistReconciler().Reconcile(
-                    commonBase,
-                    musicBeeSnapshot,
-                    phoneSnapshot);
-                if (!reconciliation.RequiresReview)
-                {
-                    proposed = SelectProposal(
-                        reconciliation.Outcome,
-                        musicBeeTracks,
-                        resolvedPhone);
-                }
-            }
-
-            return new HarnessPreview(
-                playlist.Url,
-                musicBeeState,
-                phoneState,
-                musicBeeTracks,
-                resolvedPhone,
-                baseline,
-                reconciliation,
-                proposed);
-        }
-
-        public void EstablishBaseline(HarnessPreview preview)
-        {
-            HarnessPreview current = Refresh(capturePhone: false);
-            if (current.Baseline != null)
-            {
-                throw new InvalidOperationException(
-                    "An accepted baseline already exists.");
-            }
-
-            if (!string.Equals(
-                    current.MusicBeeState.Checksum,
-                    preview.MusicBeeState.Checksum,
-                    StringComparison.Ordinal)
-                || !string.Equals(
-                    current.PhoneState.Checksum,
-                    preview.PhoneState.Checksum,
-                    StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException(
-                    "Inputs changed before baseline acceptance. Refresh and review again.");
-            }
-
-            if (!SequencesEqual(current.MusicBeeTracks, current.PhoneTracks))
-            {
-                throw new InvalidOperationException(
-                    "The initial MusicBee and phone sequences must match exactly.");
-            }
-
-            SynchronizationPlan plan = CreatePlan(
-                current,
-                current.MusicBeeTracks,
-                current.MusicBeeState.Checksum,
-                current.PhoneState.Checksum);
-            history.Started(plan);
-            history.AcceptBaseline(plan, current.MusicBeeState, current.PhoneState);
-        }
-
-        public SynchronizationApplyResult Apply(
-            HarnessPreview preview,
-            CancellationToken cancellationToken)
-        {
-            if (!RealApplyEnabled)
-            {
-                throw new InvalidOperationException(
-                    "Real apply is disabled until Test-WpdPlaylistTransport.ps1 "
-                        + "passes on the target device and the probe result is reviewed.");
-            }
-
-            if (preview.Reconciliation == null)
-            {
-                throw new InvalidOperationException(
-                    "Establish the common baseline before applying.");
-            }
-
-            if (preview.Reconciliation.RequiresReview)
-            {
-                throw new InvalidOperationException(
-                    "Concurrent conflicting changes are blocked by this harness.");
-            }
-
-            IReadOnlyList<ResolvedHarnessTrack> proposed = preview.ProposedTracks;
-            if (proposed.Any(track => string.IsNullOrWhiteSpace(track.PhonePath)))
-            {
-                throw new InvalidOperationException(
-                    "At least one proposed MusicBee track has no proven phone path.");
-            }
-
-            SynchronizationPlan plan = CreatePlan(
-                preview,
-                proposed,
-                preview.MusicBeeState.Checksum,
-                preview.PhoneState.Checksum);
-            return ApplyLocalPlan(plan, cancellationToken);
-        }
-
-        private SynchronizationPlan CreatePlan(
-            HarnessPreview preview,
-            IReadOnlyList<ResolvedHarnessTrack> tracks,
-            string expectedMusicBeeChecksum,
-            string expectedPhoneChecksum) =>
-            new SynchronizationPlan(
-                Guid.NewGuid(),
-                playlistId,
-                playlistName,
-                preview.MusicBeePlaylistUrl,
-                phoneBackingName,
-                expectedPhoneExists: true,
-                expectedMusicBeeChecksum,
-                expectedPhoneChecksum,
-                tracks.Select(track => new SynchronizationTrack(
-                    track.TrackId,
-                    track.MusicBeeUrl,
-                    track.PhonePath)));
-
-        private static IReadOnlyList<ResolvedHarnessTrack> SelectProposal(
-            ReconciliationOutcome outcome,
-            IReadOnlyList<ResolvedHarnessTrack> musicBeeTracks,
-            IReadOnlyList<ResolvedHarnessTrack> phoneTracks)
-        {
-            switch (outcome)
-            {
-                case ReconciliationOutcome.PhoneOnly:
-                    return phoneTracks;
-                case ReconciliationOutcome.MusicBeeOnly:
-                    return musicBeeTracks;
-                case ReconciliationOutcome.SameChange:
-                    return phoneTracks;
-                case ReconciliationOutcome.Unchanged:
-                    return phoneTracks;
-                default:
-                    throw new InvalidOperationException(
-                        "The reconciliation outcome cannot be applied.");
-            }
-        }
-
-        private static IReadOnlyList<ResolvedHarnessTrack> PairMusicBeeOccurrences(
-            IReadOnlyList<string> musicBeeUrls,
-            IReadOnlyList<ResolvedHarnessTrack> phoneTracks,
-            AcceptedBaseline? baseline,
-            IReadOnlyDictionary<string, string>? mediaPaths = null)
-        {
-            var available = new Dictionary<string, Queue<string>>(
-                StringComparer.OrdinalIgnoreCase);
-            if (mediaPaths == null)
-            {
-                foreach (ResolvedHarnessTrack track in phoneTracks
-                    .Where(track => track.IsResolved)
-                    .Concat(
-                    baseline?.Tracks.Select(track => new ResolvedHarnessTrack(
-                        track.TrackId,
-                        track.MusicBeeUrl,
-                        track.PhonePath))
-                    ?? Enumerable.Empty<ResolvedHarnessTrack>()))
-                {
-                    if (!available.TryGetValue(
-                        track.MusicBeeUrl,
-                        out Queue<string>? paths))
-                    {
-                        paths = new Queue<string>();
-                        available.Add(track.MusicBeeUrl, paths);
-                    }
-
-                    paths.Enqueue(track.PhonePath);
-                }
-            }
-
-            var result = new List<ResolvedHarnessTrack>();
-            IReadOnlyDictionary<string, string> reusableMediaPaths = mediaPaths == null
-                ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-                : mediaPaths;
-            foreach (string musicBeeUrl in musicBeeUrls)
-            {
-                string phonePath = reusableMediaPaths.TryGetValue(
-                        musicBeeUrl,
-                        out string? mediaPath)
-                    ? mediaPath
-                    : available.TryGetValue(
-                        musicBeeUrl,
-                        out Queue<string>? paths)
-                        && paths.Count > 0
-                        ? paths.Dequeue()
-                        : string.Empty;
-                result.Add(new ResolvedHarnessTrack(
-                    musicBeeUrl,
-                    musicBeeUrl,
-                    phonePath));
-            }
-
-            return result;
-        }
-
-        private static bool SequencesEqual(
-            IReadOnlyList<ResolvedHarnessTrack> first,
-            IReadOnlyList<ResolvedHarnessTrack> second) =>
-            first.Select(track => track.TrackId)
-                .SequenceEqual(second.Select(track => track.TrackId));
-
-        private static string DescribeFileNameCandidates(
-            string phonePath,
-            IReadOnlyList<LibraryTrack> library)
-        {
-            string phoneFileName = System.IO.Path.GetFileName(
-                phonePath.Replace('/', System.IO.Path.DirectorySeparatorChar));
-            List<string> candidates = library
-                .Where(track => string.Equals(
-                    System.IO.Path.GetFileName(track.Url),
-                    phoneFileName,
-                    StringComparison.OrdinalIgnoreCase))
-                .Select(track => track.Url)
-                .Take(5)
-                .ToList();
-            return candidates.Count == 0
-                ? "(none)"
-                : string.Join(" | ", candidates);
-        }
-
-        private static string DescribeResolutionCandidates(
-            ResolutionResult result)
-        {
-            if (result.Candidates.Count == 0)
-            {
-                return string.Empty;
-            }
-
-            const int candidateLimit = 5;
-            List<string> candidates = result.Candidates
-                .Take(candidateLimit)
-                .Select(candidate => candidate.Url)
-                .ToList();
-            return " Candidates: "
-                + string.Join(" | ", candidates)
-                + (result.Candidates.Count > candidateLimit
-                    ? " | ... ("
-                        + (result.Candidates.Count - candidateLimit)
-                        + " more)"
-                    : string.Empty)
-                + ".";
-        }
-
-        private static string DescribePhoneReference(TrackReference reference)
-        {
-            var parts = new List<string>();
-            AddReferencePart(parts, "title", reference.Title);
-            AddReferencePart(parts, "album artist", reference.AlbumArtist);
-            AddReferencePart(parts, "album", reference.Album);
-            if (reference.DiscNumber.HasValue)
-            {
-                parts.Add("disc='" + reference.DiscNumber.Value + "'");
-            }
-
-            if (reference.TrackNumber.HasValue)
-            {
-                parts.Add("track='" + reference.TrackNumber.Value + "'");
-            }
-
-            if (reference.DurationSeconds.HasValue)
-            {
-                parts.Add("duration='" + reference.DurationSeconds.Value + "s'");
-            }
-
-            return parts.Count == 0
-                ? string.Empty
-                : " Parsed phone metadata: " + string.Join(", ", parts) + ".";
-        }
-
-        private static void AddReferencePart(
-            ICollection<string> parts,
-            string name,
-            string? value)
-        {
-            if (!string.IsNullOrWhiteSpace(value))
-            {
-                parts.Add(name + "='" + value!.Trim() + "'");
-            }
-        }
-
-        private static string ExtractExtendedInfoTitle(string value)
-        {
-            string title = value.Trim();
-            int separator = title.IndexOf(" - ", StringComparison.Ordinal);
-            return separator < 0 || separator + 3 >= title.Length
-                ? title
-                : title.Substring(separator + 3).Trim();
-        }
-
-        private static TrackReference CreatePhoneReference(
-            string phonePath,
-            string mediaFolder = DesktopSettings.DefaultPhoneMediaFolder,
-            string? title = null,
-            int? durationSeconds = null)
-        {
-            string[] segments = phonePath
-                .Replace('\\', '/')
-                .Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
-            string[] rootSegments = (mediaFolder ?? string.Empty)
-                .Replace('\\', '/')
-                .Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
-            int rootIndex = FindSegmentSequence(segments, rootSegments);
-            int contentIndex = rootIndex < 0 ? -1 : rootIndex + rootSegments.Length;
-            string? artist = contentIndex >= 0 && contentIndex < segments.Length
-                ? segments[contentIndex]
-                : null;
-            string? album = contentIndex >= 0 && contentIndex + 1 < segments.Length
-                ? segments[contentIndex + 1]
-                : null;
-            string fileName = segments.Length == 0
-                ? phonePath
-                : segments[segments.Length - 1];
-            PhoneFileNameMetadata fileMetadata =
-                PhoneFileNameParser.Parse(fileName, artist);
-
-            return new TrackReference(
-                phonePath,
-                artist: artist,
-                title: string.IsNullOrWhiteSpace(title)
-                    ? fileMetadata.Title
-                    : title,
-                durationSeconds: durationSeconds,
-                albumArtist: artist,
-                album: album,
-                discNumber: fileMetadata.DiscNumber,
-                trackNumber: fileMetadata.TrackNumber);
-        }
-
-        private static int FindSegmentSequence(
-            IReadOnlyList<string> segments,
-            IReadOnlyList<string> expected)
-        {
-            if (expected.Count == 0 || expected.Count > segments.Count)
-            {
-                return -1;
-            }
-
-            for (int start = 0; start <= segments.Count - expected.Count; start++)
-            {
-                bool matches = true;
-                for (int index = 0; index < expected.Count; index++)
-                {
-                    if (!string.Equals(
-                        segments[start + index],
-                        expected[index],
-                        StringComparison.OrdinalIgnoreCase))
-                    {
-                        matches = false;
-                        break;
-                    }
-                }
-
-                if (matches)
-                {
-                    return start;
-                }
-            }
-
-            return -1;
-        }
-
-        private PlaylistSnapshot Snapshot(
-            Guid playlistId,
-            IEnumerable<string> trackIds) =>
-            new PlaylistSnapshot(
-                playlistId,
-                playlistName,
-                phoneBackingName,
-                trackIds.Select(trackId => new PlaylistEntry(
-                    Guid.NewGuid(),
-                    new TrackIdentity(trackId),
-                    trackId)),
-                DateTimeOffset.UtcNow);
-
-        private Guid StablePlaylistGuid()
-        {
-            byte[] bytes = System.Security.Cryptography.MD5.Create()
-                .ComputeHash(System.Text.Encoding.UTF8.GetBytes(playlistId));
-            return new Guid(bytes);
-        }
+        private static void ReportProgress(
+            IProgress<HarnessOperationProgress>? progress,
+            int percentage,
+            string status) =>
+            progress?.Report(new HarnessOperationProgress(percentage, status));
 
         private T InvokeOnMusicBeeThread<T>(Func<T> action)
         {
@@ -2250,10 +1233,8 @@ namespace MusicBeePlugin
             public PlaylistState Read(string playlistUrl) =>
                 invokeRead(() => inner.Read(playlistUrl));
 
-            public bool Replace(string playlistUrl, IReadOnlyList<string> entries)
-            {
-                return invokeWrite(() => inner.Replace(playlistUrl, entries));
-            }
+            public bool Replace(string playlistUrl, IReadOnlyList<string> entries) =>
+                invokeWrite(() => inner.Replace(playlistUrl, entries));
 
             public string Create(string playlistName, IReadOnlyList<string> entries)
             {
@@ -2266,34 +1247,27 @@ namespace MusicBeePlugin
                 return result;
             }
 
-            public bool Delete(string playlistUrl)
-            {
-                return invokeWrite(() => inner.Delete(playlistUrl));
-            }
+            public bool Delete(string playlistUrl) =>
+                invokeWrite(() => inner.Delete(playlistUrl));
         }
 
         private sealed class SnapshotMusicLibraryReader : IMusicLibraryReader
         {
             private readonly IReadOnlyList<MusicPlaylist> playlists;
 
-            public SnapshotMusicLibraryReader(
-                IReadOnlyList<MusicPlaylist> playlists)
-            {
+            public SnapshotMusicLibraryReader(IReadOnlyList<MusicPlaylist> playlists) =>
                 this.playlists = playlists;
-            }
 
             public IReadOnlyList<MusicLibraryTrack> ReadLibrary() =>
                 Array.Empty<MusicLibraryTrack>();
 
-            public IReadOnlyList<MusicPlaylist> ReadPlaylists() =>
-                playlists;
+            public IReadOnlyList<MusicPlaylist> ReadPlaylists() => playlists;
 
             public MusicLibraryTrack ReadTrack(string url) =>
                 new MusicLibraryTrack(url, null, null, null);
         }
 
-        private sealed class SnapshotPhonePlaylistCatalogReader :
-            IPhonePlaylistCatalogReader
+        private sealed class SnapshotPhonePlaylistCatalogReader : IPhonePlaylistCatalogReader
         {
             private readonly IReadOnlyList<PhonePlaylistFile> playlists;
 
@@ -2308,8 +1282,7 @@ namespace MusicBeePlugin
                     .ToList();
             }
 
-            public IReadOnlyList<PhonePlaylistFile> ListPlaylists() =>
-                playlists;
+            public IReadOnlyList<PhonePlaylistFile> ListPlaylists() => playlists;
         }
     }
 
@@ -2329,40 +1302,10 @@ namespace MusicBeePlugin
         }
 
         public string PairId { get; }
-
         public string MusicBeePlaylistId { get; }
-
         public string PhonePlaylistId { get; }
-
         public string PhoneBackingName { get; }
-
         public PlaylistPairKey Pair { get; }
-    }
-
-    internal sealed class PlaylistCatalogViewRow
-    {
-        public PlaylistCatalogViewRow(
-            PlaylistCatalogRow catalogRow,
-            PlaylistDifferenceKind? difference,
-            string? detailError)
-        {
-            CatalogRow = catalogRow;
-            Difference = difference;
-            DetailError = detailError;
-        }
-
-        public PlaylistCatalogRow CatalogRow { get; }
-
-        public PlaylistDifferenceKind? Difference { get; }
-
-        public string? DetailError { get; }
-
-        public bool MembershipMatches =>
-            Difference == PlaylistDifferenceKind.Identical
-            || Difference == PlaylistDifferenceKind.PhonePath
-            || Difference == PlaylistDifferenceKind.OrderOnly;
-
-        public bool OrderMatches => Difference == PlaylistDifferenceKind.Identical;
     }
 
     internal sealed class PlaylistDetailDiff
@@ -2382,87 +1325,10 @@ namespace MusicBeePlugin
         }
 
         public PlaylistPairContext Context { get; }
-
         public string PlaylistName { get; }
-
         public PlaylistState MusicBeeState { get; }
-
         public PlaylistState PhoneState { get; }
-
         public PlaylistDiff Diff { get; }
-    }
-
-    internal sealed class ReviewedPlaylistApplyRequest
-    {
-        public ReviewedPlaylistApplyRequest(
-            bool isChecked,
-            PlaylistDetailDiff detail,
-            ReviewedPlaylistDraft draft)
-        {
-            IsChecked = isChecked;
-            Detail = detail;
-            Draft = draft;
-        }
-
-        public bool IsChecked { get; }
-
-        public PlaylistDetailDiff Detail { get; }
-
-        public ReviewedPlaylistDraft Draft { get; }
-    }
-
-    internal sealed class PlaylistApplyAllResult
-    {
-        public PlaylistApplyAllResult(
-            PlaylistPairContext context,
-            SynchronizationApplyResult result)
-        {
-            Context = context;
-            Result = result;
-        }
-
-        public PlaylistPairContext Context { get; }
-
-        public SynchronizationApplyResult Result { get; }
-    }
-
-    internal sealed class HarnessPreview
-    {
-        public HarnessPreview(
-            string musicBeePlaylistUrl,
-            PlaylistState musicBeeState,
-            PlaylistState phoneState,
-            IReadOnlyList<ResolvedHarnessTrack> musicBeeTracks,
-            IReadOnlyList<ResolvedHarnessTrack> phoneTracks,
-            AcceptedBaseline? baseline,
-            ReconciliationResult? reconciliation,
-            IReadOnlyList<ResolvedHarnessTrack> proposedTracks)
-        {
-            MusicBeePlaylistUrl = musicBeePlaylistUrl;
-            MusicBeeState = musicBeeState;
-            PhoneState = phoneState;
-            MusicBeeTracks = musicBeeTracks;
-            PhoneTracks = phoneTracks;
-            Baseline = baseline;
-            Reconciliation = reconciliation;
-            ProposedTracks = proposedTracks;
-        }
-
-        public string MusicBeePlaylistUrl { get; }
-
-        public PlaylistState MusicBeeState { get; }
-
-        public PlaylistState PhoneState { get; }
-
-        public IReadOnlyList<ResolvedHarnessTrack> MusicBeeTracks { get; }
-
-        public IReadOnlyList<ResolvedHarnessTrack> PhoneTracks { get; }
-
-        public AcceptedBaseline? Baseline { get; }
-
-        public ReconciliationResult? Reconciliation { get; }
-
-        public IReadOnlyList<ResolvedHarnessTrack> ProposedTracks { get; }
     }
 
     internal sealed class ResolvedHarnessTrack
@@ -2486,17 +1352,11 @@ namespace MusicBeePlugin
         }
 
         public string TrackId { get; }
-
         public string MusicBeeUrl { get; }
-
         public string PhonePath { get; }
-
         public string SourcePhonePath { get; }
-
         public bool PhonePathIsCurrent { get; }
-
         public bool IsResolved { get; }
-
         public string? UnavailableReason { get; }
 
         public static ResolvedHarnessTrack UnresolvedPhone(

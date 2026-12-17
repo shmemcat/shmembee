@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using Shmembee.Core.Paths;
@@ -92,7 +93,11 @@ namespace Shmembee.Infrastructure.Playlists
             int comma = value.IndexOf(',');
             string durationValue = comma < 0 ? value : value.Substring(0, comma);
             int parsedDuration;
-            durationSeconds = int.TryParse(durationValue, out parsedDuration)
+            durationSeconds = int.TryParse(
+                durationValue,
+                NumberStyles.Integer,
+                CultureInfo.InvariantCulture,
+                out parsedDuration)
                 ? parsedDuration
                 : (int?)null;
             title = comma < 0 || comma == value.Length - 1

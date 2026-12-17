@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using Shmembee.Application.Synchronization;
+using Shmembee.Infrastructure.Persistence;
 
 namespace Shmembee.Infrastructure.Playlists
 {
@@ -76,29 +77,10 @@ namespace Shmembee.Infrastructure.Playlists
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Directory.CreateDirectory(playlistDirectory);
             string destination = GetPlaylistPath(backingName);
-            string temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                File.WriteAllBytes(temporary, writer.Write(phonePaths));
-                cancellationToken.ThrowIfCancellationRequested();
-                if (File.Exists(destination))
-                {
-                    File.Replace(temporary, destination, null);
-                }
-                else
-                {
-                    File.Move(temporary, destination);
-                }
-            }
-            finally
-            {
-                if (File.Exists(temporary))
-                {
-                    File.Delete(temporary);
-                }
-            }
+            byte[] content = writer.Write(phonePaths);
+            cancellationToken.ThrowIfCancellationRequested();
+            AtomicFileWriter.WriteAllBytes(destination, content);
         }
 
         public void Delete(string backingName, CancellationToken cancellationToken)
@@ -124,12 +106,23 @@ namespace Shmembee.Infrastructure.Playlists
                 return;
             }
 
-            Directory.CreateDirectory(playlistDirectory);
-            File.Copy(backup.BackupLocation, destination, overwrite: true);
+            AtomicFileWriter.WriteAllBytes(destination, File.ReadAllBytes(backup.BackupLocation));
         }
+
+        private static readonly char[] DirectorySeparators = { '/', '\\' };
 
         private string GetPlaylistPath(string backingName)
         {
+            if (string.IsNullOrWhiteSpace(backingName)
+                || backingName == "."
+                || backingName == ".."
+                || backingName.IndexOfAny(DirectorySeparators) >= 0)
+            {
+                throw new ArgumentException(
+                    "The backing name must be a single playlist filename.",
+                    nameof(backingName));
+            }
+
             string path = Path.GetFullPath(Path.Combine(playlistDirectory, backingName));
             string expectedPrefix = playlistDirectory.TrimEnd(
                 Path.DirectorySeparatorChar,

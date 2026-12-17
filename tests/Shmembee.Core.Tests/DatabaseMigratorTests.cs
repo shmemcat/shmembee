@@ -16,8 +16,8 @@ public sealed class DatabaseMigratorTests : IDisposable
         string databasePath = Path.Combine(temporaryDirectory, "state.db");
         var migrator = new DatabaseMigrator(databasePath);
 
-        Assert.Equal(4, migrator.ApplyPending());
-        Assert.Equal(4, migrator.ApplyPending());
+        Assert.Equal(5, migrator.ApplyPending());
+        Assert.Equal(5, migrator.ApplyPending());
 
         string[] expectedTables =
         {

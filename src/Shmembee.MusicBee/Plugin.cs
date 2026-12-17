@@ -9,6 +9,7 @@ namespace MusicBeePlugin
     /// </summary>
     public partial class Plugin
     {
+        private const long MaximumLifecycleLogBytes = 1024 * 1024;
         private readonly PluginInfo about = new PluginInfo();
         private MusicBeeApiInterface mbApiInterface;
         private string? logPath;
@@ -118,7 +119,6 @@ namespace MusicBeePlugin
                         mbApiInterface,
                         storagePath),
                     MusicBeeTheme.FromApi(mbApiInterface),
-                    mbApiInterface,
                     storagePath);
                 shmembeeForm.FormClosed += (_, _) =>
                 {
@@ -171,6 +171,18 @@ namespace MusicBeePlugin
 
             try
             {
+                var info = new FileInfo(logPath);
+                if (info.Exists && info.Length >= MaximumLifecycleLogBytes)
+                {
+                    string rotated = logPath + ".1";
+                    if (File.Exists(rotated))
+                    {
+                        File.Delete(rotated);
+                    }
+
+                    File.Move(logPath, rotated);
+                }
+
                 File.AppendAllText(
                     logPath,
                     string.Format(

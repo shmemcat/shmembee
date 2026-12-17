@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Xml;
 
 namespace Shmembee.Infrastructure.Persistence
 {
@@ -110,7 +111,7 @@ namespace Shmembee.Infrastructure.Persistence
 
             try
             {
-                using (FileStream stream = File.OpenRead(path))
+                using (MemoryStream stream = AtomicFileWriter.OpenJsonReadStream(path))
                 {
                     var serializer = new DataContractJsonSerializer(
                         typeof(PersistedPlaylistReviewDraftDocument));
@@ -125,10 +126,9 @@ namespace Shmembee.Infrastructure.Persistence
                 }
             }
             catch (Exception exception) when (
-                exception is IOException
-                || exception is SerializationException
-                || exception is InvalidDataContractException
-                || exception is UnauthorizedAccessException)
+                exception is SerializationException
+                || exception is XmlException
+                || exception is InvalidDataContractException)
             {
                 return Array.Empty<PersistedPlaylistReviewDraft>();
             }
@@ -145,43 +145,14 @@ namespace Shmembee.Infrastructure.Persistence
             {
                 Drafts = Validate(drafts)
             };
-            string? directory = Path.GetDirectoryName(path);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            string temporaryPath = path + ".tmp";
-            try
-            {
-                using (var stream = new FileStream(
-                    temporaryPath,
-                    FileMode.Create,
-                    FileAccess.Write,
-                    FileShare.None))
+            AtomicFileWriter.Write(
+                path,
+                stream =>
                 {
                     var serializer = new DataContractJsonSerializer(
                         typeof(PersistedPlaylistReviewDraftDocument));
                     serializer.WriteObject(stream, document);
-                    stream.Flush();
-                }
-
-                if (File.Exists(path))
-                {
-                    File.Replace(temporaryPath, path, null);
-                }
-                else
-                {
-                    File.Move(temporaryPath, path);
-                }
-            }
-            finally
-            {
-                if (File.Exists(temporaryPath))
-                {
-                    File.Delete(temporaryPath);
-                }
-            }
+                });
         }
 
         public void Delete(string rowId)
@@ -211,9 +182,10 @@ namespace Shmembee.Infrastructure.Persistence
                     continue;
                 }
 
-                result[draft.RowId] = new PersistedPlaylistReviewDraft
+                string trimmedRowId = draft.RowId.Trim();
+                result[trimmedRowId] = new PersistedPlaylistReviewDraft
                 {
-                    RowId = draft.RowId.Trim(),
+                    RowId = trimmedRowId,
                     MusicBeePlaylistId = draft.MusicBeePlaylistId?.Trim() ?? string.Empty,
                     PhonePlaylistId = draft.PhonePlaylistId?.Trim() ?? string.Empty,
                     MusicBeeChecksum = draft.MusicBeeChecksum,
