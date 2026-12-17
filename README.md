@@ -34,7 +34,7 @@ dotnet format Shmembee.sln --verify-no-changes --no-restore
 The plugin placeholder is emitted as:
 
 ```text
-src/Shmembee.MusicBee/bin/Release/net48/MB_Shmembee.dll
+src/Shmembee.MusicBee/bin/x86/Release/net48/MB_Shmembee.dll
 ```
 
 ## Compatibility status

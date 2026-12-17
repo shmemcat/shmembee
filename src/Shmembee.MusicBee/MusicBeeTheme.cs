@@ -57,11 +57,11 @@ namespace MusicBeePlugin
 
         public bool WindowBordersSkinned { get; }
 
-        public Color Success => Color.FromArgb(76, 175, 125);
+        public static Color Success => Color.FromArgb(76, 175, 125);
 
-        public Color Warning => Color.FromArgb(229, 169, 75);
+        public static Color Warning => Color.FromArgb(229, 169, 75);
 
-        public Color Danger => Color.FromArgb(224, 98, 98);
+        public static Color Danger => Color.FromArgb(224, 98, 98);
 
         public Font Font { get; }
 
@@ -195,7 +195,7 @@ namespace MusicBeePlugin
             if (result != 0)
             {
                 attribute = 19;
-                DwmSetWindowAttribute(form.Handle, attribute, ref enabled, sizeof(int));
+                _ = DwmSetWindowAttribute(form.Handle, attribute, ref enabled, sizeof(int));
             }
         }
 

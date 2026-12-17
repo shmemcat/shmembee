@@ -572,12 +572,8 @@ public sealed class WpdSidecarPlaylistTransportTests
             return;
         }
 
-        string sidecarExe = Path.GetFullPath(Path.Combine(
-            AppContext.BaseDirectory,
-            "..", "..", "..", "..", "..",
-            "src", "Shmembee.WpdSidecar", "bin", "x86", "Release", "net48",
-            "Shmembee.WpdSidecar.exe"));
-        if (!File.Exists(sidecarExe))
+        string? sidecarExe = FindSidecarExecutable();
+        if (sidecarExe is null)
         {
             return;
         }
@@ -604,6 +600,50 @@ public sealed class WpdSidecarPlaylistTransportTests
         Assert.NotNull(response);
         Assert.Equal("utf8-roundtrip", response!.OperationId);
         Assert.Contains(unicodeDevice, response.Error ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    private static string? FindSidecarExecutable()
+    {
+        string? current = AppContext.BaseDirectory;
+        while (!string.IsNullOrEmpty(current))
+        {
+            if (File.Exists(Path.Combine(current, "Shmembee.sln")))
+            {
+#if DEBUG
+                const string configuration = "Debug";
+#else
+                const string configuration = "Release";
+#endif
+                string configured = Path.Combine(
+                    current,
+                    "src",
+                    "Shmembee.WpdSidecar",
+                    "bin",
+                    "x86",
+                    configuration,
+                    "net48",
+                    "Shmembee.WpdSidecar.exe");
+                if (File.Exists(configured))
+                {
+                    return configured;
+                }
+
+                string release = Path.Combine(
+                    current,
+                    "src",
+                    "Shmembee.WpdSidecar",
+                    "bin",
+                    "x86",
+                    "Release",
+                    "net48",
+                    "Shmembee.WpdSidecar.exe");
+                return File.Exists(release) ? release : null;
+            }
+
+            current = Directory.GetParent(current)?.FullName;
+        }
+
+        return null;
     }
 
     private static WpdSidecarPlaylistTransport CreateTransport(

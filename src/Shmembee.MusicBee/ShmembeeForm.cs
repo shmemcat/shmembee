@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -128,7 +129,7 @@ namespace MusicBeePlugin
             ResumeLayout();
         }
 
-        private Control BuildToolbar()
+        private TableLayoutPanel BuildToolbar()
         {
             var toolbar = new TableLayoutPanel
             {
@@ -162,7 +163,7 @@ namespace MusicBeePlugin
             return toolbar;
         }
 
-        private Control BuildLandingPage()
+        private Panel BuildLandingPage()
         {
             landingPage.Dock = DockStyle.Fill;
             ConfigurePlaylistGrid();
@@ -219,7 +220,7 @@ namespace MusicBeePlugin
             });
         }
 
-        private Control BuildMembershipPage()
+        private Panel BuildMembershipPage()
         {
             membershipPage.Dock = DockStyle.Fill;
             var root = new TableLayoutPanel
@@ -272,7 +273,7 @@ namespace MusicBeePlugin
             return membershipPage;
         }
 
-        private Control BuildMembershipBulkChoices()
+        private TableLayoutPanel BuildMembershipBulkChoices()
         {
             var choices = new TableLayoutPanel
             {
@@ -387,7 +388,7 @@ namespace MusicBeePlugin
             membershipGrid.CurrentCellDirtyStateChanged += MembershipGridDirtyStateChanged;
         }
 
-        private Control BuildOrderPage()
+        private Panel BuildOrderPage()
         {
             orderPage.Dock = DockStyle.Fill;
             var root = new TableLayoutPanel
@@ -482,7 +483,7 @@ namespace MusicBeePlugin
             });
         }
 
-        private Control BuildFooter()
+        private TableLayoutPanel BuildFooter()
         {
             var footer = new TableLayoutPanel
             {
@@ -543,7 +544,7 @@ namespace MusicBeePlugin
                 token => Task.Run(() =>
                 {
                     token.ThrowIfCancellationRequested();
-                    return controller.RefreshPlaylistRows(progress, token);
+                    return controller.RefreshPlaylistRows(progress, cancellationToken: token);
                 }, token),
                 result =>
                 {
@@ -958,7 +959,8 @@ namespace MusicBeePlugin
             PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
             string columnName = membershipGrid.Columns[e.ColumnIndex].Name;
             bool selected = Convert.ToBoolean(
-                membershipGrid.Rows[e.RowIndex].Cells[columnName].Value);
+                membershipGrid.Rows[e.RowIndex].Cells[columnName].Value,
+                CultureInfo.InvariantCulture);
             OccurrenceChoice choice = columnName == "TakeMusicBee"
                 ? OccurrenceChoice.MusicBee
                 : OccurrenceChoice.Phone;
@@ -1107,9 +1109,13 @@ namespace MusicBeePlugin
                         ? phone.PhoneEntry?.SourceValue ?? string.Empty
                         : string.Empty;
                 orderComparisonGrid.Rows.Add(
-                    index < diff.MusicBeeOrder.Count ? (index + 1).ToString() : string.Empty,
+                    index < diff.MusicBeeOrder.Count
+                        ? (index + 1).ToString(CultureInfo.CurrentCulture)
+                        : string.Empty,
                     musicBeeValue,
-                    index < diff.PhoneOrder.Count ? (index + 1).ToString() : string.Empty,
+                    index < diff.PhoneOrder.Count
+                        ? (index + 1).ToString(CultureInfo.CurrentCulture)
+                        : string.Empty,
                     phoneValue);
             }
         }
@@ -1224,9 +1230,9 @@ namespace MusicBeePlugin
 
             e.CellStyle.BackColor = row.VisualState == HarnessPlaylistVisualState.Changed
                 || row.VisualState == HarnessPlaylistVisualState.Attention
-                ? MusicBeeTheme.BlendColours(theme.Surface, theme.Danger, 0.18F)
+                ? MusicBeeTheme.BlendColours(theme.Surface, MusicBeeTheme.Danger, 0.18F)
                 : row.VisualState == HarnessPlaylistVisualState.OneSided
-                    ? MusicBeeTheme.BlendColours(theme.Surface, theme.Success, 0.17F)
+                    ? MusicBeeTheme.BlendColours(theme.Surface, MusicBeeTheme.Success, 0.17F)
                     : row.VisualState == HarnessPlaylistVisualState.OrderOnly
                         ? MusicBeeTheme.BlendColours(theme.Surface, theme.Accent, 0.14F)
                         : theme.Surface;
@@ -1244,7 +1250,7 @@ namespace MusicBeePlugin
 
             e.CellStyle.BackColor = occurrence.Membership == OccurrenceMembership.Both
                 ? theme.Surface
-                : MusicBeeTheme.BlendColours(theme.Surface, theme.Success, 0.15F);
+                : MusicBeeTheme.BlendColours(theme.Surface, MusicBeeTheme.Success, 0.15F);
         }
 
         private async Task RunOperationAsync<T>(

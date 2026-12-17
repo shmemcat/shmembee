@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
     [ValidateSet("Debug", "Release")]
-    [string]$Configuration = "Release"
+    [string]$Configuration = "Release",
+
+    [switch]$VerifyFormatting
 )
 
 $ErrorActionPreference = "Stop"
@@ -14,7 +16,12 @@ try {
         throw "Restore failed with exit code $LASTEXITCODE."
     }
 
-    dotnet format Shmembee.sln --no-restore
+    if ($VerifyFormatting) {
+        dotnet format Shmembee.sln --verify-no-changes --no-restore
+    }
+    else {
+        dotnet format Shmembee.sln --no-restore
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Formatting failed with exit code $LASTEXITCODE."
     }

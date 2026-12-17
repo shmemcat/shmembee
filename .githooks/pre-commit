@@ -4,4 +4,4 @@ set -eu
 
 repo_root="$(git rev-parse --show-toplevel)"
 powershell.exe -NoProfile -ExecutionPolicy Bypass \
-  -File "$repo_root/scripts/Check.ps1"
+  -File "$repo_root/scripts/Check.ps1" -VerifyFormatting

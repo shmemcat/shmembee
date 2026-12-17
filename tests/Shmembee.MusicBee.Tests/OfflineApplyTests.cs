@@ -357,11 +357,11 @@ public sealed class OfflineApplyTests : IDisposable
             playlists.Add(name, [First]);
             phone.Files.Add(new PhonePlaylistContent(name, name + ".m3u", Encoding.UTF8.GetBytes(PhoneSecond + "\n")));
         }
-        IEnumerator<string>? iterator = null;
+        List<string>.Enumerator iterator = default;
         var api = new Plugin.MusicBeeApiInterface
         {
             Playlist_QueryPlaylists = () => { iterator = playlists.Keys.ToList().GetEnumerator(); return true; },
-            Playlist_QueryGetNextPlaylist = () => iterator!.MoveNext() ? iterator.Current : string.Empty,
+            Playlist_QueryGetNextPlaylist = () => iterator.MoveNext() ? iterator.Current : string.Empty,
             Playlist_GetName = url => url,
             Playlist_QueryFilesEx = (string url, out string[] files) => { files = playlists[url].ToArray(); return true; },
             Playlist_SetFiles = (url, files) =>

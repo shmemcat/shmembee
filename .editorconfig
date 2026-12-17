@@ -24,4 +24,5 @@ csharp_style_namespace_declarations = file_scoped:suggestion
 
 [MusicBeeInterface.cs]
 # Preserve the official host ABI and naming exactly as published by MusicBee.
+generated_code = true
 dotnet_analyzer_diagnostic.severity = none

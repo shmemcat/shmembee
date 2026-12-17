@@ -11,11 +11,11 @@
     <UseWindowsForms>true</UseWindowsForms>
     <PlatformTarget>x86</PlatformTarget>
     <Platforms>x86</Platforms>
+    <Prefer32Bit>true</Prefer32Bit>
     <AssemblyName>MB_Shmembee</AssemblyName>
     <RootNamespace>MusicBeePlugin</RootNamespace>
     <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
-    <EnableNETAnalyzers>false</EnableNETAnalyzers>
-    <!-- MusicBee requires the MB_ filename prefix. -->
+    <!-- MusicBee requires the MB_ filename prefix and vendored API struct fields. -->
     <NoWarn>$(NoWarn);CA1707;CS0649;CS8618</NoWarn>
   </PropertyGroup>
 

@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Windows.Forms;
 
@@ -186,6 +187,7 @@ namespace MusicBeePlugin
                 File.AppendAllText(
                     logPath,
                     string.Format(
+                        CultureInfo.InvariantCulture,
                         "{0:O}\t{1}\t{2}{3}",
                         DateTimeOffset.UtcNow,
                         eventName,

@@ -4,8 +4,6 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsPackable>false</IsPackable>
-    <!-- Linked MusicBee interface follows the host project's analyzer policy. -->
-    <EnableNETAnalyzers>false</EnableNETAnalyzers>
     <NoWarn>$(NoWarn);CS0649;CS8618</NoWarn>
   </PropertyGroup>
   <ItemGroup>

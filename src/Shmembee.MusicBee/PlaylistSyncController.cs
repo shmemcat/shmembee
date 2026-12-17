@@ -131,13 +131,10 @@ namespace MusicBeePlugin
     internal sealed class PlaylistSyncController
     {
         private readonly MusicBeeLibraryReader libraryReader;
-        private readonly IMusicBeePlaylistWriter musicBeeWriter;
+        private readonly DispatchedMusicBeePlaylistWriter musicBeeWriter;
         private readonly PhonePlaylistStateReader phoneReader;
         private readonly FileSystemPhonePlaylistWriter generatedPlaylistWriter;
         private readonly string generatedPlaylistBackupPath;
-        private readonly IPhonePlaylistCatalogReader phoneCatalogReader;
-        private readonly IPhonePlaylistSnapshotReader phoneSnapshotReader;
-        private readonly IPhoneMediaPathReader phoneMediaPathReader;
         private readonly PostSyncPlaylistBackup? postSyncBackup;
         private readonly MusicBeePlaylistBackup? musicBeePlaylistBackup;
         private readonly AcceptedBaselineStore baselineStore;
@@ -180,9 +177,6 @@ namespace MusicBeePlugin
                 diagnosticsPath: Path.Combine(storagePath, "diagnostics"));
             devicePlaylistReader = playlistReader ?? transport;
             deviceMediaReader = mediaReader ?? transport;
-            phoneCatalogReader = phoneReadSnapshot;
-            phoneSnapshotReader = phoneReadSnapshot;
-            phoneMediaPathReader = phoneReadSnapshot;
             postSyncBackup = string.IsNullOrWhiteSpace(settings.PostSyncBackupPath)
                 ? null
                 : new PostSyncPlaylistBackup(
@@ -246,8 +240,8 @@ namespace MusicBeePlugin
 
         public IReadOnlyList<HarnessPlaylistRow> RefreshPlaylistRows(
             IProgress<HarnessOperationProgress>? progress = null,
-            CancellationToken cancellationToken = default,
-            bool reloadPhoneSnapshot = true)
+            bool reloadPhoneSnapshot = true,
+            CancellationToken cancellationToken = default)
         {
             loadedRows = Array.Empty<HarnessPlaylistRow>();
             if (reloadPhoneSnapshot)
@@ -273,13 +267,13 @@ namespace MusicBeePlugin
                     progress,
                     25,
                     "Scanning phone media — "
-                        + update.ObjectsScanned.ToString("N0")
+                        + update.ObjectsScanned.ToString("N0", CultureInfo.CurrentCulture)
                         + " objects, "
-                        + update.FoldersCompleted.ToString("N0")
+                        + update.FoldersCompleted.ToString("N0", CultureInfo.CurrentCulture)
                         + " folders scanned, "
-                        + update.FoldersPending.ToString("N0")
+                        + update.FoldersPending.ToString("N0", CultureInfo.CurrentCulture)
                         + " pending, "
-                        + update.MediaFilesFound.ToString("N0")
+                        + update.MediaFilesFound.ToString("N0", CultureInfo.CurrentCulture)
                         + " files found"));
             if (reloadPhoneSnapshot)
             {
@@ -298,7 +292,7 @@ namespace MusicBeePlugin
 
             IReadOnlyDictionary<string, string> mediaPaths =
                 PhoneTrackResolutionService.ResolvePhoneMediaPaths(
-                    phoneMediaPathReader,
+                    phoneReadSnapshot,
                     resolverIndex,
                     settings.PhoneMediaFolder,
                     manualMatches,
@@ -309,7 +303,7 @@ namespace MusicBeePlugin
             cancellationToken.ThrowIfCancellationRequested();
             ReportProgress(progress, 45, "Phone media paths resolved");
             IReadOnlyList<PhonePlaylistContent> phoneSnapshot =
-                phoneSnapshotReader.ReadPlaylistSnapshot();
+                phoneReadSnapshot.ReadPlaylistSnapshot();
             ReportProgress(progress, 65, "Phone playlists read");
             var service = new PlaylistCatalogService(
                 new SnapshotMusicLibraryReader(playlists),
@@ -497,8 +491,8 @@ namespace MusicBeePlugin
                         SynchronizationApplyResult result = ApplyReviewedResult(
                             detail,
                             reviewed,
-                            cancellationToken,
-                            exportSession.Writer);
+                            exportSession.Writer,
+                            cancellationToken);
                         status = result.Status;
                         details = result.Details;
                         musicBeeResult = result.MusicBeeState;
@@ -508,8 +502,8 @@ namespace MusicBeePlugin
                         SynchronizationLifecycleResult result = ApplyOneSided(
                             row,
                             draft,
-                            cancellationToken,
-                            exportSession.Writer);
+                            exportSession.Writer,
+                            cancellationToken);
                         status = result.Status;
                         details = result.Details;
                         musicBeeResult = result.MusicBeeState;
@@ -528,7 +522,7 @@ namespace MusicBeePlugin
                         {
                             cancelled = true;
                             exportSession.Write("Cancelled", row.DisplayName + ": " + details);
-                            if (details.IndexOf("Rollback error:", StringComparison.Ordinal) >= 0)
+                            if (details.Contains("Rollback error:"))
                             {
                                 errors.Add(row.DisplayName + ": " + details);
                                 MarkApplied(row, null, "ATTENTION — RESTORE FROM LOCAL BACKUP");
@@ -589,7 +583,7 @@ namespace MusicBeePlugin
                 {
                     errors.Add(row.DisplayName + ": " + exception.Message);
                     exportSession.Write("Error", row.DisplayName + ": " + exception);
-                    if (exception.Message.IndexOf("Rollback error:", StringComparison.Ordinal) >= 0)
+                    if (exception.Message.Contains("Rollback error:"))
                     {
                         MarkApplied(row, null, "ATTENTION — RESTORE FROM LOCAL BACKUP");
                         break;
@@ -694,8 +688,8 @@ namespace MusicBeePlugin
         private SynchronizationApplyResult ApplyReviewedResult(
             PlaylistDetailDiff detail,
             ReviewedPlaylistDraft draft,
-            CancellationToken cancellationToken,
-            IPhonePlaylistWriter generatedOutput)
+            IPhonePlaylistWriter generatedOutput,
+            CancellationToken cancellationToken)
         {
             ReviewedPlanResult finalized = FinalizeReviewedResult(detail, draft);
             if (!finalized.IsReady || finalized.Plan == null)
@@ -733,8 +727,8 @@ namespace MusicBeePlugin
         private SynchronizationLifecycleResult ApplyOneSided(
             HarnessPlaylistRow row,
             PlaylistReviewDraft draft,
-            CancellationToken cancellationToken,
-            IPhonePlaylistWriter generatedOutput)
+            IPhonePlaylistWriter generatedOutput,
+            CancellationToken cancellationToken)
         {
             if (row.MusicBeePlaylistId != null)
             {
@@ -987,7 +981,7 @@ namespace MusicBeePlugin
             return result;
         }
 
-        private static IReadOnlyList<LibraryTrack> ToResolutionLibrary(
+        private static List<LibraryTrack> ToResolutionLibrary(
             IEnumerable<MusicLibraryTrack> tracks) =>
             tracks.Select(track => new LibraryTrack(
                     track.Url,
@@ -1157,7 +1151,7 @@ namespace MusicBeePlugin
             return draft.Action == PlaylistLandingAction.TakeMusicBee;
         }
 
-        private static IReadOnlyList<PlaylistOccurrence> OrderOccurrences(
+        private static List<PlaylistOccurrence> OrderOccurrences(
             PlaylistDiff diff,
             PlaylistSide side)
         {

@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x86</PlatformTarget>
+    <Platforms>x86</Platforms>
+    <Prefer32Bit>true</Prefer32Bit>
+    <IsPackable>false</IsPackable>
+    <AutoGenerateBindingRedirects>true</AutoGenerateBindingRedirects>
+    <GenerateBindingRedirectsOutputType>true</GenerateBindingRedirectsOutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Content Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Shmembee.Core\Shmembee.Core.csproj" />
+    <ProjectReference Include="..\..\src\Shmembee.Application\Shmembee.Application.csproj" />
+    <ProjectReference Include="..\..\src\Shmembee.Infrastructure\Shmembee.Infrastructure.csproj" />
+    <ProjectReference Include="..\..\src\Shmembee.Windows\Shmembee.Windows.csproj" />
+    <ProjectReference Include="..\..\src\Shmembee.MusicBee\Shmembee.MusicBee.csproj" />
+    <ProjectReference Include="..\..\src\Shmembee.WpdSidecar\Shmembee.WpdSidecar.csproj" ReferenceOutputAssembly="false" />
+  </ItemGroup>
+
+</Project>

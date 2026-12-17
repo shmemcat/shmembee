@@ -14,6 +14,7 @@ namespace MusicBeePlugin
 {
     internal static class PhoneTrackResolutionService
     {
+        private static readonly char[] SlashSeparator = { '/' };
         public static IReadOnlyDictionary<string, string> ResolvePhoneMediaPaths(
             IPhoneMediaPathReader? phoneMediaPathReader,
             TrackResolverIndex resolver,
@@ -378,7 +379,7 @@ namespace MusicBeePlugin
         }
 
         private static void AddReferencePart(
-            ICollection<string> parts,
+            List<string> parts,
             string name,
             string? value)
         {
@@ -405,10 +406,10 @@ namespace MusicBeePlugin
         {
             string[] segments = phonePath
                 .Replace('\\', '/')
-                .Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                .Split(SlashSeparator, StringSplitOptions.RemoveEmptyEntries);
             string[] rootSegments = (mediaFolder ?? string.Empty)
                 .Replace('\\', '/')
-                .Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+                .Split(SlashSeparator, StringSplitOptions.RemoveEmptyEntries);
             int rootIndex = FindSegmentSequence(segments, rootSegments);
             int contentIndex = rootIndex < 0 ? -1 : rootIndex + rootSegments.Length;
             string? artist = contentIndex >= 0 && contentIndex < segments.Length
@@ -437,18 +438,18 @@ namespace MusicBeePlugin
         }
 
         private static int FindSegmentSequence(
-            IReadOnlyList<string> segments,
-            IReadOnlyList<string> expected)
+            string[] segments,
+            string[] expected)
         {
-            if (expected.Count == 0 || expected.Count > segments.Count)
+            if (expected.Length == 0 || expected.Length > segments.Length)
             {
                 return -1;
             }
 
-            for (int start = 0; start <= segments.Count - expected.Count; start++)
+            for (int start = 0; start <= segments.Length - expected.Length; start++)
             {
                 bool matches = true;
-                for (int index = 0; index < expected.Count; index++)
+                for (int index = 0; index < expected.Length; index++)
                 {
                     if (!string.Equals(
                         segments[start + index],
