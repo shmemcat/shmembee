@@ -25,7 +25,7 @@ namespace MusicBeePlugin
             about.PluginInfoVersion = PluginInfoVersion;
             about.Type = PluginType.General;
             about.Name = "Shmembee";
-            about.Description = "Safe MusicBee and GoneMAD playlist reconciliation.";
+            about.Description = "Safe MusicBee and shmemplay playlist synchronization.";
             about.Author = "shmemcat";
             about.TargetApplication = string.Empty;
             about.VersionMajor = 0;

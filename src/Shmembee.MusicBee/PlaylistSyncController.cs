@@ -631,7 +631,7 @@ namespace MusicBeePlugin
             if (syncedAnyPhoneChange)
             {
                 summary += Environment.NewLine
-                    + "Phone playlists were updated directly over ADB. Rescan playlists in GoneMAD on your phone to pick up changes.";
+                    + "Phone playlists were updated directly over ADB. Refresh playlists in shmemplay (or reopen it) to pick up changes.";
             }
 
             if (errors.Count > 0)

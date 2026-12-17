@@ -129,7 +129,7 @@ namespace Shmembee.Windows
                 throw new IOException(
                     "Phone playlist folder '" + RemotePlaylistDirectory
                         + "' is not accessible over ADB on device '" + serial
-                        + "'. Unlock your phone and verify GoneMAD's playlist folder exists."
+                        + "'. Unlock your phone and verify the shmemplay playlist folder exists."
                         + FormatErrorDetail(result.StandardError));
             }
         }
