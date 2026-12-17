@@ -55,6 +55,17 @@ public sealed class AdbPhoneTransportTests : IDisposable
         IOException multiError = Assert.Throws<IOException>(() => CreateTransport(multiRunner).ResolveDeviceSerial());
         Assert.Contains("Multiple Android devices", multiError.Message, StringComparison.Ordinal);
         Assert.Equal("SERIAL2", CreateTransport(multiRunner, serial: "SERIAL2").ResolveDeviceSerial());
+
+        int attempts = 0;
+        var retryRunner = new FakeAdbRunner((_, _, _) =>
+        {
+            attempts++;
+            return attempts == 1
+                ? TextResult(1, string.Empty, "adb.exe: failed to check server version: protocol fault (couldn't read status): connection reset")
+                : SingleDevice();
+        });
+        Assert.Equal("R5CX61K3EDV", CreateTransport(retryRunner).ResolveDeviceSerial());
+        Assert.Equal(2, attempts);
     }
 
     [Fact]

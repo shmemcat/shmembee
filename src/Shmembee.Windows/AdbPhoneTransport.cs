@@ -6,7 +6,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -403,6 +402,12 @@ namespace Shmembee.Windows
         public string ResolveDeviceSerial(CancellationToken cancellationToken = default)
         {
             AdbProcessResult result = RunAdb(DevicesArguments, cancellationToken);
+            if (result.ExitCode != 0 && IsTransientDaemonError(result.StandardError))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                result = RunAdb(DevicesArguments, cancellationToken);
+            }
+
             if (result.ExitCode != 0)
             {
                 throw new IOException(
@@ -946,6 +951,12 @@ namespace Shmembee.Windows
         private static string CombineAndroidPath(string root, string relative) =>
             root.TrimEnd('/') + "/" + relative.TrimStart('/');
 
+        private static bool IsTransientDaemonError(string stderr) =>
+            !string.IsNullOrWhiteSpace(stderr)
+            && (stderr.IndexOf("protocol fault", StringComparison.OrdinalIgnoreCase) >= 0
+                || stderr.IndexOf("connection reset", StringComparison.OrdinalIgnoreCase) >= 0
+                || stderr.IndexOf("cannot connect to daemon", StringComparison.OrdinalIgnoreCase) >= 0);
+
         private static string FormatErrorDetail(string stderr, string? fallbackStdout = null)
         {
             string detail = string.IsNullOrWhiteSpace(stderr)
@@ -992,11 +1003,11 @@ namespace Shmembee.Windows
         {
             cancellationToken.ThrowIfCancellationRequested();
             ProcessStartInfo startInfo = CreateStartInfo(executablePath, arguments);
-            using (KillOnCloseJobObject? job = KillOnCloseJobObject.TryCreate())
+            // Do not assign adb.exe to a KillOnClose job object: the client may spawn the
+            // shared background adb server daemon, which must outlive each individual call.
             using (var process = new Process { StartInfo = startInfo })
             {
                 process.Start();
-                job?.TryAssign(process);
 
                 Task<byte[]> stdoutTask = ReadAllBytesBoundedAsync(process.StandardOutput.BaseStream);
                 Task<string> stderrTask = ReadAllCharsBoundedAsync(process.StandardError);
@@ -1022,11 +1033,9 @@ namespace Shmembee.Windows
 
             cancellationToken.ThrowIfCancellationRequested();
             ProcessStartInfo startInfo = CreateStartInfo(executablePath, arguments);
-            using (KillOnCloseJobObject? job = KillOnCloseJobObject.TryCreate())
             using (var process = new Process { StartInfo = startInfo })
             {
                 process.Start();
-                job?.TryAssign(process);
 
                 Task stdoutTask = ReadLinesAsync(process.StandardOutput, onLine, cancellationToken);
                 Task<string> stderrTask = ReadAllCharsBoundedAsync(process.StandardError);
@@ -1245,144 +1254,6 @@ namespace Shmembee.Windows
             }
             catch (OperationCanceledException)
             {
-            }
-        }
-
-        private sealed class KillOnCloseJobObject : IDisposable
-        {
-            private const int JobObjectExtendedLimitInformationClass = 9;
-            private const uint JobObjectLimitKillOnJobClose = 0x00002000;
-            private IntPtr handle;
-
-            private KillOnCloseJobObject(IntPtr handle)
-            {
-                this.handle = handle;
-            }
-
-            public static KillOnCloseJobObject? TryCreate()
-            {
-                if (Environment.OSVersion.Platform != PlatformID.Win32NT)
-                {
-                    return null;
-                }
-
-                IntPtr job = CreateJobObject(IntPtr.Zero, null);
-                if (job == IntPtr.Zero)
-                {
-                    return null;
-                }
-
-                var info = new JobObjectExtendedLimitInformation
-                {
-                    BasicLimitInformation = new JobObjectBasicLimitInformation
-                    {
-                        LimitFlags = JobObjectLimitKillOnJobClose
-                    }
-                };
-                int length = Marshal.SizeOf<JobObjectExtendedLimitInformation>();
-                IntPtr buffer = Marshal.AllocHGlobal(length);
-                try
-                {
-                    Marshal.StructureToPtr(info, buffer, false);
-                    if (!SetInformationJobObject(
-                        job,
-                        JobObjectExtendedLimitInformationClass,
-                        buffer,
-                        (uint)length))
-                    {
-                        CloseHandle(job);
-                        return null;
-                    }
-
-                    return new KillOnCloseJobObject(job);
-                }
-                finally
-                {
-                    Marshal.FreeHGlobal(buffer);
-                }
-            }
-
-            public void TryAssign(Process process)
-            {
-                if (handle == IntPtr.Zero)
-                {
-                    return;
-                }
-
-                try
-                {
-                    AssignProcessToJobObject(handle, process.Handle);
-                }
-                catch (InvalidOperationException)
-                {
-                }
-                catch (Win32Exception)
-                {
-                }
-            }
-
-            public void Dispose()
-            {
-                if (handle != IntPtr.Zero)
-                {
-                    CloseHandle(handle);
-                    handle = IntPtr.Zero;
-                }
-            }
-
-            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-            private static extern IntPtr CreateJobObject(IntPtr lpJobAttributes, string? lpName);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            [return: MarshalAs(UnmanagedType.Bool)]
-            private static extern bool SetInformationJobObject(
-                IntPtr hJob,
-                int infoType,
-                IntPtr lpJobObjectInfo,
-                uint cbJobObjectInfoLength);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            [return: MarshalAs(UnmanagedType.Bool)]
-            private static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
-
-            [DllImport("kernel32.dll", SetLastError = true)]
-            [return: MarshalAs(UnmanagedType.Bool)]
-            private static extern bool CloseHandle(IntPtr hObject);
-
-            [StructLayout(LayoutKind.Sequential)]
-            private struct JobObjectBasicLimitInformation
-            {
-                public long PerProcessUserTimeLimit;
-                public long PerJobUserTimeLimit;
-                public uint LimitFlags;
-                public UIntPtr MinimumWorkingSetSize;
-                public UIntPtr MaximumWorkingSetSize;
-                public uint ActiveProcessLimit;
-                public UIntPtr Affinity;
-                public uint PriorityClass;
-                public uint SchedulingClass;
-            }
-
-            [StructLayout(LayoutKind.Sequential)]
-            private struct IoCounters
-            {
-                public ulong ReadOperationCount;
-                public ulong WriteOperationCount;
-                public ulong OtherOperationCount;
-                public ulong ReadTransferCount;
-                public ulong WriteTransferCount;
-                public ulong OtherTransferCount;
-            }
-
-            [StructLayout(LayoutKind.Sequential)]
-            private struct JobObjectExtendedLimitInformation
-            {
-                public JobObjectBasicLimitInformation BasicLimitInformation;
-                public IoCounters IoInfo;
-                public UIntPtr ProcessMemoryLimit;
-                public UIntPtr JobMemoryLimit;
-                public UIntPtr PeakProcessMemoryUsed;
-                public UIntPtr PeakJobMemoryUsed;
             }
         }
     }
