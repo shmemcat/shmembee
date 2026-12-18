@@ -148,7 +148,6 @@ namespace MusicBeePlugin
         private readonly ManualTrackMatchStore manualMatchStore;
         private IReadOnlyList<HarnessPlaylistRow> loadedRows = Array.Empty<HarnessPlaylistRow>();
         private IReadOnlyDictionary<string, string> manualMatches;
-        private string? phoneSnapshotBackupLocation;
         private Control? uiDispatcher;
 
         public PlaylistSyncController(
@@ -252,7 +251,6 @@ namespace MusicBeePlugin
             loadedRows = Array.Empty<HarnessPlaylistRow>();
             if (reloadPhoneSnapshot)
             {
-                phoneSnapshotBackupLocation = null;
                 phoneReadSnapshot.Invalidate();
             }
 
@@ -282,12 +280,6 @@ namespace MusicBeePlugin
                     deviceMediaReader,
                     cancellationToken,
                     traversalProgress);
-            }
-
-            if (postSyncBackup != null && reloadPhoneSnapshot)
-            {
-                ReportProgress(progress, 40, "Saving phone snapshot locally");
-                phoneSnapshotBackupLocation = postSyncBackup.Create();
             }
 
             IReadOnlyDictionary<string, string> mediaPaths =
@@ -463,18 +455,23 @@ namespace MusicBeePlugin
                 }
             }
 
-            ReportProgress(stageProgress, 5, "Backing up MusicBee playlists locally");
-            // This must succeed before the first MusicBee mutation, even in a partial batch.
+            ReportProgress(stageProgress, 5, "Backing up MusicBee and phone playlists locally");
+            // Both local backups must succeed before any mutation, even in a partial batch.
             string musicBeeBackup;
+            string? phoneBackup = null;
             try
             {
                 musicBeeBackup = musicBeePlaylistBackup?.Create()
                     ?? throw new InvalidOperationException(
                         "Configure a local playlist backup folder before applying.");
+                if (postSyncBackup != null)
+                {
+                    phoneBackup = postSyncBackup.Create();
+                }
             }
             catch (Exception exception)
             {
-                string details = "No changes were made because the local MusicBee backup failed: "
+                string details = "No changes were made because the local pre-sync backup failed: "
                     + exception.Message;
                 AppendSyncLog(logPath, "Result", details);
                 return new HarnessBatchApplyResult(
@@ -486,12 +483,13 @@ namespace MusicBeePlugin
             }
 
             AppendSyncLog(logPath, "Backup", "Original MusicBee playlists: " + musicBeeBackup);
-            if (phoneSnapshotBackupLocation != null)
+            if (phoneBackup != null)
             {
-                AppendSyncLog(logPath, "Backup", "Original phone snapshot: " + phoneSnapshotBackupLocation);
+                AppendSyncLog(logPath, "Backup", "Original phone playlists: " + phoneBackup);
             }
 
             bool syncedAnyPhoneChange = false;
+            string? changedPlaylistsDirectory = null;
             var snapshotWriter = new DeterministicM3uWriter(
                 pathPrefix: settings.AndroidStorageRoot.TrimEnd('/') + "/");
             foreach (PlaylistReviewDraft draft in drafts)
@@ -595,12 +593,22 @@ namespace MusicBeePlugin
                         syncedAnyPhoneChange = true;
                         if (row.PhoneBackingName != null)
                         {
+                            byte[]? syncedBytes = phoneDeleted
+                                ? null
+                                : snapshotWriter.Write(
+                                    phoneResult?.Entries ?? Array.Empty<string>());
                             phoneReadSnapshot.UpdatePlaylist(
                                 row.PhoneBackingName,
-                                phoneDeleted
-                                    ? null
-                                    : snapshotWriter.Write(
-                                        phoneResult?.Entries ?? Array.Empty<string>()));
+                                syncedBytes);
+                            if (syncedBytes != null
+                                && !string.IsNullOrWhiteSpace(settings.GeneratedPlaylistPath))
+                            {
+                                changedPlaylistsDirectory = WriteChangedMobilePlaylistCopy(
+                                    changedPlaylistsDirectory,
+                                    row.PhoneBackingName,
+                                    syncedBytes,
+                                    logPath);
+                            }
                         }
                     }
 
@@ -667,9 +675,14 @@ namespace MusicBeePlugin
                 + notStarted + " not started."
                 + (cancelled ? " Cancelled." : string.Empty)
                 + Environment.NewLine + "MusicBee backup: " + musicBeeBackup;
-            if (phoneSnapshotBackupLocation != null)
+            if (phoneBackup != null)
             {
-                summary += Environment.NewLine + "Phone backup: " + phoneSnapshotBackupLocation;
+                summary += Environment.NewLine + "Phone backup: " + phoneBackup;
+            }
+
+            if (changedPlaylistsDirectory != null)
+            {
+                summary += Environment.NewLine + "Changed mobile playlists: " + changedPlaylistsDirectory;
             }
 
             if (syncedAnyPhoneChange)
@@ -1238,6 +1251,60 @@ namespace MusicBeePlugin
             row.Status == PlaylistPairingStatus.Ambiguous
                 ? "Multiple playlists have the same normalized name."
                 : row.Error ?? "The playlist row cannot be reviewed.";
+
+        private string? WriteChangedMobilePlaylistCopy(
+            string? existingDirectory,
+            string backingName,
+            byte[] content,
+            string logPath)
+        {
+            try
+            {
+                string directory = existingDirectory
+                    ?? AllocateTimestampedDirectory(settings.GeneratedPlaylistPath);
+                string safeName = Path.GetFileName(backingName);
+                if (!string.IsNullOrWhiteSpace(safeName))
+                {
+                    File.WriteAllBytes(
+                        Path.Combine(directory, safeName),
+                        content);
+                }
+
+                return directory;
+            }
+            catch (Exception exception) when (
+                exception is IOException
+                || exception is UnauthorizedAccessException
+                || exception is ArgumentException)
+            {
+                AppendSyncLog(
+                    logPath,
+                    "Warning",
+                    "Could not archive changed mobile playlist '" + backingName + "': " + exception.Message);
+                return existingDirectory;
+            }
+        }
+
+        private static string AllocateTimestampedDirectory(string rootDirectory)
+        {
+            string root = Path.GetFullPath(rootDirectory);
+            Directory.CreateDirectory(root);
+            string stamp = DateTimeOffset.Now.ToString(
+                "yyyy-MM-dd HH-mm-ss",
+                CultureInfo.InvariantCulture);
+            string candidate = Path.Combine(root, stamp);
+            int suffix = 2;
+            while (Directory.Exists(candidate) || File.Exists(candidate))
+            {
+                candidate = Path.Combine(
+                    root,
+                    stamp + "-" + suffix.ToString("00", CultureInfo.InvariantCulture));
+                suffix++;
+            }
+
+            Directory.CreateDirectory(candidate);
+            return candidate;
+        }
 
         private string CreateSyncLogPath()
         {

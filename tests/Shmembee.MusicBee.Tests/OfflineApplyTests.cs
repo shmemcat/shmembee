@@ -173,6 +173,7 @@ public sealed class OfflineApplyTests : IDisposable
     {
         PlaylistSyncController controller = Controller("Road");
         var row = Assert.Single(controller.RefreshPlaylistRows());
+        Directory.CreateDirectory(Path.Combine(root, "backups"));
         File.WriteAllText(Path.Combine(root, "backups", "MusicBee Playlists"), "blocks backup directory creation");
         var result = controller.ApplyAll([Draft(row, PlaylistLandingAction.TakePhone)], default);
         Assert.Equal(0, result.SucceededCount);
@@ -201,6 +202,8 @@ public sealed class OfflineApplyTests : IDisposable
         PlaylistSyncController controller = Controller("Road", "Mix");
         var rows = controller.RefreshPlaylistRows();
         Assert.All(rows, row => Assert.NotNull(row.Diff));
+        // Refreshing alone must not clutter the mobile playlist backup folder.
+        Assert.False(Directory.Exists(Path.Combine(root, "backups", "Backups", "Mobile Playlist Backups")));
 
         HarnessPlaylistRow roadRow = Assert.Single(rows, item => item.DisplayName == "Road");
         HarnessPlaylistRow mixRow = Assert.Single(rows, item => item.DisplayName == "Mix");
@@ -219,7 +222,8 @@ public sealed class OfflineApplyTests : IDisposable
         Assert.Equal([First], playlists["Mix"]);
         Assert.Contains(PhoneFirst, Encoding.UTF8.GetString(phone.Read("Mix.m3u")!), StringComparison.Ordinal);
         Assert.All(controller.LoadedRows, row => Assert.Null(row.Diff));
-        Assert.Single(Directory.GetDirectories(Path.Combine(root, "backups", "Backups", "Mobile Playlist Backups")));
+        Assert.Equal(2, Directory.GetDirectories(Path.Combine(root, "backups", "Backups", "Mobile Playlist Backups")).Length);
+        Assert.Equal(2, Directory.GetFiles(Path.Combine(root, "exports"), "*.m3u", SearchOption.AllDirectories).Length);
         var before = Directory.GetFiles(Path.Combine(root, "backups", "MusicBee Playlists"), roadRow.DisplayName + ".m3u", SearchOption.AllDirectories);
         Assert.Contains(before, path => File.ReadAllText(path).Contains(First, StringComparison.Ordinal));
         Assert.NotNull(new AcceptedBaselineStore(Path.Combine(root, "shmembee.db")).Load(roadRow.RowId));
