@@ -43,7 +43,9 @@ namespace Shmembee.Infrastructure.Persistence
             try
             {
                 connection.Open();
-                ConfigureConnection(connection, enableWal: !IsInMemory(normalized));
+                // WAL is persisted in the database header during migration; avoid re-issuing
+                // PRAGMA journal_mode = WAL on every read connection to prevent write-lock contention.
+                ConfigureConnection(connection, enableWal: false);
                 return connection;
             }
             catch

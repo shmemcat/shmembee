@@ -39,6 +39,11 @@ namespace Shmembee.Infrastructure.Persistence
             }
 
             string normalizedPhonePath = TrackPathNormalizer.NormalizePhonePath(phonePath);
+            if (string.IsNullOrWhiteSpace(normalizedPhonePath))
+            {
+                throw new ArgumentException("A valid phone track path is required.", nameof(phonePath));
+            }
+
             lock (gate)
             {
                 Dictionary<string, string> matches = LoadCore();
@@ -50,6 +55,11 @@ namespace Shmembee.Infrastructure.Persistence
         public bool Remove(string phonePath)
         {
             string normalizedPhonePath = TrackPathNormalizer.NormalizePhonePath(phonePath);
+            if (string.IsNullOrWhiteSpace(normalizedPhonePath))
+            {
+                throw new ArgumentException("A valid phone track path is required.", nameof(phonePath));
+            }
+
             lock (gate)
             {
                 Dictionary<string, string> matches = LoadCore();
@@ -87,7 +97,11 @@ namespace Shmembee.Infrastructure.Persistence
                         if (!string.IsNullOrWhiteSpace(match.Key)
                             && !string.IsNullOrWhiteSpace(match.Value))
                         {
-                            matches[TrackPathNormalizer.NormalizePhonePath(match.Key)] = match.Value;
+                            string normalizedKey = TrackPathNormalizer.NormalizePhonePath(match.Key);
+                            if (!string.IsNullOrWhiteSpace(normalizedKey))
+                            {
+                                matches[normalizedKey] = match.Value;
+                            }
                         }
                     }
                 }
@@ -95,7 +109,8 @@ namespace Shmembee.Infrastructure.Persistence
             catch (Exception exception) when (
                 exception is SerializationException
                 || exception is XmlException
-                || exception is InvalidDataContractException)
+                || exception is InvalidDataContractException
+                || exception is ArgumentException)
             {
                 QuarantineCorruptFile();
             }
@@ -117,7 +132,8 @@ namespace Shmembee.Infrastructure.Persistence
             {
                 string backup = path + ".corrupt-" + DateTime.UtcNow.ToString(
                     "yyyyMMdd-HHmmss",
-                    System.Globalization.CultureInfo.InvariantCulture);
+                    System.Globalization.CultureInfo.InvariantCulture)
+                    + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
                 if (File.Exists(path) && !File.Exists(backup))
                 {
                     File.Move(path, backup);

@@ -23,12 +23,14 @@ namespace Shmembee.Infrastructure.Persistence
             }
 
             using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
+            using (SqliteTransaction transaction = connection.BeginTransaction(deferred: true))
             {
                 string? musicBeeChecksum = null;
                 string? phoneChecksum = null;
                 DateTimeOffset? acceptedUtc = null;
                 using (SqliteCommand command = connection.CreateCommand())
                 {
+                    command.Transaction = transaction;
                     command.CommandText = @"
 SELECT musicbee_checksum, phone_checksum, accepted_utc
 FROM accepted_sync_baselines
@@ -56,6 +58,7 @@ WHERE playlist_id = $playlistId;";
                 var tracks = new List<SynchronizationTrack>();
                 using (SqliteCommand command = connection.CreateCommand())
                 {
+                    command.Transaction = transaction;
                     command.CommandText = @"
 SELECT track_id, musicbee_url, phone_path
 FROM accepted_sync_baseline_entries

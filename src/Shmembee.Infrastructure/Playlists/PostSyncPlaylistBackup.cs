@@ -130,9 +130,11 @@ namespace Shmembee.Infrastructure.Playlists
 
             string extension = Path.GetExtension(backingName);
             string baseName = Path.GetFileNameWithoutExtension(backingName);
+            string deviceStem = backingName.Split('.')[0].TrimEnd(' ');
             if (!string.Equals(Path.GetFileName(backingName), backingName, StringComparison.Ordinal)
+                || string.IsNullOrWhiteSpace(baseName)
                 || backingName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
-                || ReservedDeviceNames.Contains(baseName)
+                || ReservedDeviceNames.Contains(deviceStem)
                 || (!string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
                     && !string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase))
                 || !names.Add(backingName))

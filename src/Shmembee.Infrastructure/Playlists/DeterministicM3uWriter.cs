@@ -57,11 +57,20 @@ namespace Shmembee.Infrastructure.Playlists
                     nameof(value));
             }
 
-            string normalized = value.Trim().Replace('\\', '/');
-            return pathPrefix.Length == 0
-                || normalized.StartsWith(pathPrefix, StringComparison.OrdinalIgnoreCase)
-                    ? normalized
-                    : pathPrefix + normalized.TrimStart('/');
+            string normalized = value.Trim().Replace('\\', '/').Normalize(NormalizationForm.FormC);
+            if (pathPrefix.Length == 0)
+            {
+                return normalized;
+            }
+
+            string prefixWithoutSlash = pathPrefix.TrimEnd('/');
+            if (normalized.StartsWith(pathPrefix, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(normalized, prefixWithoutSlash, StringComparison.OrdinalIgnoreCase))
+            {
+                return normalized;
+            }
+
+            return pathPrefix + normalized.TrimStart('/');
         }
     }
 }

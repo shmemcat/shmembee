@@ -10,6 +10,7 @@ namespace Shmembee.Infrastructure.Playlists
     public sealed class PhoneReadSnapshot : IPlaylistFileReader,
         IPhonePlaylistSnapshotReader, IPhonePlaylistCatalogReader, IPhoneMediaPathReader
     {
+        private readonly object gate = new object();
         private SnapshotData? current;
 
         public void Capture(
@@ -28,26 +29,82 @@ namespace Shmembee.Infrastructure.Playlists
                 throw new ArgumentNullException(nameof(mediaReader));
             }
 
-            Invalidate();
-            IReadOnlyList<string> paths = mediaReader
-                .ReadMediaPaths(cancellationToken, progress)
-                .ToList()
-                .AsReadOnly();
-            cancellationToken.ThrowIfCancellationRequested();
-            IReadOnlyList<PhonePlaylistContent> files = playlistReader
-                .ReadPlaylistSnapshot()
-                .Select(Clone)
-                .ToList()
-                .AsReadOnly();
-            cancellationToken.ThrowIfCancellationRequested();
-            // Reject ambiguous names before making the snapshot available.
-            Dictionary<string, PhonePlaylistContent> byName = files.ToDictionary(
-                file => file.BackingName,
-                StringComparer.OrdinalIgnoreCase);
-            Interlocked.Exchange(ref current, new SnapshotData(files, byName, paths));
+            lock (gate)
+            {
+                InvalidateCore();
+                IReadOnlyList<string> paths = mediaReader
+                    .ReadMediaPaths(cancellationToken, progress)
+                    .ToList()
+                    .AsReadOnly();
+                cancellationToken.ThrowIfCancellationRequested();
+                IReadOnlyList<PhonePlaylistContent> files = playlistReader
+                    .ReadPlaylistSnapshot()
+                    .Select(Clone)
+                    .ToList()
+                    .AsReadOnly();
+                cancellationToken.ThrowIfCancellationRequested();
+                // Reject ambiguous names before making the snapshot available.
+                Dictionary<string, PhonePlaylistContent> byName = files.ToDictionary(
+                    file => file.BackingName,
+                    StringComparer.OrdinalIgnoreCase);
+                Interlocked.Exchange(ref current, new SnapshotData(files, byName, paths));
+            }
         }
 
         public void Invalidate()
+        {
+            lock (gate)
+            {
+                InvalidateCore();
+            }
+        }
+
+        public void UpdatePlaylist(string backingName, byte[]? content)
+        {
+            if (string.IsNullOrWhiteSpace(backingName))
+            {
+                throw new ArgumentException("A backing name is required.", nameof(backingName));
+            }
+
+            lock (gate)
+            {
+                SnapshotData? existing = Volatile.Read(ref current);
+                if (existing == null)
+                {
+                    return;
+                }
+
+                List<PhonePlaylistContent> updated = existing.Playlists
+                    .Where(item => !string.Equals(
+                        item.BackingName,
+                        backingName,
+                        StringComparison.OrdinalIgnoreCase))
+                    .Select(Clone)
+                    .ToList();
+                if (content != null)
+                {
+                    string existingId = existing.PlaylistsByName.TryGetValue(
+                        backingName,
+                        out PhonePlaylistContent? previous)
+                        ? previous.Id
+                        : backingName;
+                    updated.Add(new PhonePlaylistContent(
+                        existingId,
+                        backingName,
+                        (byte[])content.Clone()));
+                }
+
+                IReadOnlyList<PhonePlaylistContent> readOnly = updated.AsReadOnly();
+                Dictionary<string, PhonePlaylistContent> byName = readOnly.ToDictionary(
+                    file => file.BackingName,
+                    StringComparer.OrdinalIgnoreCase);
+                Interlocked.Exchange(
+                    ref current,
+                    new SnapshotData(readOnly, byName, existing.MediaPaths));
+            }
+        }
+
+        private void InvalidateCore()
         {
             Interlocked.Exchange(ref current, null);
         }

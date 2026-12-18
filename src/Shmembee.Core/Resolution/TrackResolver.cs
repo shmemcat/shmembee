@@ -523,8 +523,9 @@ namespace Shmembee.Core.Resolution
                 string titleKey = TrackResolver.NormalizeMetadata(reference.Title!);
                 if (titleKey.Length == 0)
                 {
-                    return ResolutionResult.Unmatched(
-                        "Phone title contains no matchable letters or digits");
+                    return fallbackAmbiguous
+                        ?? ResolutionResult.Unmatched(
+                            "Phone title contains no matchable letters or digits");
                 }
 
                 List<LibraryTrack> phoneTemplateMatches = Lookup(
@@ -554,6 +555,20 @@ namespace Shmembee.Core.Resolution
                     && string.IsNullOrWhiteSpace(reference.Album))
                 {
                     phoneTemplateMatches = new List<LibraryTrack>();
+                }
+
+                if (reference.DiscNumber.HasValue
+                    || reference.TrackNumber.HasValue)
+                {
+                    phoneTemplateMatches = phoneTemplateMatches
+                        .Where(track =>
+                            TrackResolver.OptionalNumberMatches(
+                                track.DiscNumber,
+                                reference.DiscNumber)
+                            && TrackResolver.OptionalNumberMatches(
+                                track.TrackNumber,
+                                reference.TrackNumber))
+                        .ToList();
                 }
 
                 List<LibraryTrack> exactTitleMatches = phoneTemplateMatches
@@ -595,21 +610,6 @@ namespace Shmembee.Core.Resolution
                 if (exactAlbumMatches.Count > 0)
                 {
                     phoneTemplateMatches = exactAlbumMatches;
-                }
-
-                List<LibraryTrack> numberedMatches = phoneTemplateMatches
-                    .Where(track =>
-                        TrackResolver.OptionalNumberMatches(
-                            track.DiscNumber,
-                            reference.DiscNumber)
-                        && TrackResolver.OptionalNumberMatches(
-                            track.TrackNumber,
-                            reference.TrackNumber))
-                    .ToList();
-                if (reference.DiscNumber.HasValue
-                    || reference.TrackNumber.HasValue)
-                {
-                    phoneTemplateMatches = numberedMatches;
                 }
 
                 if (phoneTemplateMatches.Count > 1
@@ -677,13 +677,6 @@ namespace Shmembee.Core.Resolution
             {
                 approvedUrl = direct;
                 return true;
-            }
-
-            if (approvedMappings is Dictionary<string, string> dictionary
-                && dictionary.Comparer.Equals(StringComparer.OrdinalIgnoreCase))
-            {
-                approvedUrl = null;
-                return false;
             }
 
             foreach (KeyValuePair<string, string> entry in approvedMappings)

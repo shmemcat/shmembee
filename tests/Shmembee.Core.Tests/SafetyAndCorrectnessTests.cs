@@ -259,6 +259,19 @@ public sealed class SafetyAndCorrectnessTests
         Assert.Equal(0, musicBee.CreateCalls);
     }
 
+    [Fact]
+    public void BlockedBothOccurrenceDoesNotSilentlyDefaultToExclude()
+    {
+        var track = new TrackIdentity("track-1");
+        var diff = PlaylistDiffEngine.Compare(
+            [new PlaylistSideEntry(track, @"D:\Music\Track.mp3", musicBeeValue: @"D:\Music\Track.mp3", phoneValue: null, phonePathProof: PhonePathProof.Unknown)],
+            [new PlaylistSideEntry(track, "Music/Old/Track.mp3", musicBeeValue: @"D:\Music\Track.mp3", phoneValue: null, phonePathProof: PhonePathProof.Unknown)]);
+        PlaylistOccurrence occurrence = Assert.Single(diff.Occurrences);
+        Assert.Equal(OccurrenceMembership.Both, occurrence.Membership);
+        Assert.Equal(OccurrenceChoice.MusicBee, occurrence.DefaultChoice);
+        Assert.True(occurrence.IsChoiceBlocked(occurrence.DefaultChoice, out _));
+    }
+
     private sealed class FakeLibraryReader : IMusicLibraryReader
     {
         private readonly IReadOnlyList<MusicPlaylist> playlists;

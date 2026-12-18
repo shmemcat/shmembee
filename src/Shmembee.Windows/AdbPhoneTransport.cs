@@ -150,14 +150,14 @@ namespace Shmembee.Windows
             string dirArg = EncodePosixUtf8Arg(RemotePlaylistDirectory);
             string script =
                 "if [ ! -d " + dirArg + " ]; then printf 'ERR:NO_DIR\\n'; exit 2; fi; "
-                + "cd " + dirArg + " || { printf 'ERR:CD_FAILED\\n'; exit 2; }; "
+                + "cd " + dirArg + " 2>/dev/null || { printf 'ERR:CD_FAILED\\n'; exit 2; }; "
                 + "for f in *; do "
                 + "[ -f \"./$f\" ] || continue; "
                 + "case \"$f\" in "
                 + "*.[mM]3[uU]|*.[mM]3[uU]8) "
-                + "sz=$(wc -c < \"./$f\") || { printf 'ERR:STAT_FAILED\\n'; exit 3; }; "
+                + "sz=$(wc -c < \"./$f\" 2>/dev/null) || { printf 'ERR:STAT_FAILED\\n'; exit 3; }; "
                 + "printf 'FILE\\n%s\\n%s\\n' \"$f\" \"$sz\"; "
-                + "cat < \"./$f\" || { printf 'ERR:READ_FAILED\\n'; exit 4; }; "
+                + "cat < \"./$f\" 2>/dev/null || { printf 'ERR:READ_FAILED\\n'; exit 4; }; "
                 + ";; "
                 + "esac; "
                 + "done; "
@@ -192,7 +192,7 @@ namespace Shmembee.Windows
             string dirArg = EncodePosixUtf8Arg(RemoteMediaDirectory);
             string script =
                 "if [ ! -d " + dirArg + " ]; then printf '" + MediaNoDirSentinel + "\\n'; exit 2; fi; "
-                + "find " + dirArg + " -type f && printf '" + MediaEndSentinel + "\\n'";
+                + "find " + dirArg + "/ -type f 2>/dev/null && printf '" + MediaEndSentinel + "\\n'";
 
             var paths = new List<string>();
             string rootPrefix = androidStorageRoot + "/";
@@ -281,13 +281,15 @@ namespace Shmembee.Windows
         {
             ValidateBackingName(backingName);
             string serial = ResolveDeviceSerial(CancellationToken.None);
+            string dirArg = EncodePosixUtf8Arg(RemotePlaylistDirectory);
             string targetArg = EncodePosixUtf8Arg(
                 CombineAndroidPath(RemotePlaylistDirectory, backingName));
             string script =
-                "if [ -f " + targetArg + " ]; then "
-                + "sz=$(wc -c < " + targetArg + ") || exit 3; "
+                "if [ ! -d " + dirArg + " ]; then printf 'ERR:NO_DIR\\n'; exit 2; fi; "
+                + "if [ -f " + targetArg + " ]; then "
+                + "sz=$(wc -c < " + targetArg + " 2>/dev/null) || { printf 'ERR:STAT_FAILED\\n'; exit 3; }; "
                 + "printf 'EXISTS\\n%s\\n' \"$sz\"; "
-                + "cat < " + targetArg + "; "
+                + "cat < " + targetArg + " 2>/dev/null; "
                 + "else printf 'MISSING\\n'; fi";
             AdbProcessResult result = RunAdb(
                 new[] { "-s", serial, "exec-out", script },
@@ -340,12 +342,13 @@ namespace Shmembee.Windows
                 RemotePlaylistDirectory,
                 backingName);
 
-            bool pushedTemp = false;
+            bool attemptedPush = false;
             try
             {
                 File.WriteAllBytes(localTempPath, content);
                 cancellationToken.ThrowIfCancellationRequested();
 
+                attemptedPush = true;
                 AdbProcessResult pushResult = RunAdb(
                     new[] { "-s", serial, "push", localTempPath, remoteTempPath },
                     cancellationToken);
@@ -356,7 +359,6 @@ namespace Shmembee.Windows
                             + FormatErrorDetail(pushResult.StandardError, DecodeUtf8(pushResult.StandardOutput)));
                 }
 
-                pushedTemp = true;
                 cancellationToken.ThrowIfCancellationRequested();
 
                 string moveCmd = "mv -f -- "
@@ -367,11 +369,11 @@ namespace Shmembee.Windows
                     moveCmd,
                     "promote '" + backingName + "'",
                     cancellationToken);
-                pushedTemp = false;
+                attemptedPush = false;
             }
             catch
             {
-                if (pushedTemp)
+                if (attemptedPush)
                 {
                     TryDeleteRemotePath(serial, remoteTempPath);
                 }
@@ -622,8 +624,16 @@ namespace Shmembee.Windows
                 Buffer.BlockCopy(stdout, offset, content, 0, byteCount);
                 offset += byteCount;
 
-                if (IsPlaylistFileName(name!) && seenNames.Add(name!))
+                if (IsPlaylistFileName(name!))
                 {
+                    if (!seenNames.Add(name!))
+                    {
+                        throw new IOException(
+                            "Phone playlist folder '" + remoteFolder
+                                + "' contains multiple playlists whose names differ only by case: '"
+                                + name + "'.");
+                    }
+
                     result.Add(new PhonePlaylistContent(name!, name!, content));
                 }
             }
@@ -640,6 +650,13 @@ namespace Shmembee.Windows
             if (string.Equals(status, "MISSING", StringComparison.Ordinal))
             {
                 return null;
+            }
+
+            if (status != null && status.StartsWith("ERR:", StringComparison.Ordinal))
+            {
+                throw new IOException(
+                    "Phone playlist folder could not be accessed while reading '"
+                        + backingName + "' (" + status + ").");
             }
 
             if (!string.Equals(status, "EXISTS", StringComparison.Ordinal))
@@ -1140,6 +1157,14 @@ namespace Shmembee.Windows
             const int waitSliceMilliseconds = 100;
             while (!process.WaitForExit(waitSliceMilliseconds))
             {
+                Task? failedTask = ioTasks.FirstOrDefault(task => task.IsFaulted || task.IsCanceled);
+                if (failedTask != null)
+                {
+                    KillAndWait(process);
+                    ObserveTasksBounded(ioTasks);
+                    failedTask.GetAwaiter().GetResult();
+                }
+
                 if (cancellationToken.IsCancellationRequested)
                 {
                     KillAndWait(process);
@@ -1156,8 +1181,24 @@ namespace Shmembee.Windows
                 }
             }
 
-            // Ensure async stream drains complete after process exit.
-            if (!Task.WaitAll(ioTasks, TimeSpan.FromSeconds(5)))
+            // Ensure async stream drains complete after process exit, unwrapping any task fault.
+            bool completed;
+            try
+            {
+                completed = Task.WaitAll(ioTasks, TimeSpan.FromSeconds(5));
+            }
+            catch (AggregateException)
+            {
+                Task? failedTask = ioTasks.FirstOrDefault(task => task.IsFaulted || task.IsCanceled);
+                if (failedTask != null)
+                {
+                    failedTask.GetAwaiter().GetResult();
+                }
+
+                throw;
+            }
+
+            if (!completed)
             {
                 ObserveTasksBounded(ioTasks);
                 throw new IOException("ADB output streams did not close after process exit.");

@@ -169,7 +169,26 @@ public sealed class AdbPhoneTransportTests : IDisposable
         Assert.Equal(content, transport.Read("Road.m3u"));
         Assert.Null(transport.Read("Missing.m3u"));
         Assert.Throws<IOException>(() =>
+            AdbPhoneTransport.ParseSingleFileRead(Encoding.UTF8.GetBytes("ERR:NO_DIR\n"), "Road.m3u"));
+        Assert.Throws<IOException>(() =>
             AdbPhoneTransport.ParseSingleFileRead(Encoding.UTF8.GetBytes("EXISTS\n99\nabc"), "Road.m3u"));
+    }
+
+    [Fact]
+    public void ReadPlaylistSnapshotRejectsCaseCollidingNamesAndReservedDeviceNamesFailValidation()
+    {
+        byte[] content = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/Track.mp3\n");
+        byte[] duplicateFrame = BuildSnapshotFrame(
+            ("Road.m3u", content),
+            ("road.m3u", content));
+        Assert.Throws<IOException>(() =>
+            AdbPhoneTransport.ParsePlaylistSnapshot(duplicateFrame, "/storage/emulated/0/gmmp/playlists"));
+
+        var store = new InMemoryTransport();
+        var writer = new TransportPhonePlaylistWriter(store, Path.Combine(root, "reserved-backups"));
+        Assert.Throws<ArgumentException>(() => writer.Read("CON.2024.m3u"));
+        Assert.Throws<ArgumentException>(() => writer.Read("NUL .m3u"));
+        Assert.Throws<ArgumentException>(() => writer.Read(".m3u"));
     }
 
     [Fact]

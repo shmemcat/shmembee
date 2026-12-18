@@ -304,11 +304,23 @@ namespace Shmembee.Infrastructure.Settings
             string normalized = value!.Trim().Replace('\\', '/').TrimEnd('/');
             if (normalized.Length == 0
                 || normalized[0] != '/'
+                || normalized.IndexOf('\r') >= 0
+                || normalized.IndexOf('\n') >= 0
+                || normalized.IndexOf('\0') >= 0
                 || normalized.IndexOf("//", StringComparison.Ordinal) >= 0
                 || normalized.IndexOf("/../", StringComparison.Ordinal) >= 0
                 || normalized.EndsWith("/..", StringComparison.Ordinal))
             {
                 return defaultValue;
+            }
+
+            string[] segments = normalized.Substring(1).Split('/');
+            foreach (string segment in segments)
+            {
+                if (string.IsNullOrWhiteSpace(segment) || segment == "." || segment == "..")
+                {
+                    return defaultValue;
+                }
             }
 
             return normalized;
@@ -328,6 +340,9 @@ namespace Shmembee.Infrastructure.Settings
                 || folder == "."
                 || folder == ".."
                 || folder.IndexOf(':') >= 0
+                || folder.IndexOf('\r') >= 0
+                || folder.IndexOf('\n') >= 0
+                || folder.IndexOf('\0') >= 0
                 || folder.IndexOf("//", StringComparison.Ordinal) >= 0
                 || folder.StartsWith("./", StringComparison.Ordinal)
                 || folder.EndsWith("/.", StringComparison.Ordinal)
@@ -338,6 +353,15 @@ namespace Shmembee.Infrastructure.Settings
                 || Path.IsPathRooted(folder))
             {
                 return defaultValue;
+            }
+
+            string[] segments = folder.Split('/');
+            foreach (string segment in segments)
+            {
+                if (string.IsNullOrWhiteSpace(segment) || segment == "." || segment == "..")
+                {
+                    return defaultValue;
+                }
             }
 
             return folder;

@@ -57,7 +57,6 @@ namespace MusicBeePlugin
                 persisted.OrderSide,
                 ignoreCase: false,
                 out PlaylistSide orderSide)
-                && (Action != PlaylistLandingAction.Custom || IsConfirmed)
                 ? orderSide
                 : (PlaylistSide?)null;
             IsDeletion = persisted.IsDeletion;

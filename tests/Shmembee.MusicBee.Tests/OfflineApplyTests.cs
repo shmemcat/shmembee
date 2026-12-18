@@ -306,6 +306,22 @@ public sealed class OfflineApplyTests : IDisposable
         Assert.Null(phone.Read("Extra.m3u"));
         Assert.Equal(0, writes);
         Assert.NotEmpty(Directory.GetFiles(Path.Combine(root, "phone-backups"), "Extra.m3u", SearchOption.AllDirectories));
+
+        // Refreshing from the cached snapshot (e.g. after manual track matching) must not resurrect the deleted playlist.
+        var cachedRows = controller.RefreshPlaylistRows(reloadPhoneSnapshot: false);
+        Assert.DoesNotContain(cachedRows, row => row.PhoneName == "Extra");
+    }
+
+    [Fact]
+    public void CaseDifferingWindowsPlaylistUrlStillReconcilesAsBoth()
+    {
+        PlaylistSyncController controller = Controller("Road");
+        playlists["Road"] = [First.ToLowerInvariant()];
+        phone.Files.Clear();
+        phone.Files.Add(new PhonePlaylistContent("Road", "Road.m3u", Encoding.UTF8.GetBytes(PhoneFirst + "\n")));
+        var row = Assert.Single(controller.RefreshPlaylistRows());
+        var occurrence = Assert.Single(row.Diff!.Occurrences);
+        Assert.Equal(OccurrenceMembership.Both, occurrence.Membership);
     }
 
     [Fact]
@@ -370,6 +386,7 @@ public sealed class OfflineApplyTests : IDisposable
         Assert.Empty(playlistsRead[0].TrackUrls);
         var writer = new MusicBeePlaylistWriter(api);
         Assert.Throws<InvalidOperationException>(() => writer.Replace("AutoMix", [First]));
+        Assert.Throws<InvalidOperationException>(() => writer.Delete("AutoMix"));
         MusicLibraryTrack track = Assert.Single(tracksRead);
         Assert.Equal(225, track.DurationSeconds);
         Assert.Equal(1, track.DiscNumber);

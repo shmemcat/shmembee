@@ -122,10 +122,11 @@ namespace Shmembee.Application.Synchronization
                 string expectedPhone = PlaylistChecksum.Compute(
                     plan.Tracks.Select(track =>
                         TrackPathNormalizer.NormalizePhonePath(track.PhonePath)));
-                if (!string.Equals(
-                    verifiedMusicBee.Checksum,
-                    expectedMusicBee,
-                    StringComparison.Ordinal)
+                if (!verifiedMusicBee.Exists
+                    || !string.Equals(
+                        verifiedMusicBee.Checksum,
+                        expectedMusicBee,
+                        StringComparison.Ordinal)
                     || !verifiedPhone.Exists
                     || !string.Equals(
                         verifiedPhone.Checksum,
@@ -208,9 +209,10 @@ namespace Shmembee.Application.Synchronization
                     "The phone playlist changed before creation.");
             }
 
-            PlaylistBackup backup = generatedOutput.Backup(backingName, Guid.NewGuid());
+            PlaylistBackup? backup = null;
             try
             {
+                backup = generatedOutput.Backup(backingName, Guid.NewGuid());
                 generatedOutput.Replace(backingName, phonePaths, cancellationToken);
                 PlaylistState verified = generatedOutput.Read(backingName);
                 string expected = PlaylistChecksum.Compute(
@@ -231,6 +233,13 @@ namespace Shmembee.Application.Synchronization
             }
             catch (Exception exception)
             {
+                if (backup == null)
+                {
+                    return exception is OperationCanceledException
+                        ? SynchronizationLifecycleResult.Cancelled(exception.Message)
+                        : SynchronizationLifecycleResult.Failed(exception.Message);
+                }
+
                 return LifecycleFailure(exception, () => generatedOutput.Restore(backup));
             }
         }
@@ -294,9 +303,10 @@ namespace Shmembee.Application.Synchronization
                     "The phone playlist changed before deletion.");
             }
 
-            PlaylistBackup backup = generatedOutput.Backup(backingName, Guid.NewGuid());
+            PlaylistBackup? backup = null;
             try
             {
+                backup = generatedOutput.Backup(backingName, Guid.NewGuid());
                 generatedOutput.Delete(backingName, cancellationToken);
                 if (generatedOutput.Read(backingName).Exists)
                 {
@@ -313,6 +323,13 @@ namespace Shmembee.Application.Synchronization
             }
             catch (Exception exception)
             {
+                if (backup == null)
+                {
+                    return exception is OperationCanceledException
+                        ? SynchronizationLifecycleResult.Cancelled(exception.Message)
+                        : SynchronizationLifecycleResult.Failed(exception.Message);
+                }
+
                 return LifecycleFailure(exception, () => generatedOutput.Restore(backup));
             }
         }
@@ -360,6 +377,17 @@ namespace Shmembee.Application.Synchronization
                     exception,
                     () =>
                     {
+                        try
+                        {
+                            if (musicBee.Read(playlistUrl).Exists)
+                            {
+                                return;
+                            }
+                        }
+                        catch (InvalidOperationException)
+                        {
+                        }
+
                         string recreated = musicBee.Create(
                             playlistName,
                             current.Entries);
@@ -467,7 +495,17 @@ namespace Shmembee.Application.Synchronization
             {
                 try
                 {
-                    if (!musicBee.Replace(
+                    PlaylistState currentMusicBee = musicBee.Read(
+                        plan.MusicBeePlaylistUrl);
+                    if (currentMusicBee.Exists
+                        && string.Equals(
+                            currentMusicBee.Checksum,
+                            plan.ExpectedMusicBeeChecksum,
+                            StringComparison.Ordinal))
+                    {
+                        // MusicBee was never mutated (e.g. read-only Auto-Playlist rejection).
+                    }
+                    else if (!musicBee.Replace(
                         plan.MusicBeePlaylistUrl,
                         previousMusicBeeEntries))
                     {

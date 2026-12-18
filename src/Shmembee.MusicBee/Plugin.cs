@@ -69,13 +69,13 @@ namespace MusicBeePlugin
 
         public void Close(PluginCloseReason reason)
         {
-            if (shmembeeForm != null && !shmembeeForm.IsDisposed)
+            ShmembeeForm? form = shmembeeForm;
+            shmembeeForm = null;
+            if (form != null && !form.IsDisposed)
             {
-                shmembeeForm.Close();
-                shmembeeForm.Dispose();
+                form.CloseForHostShutdown();
             }
 
-            shmembeeForm = null;
             WriteLifecycleEvent("Close", reason.ToString());
         }
 

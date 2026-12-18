@@ -54,6 +54,7 @@ namespace MusicBeePlugin
         private CancellationTokenSource? operation;
         private bool updatingMembershipGrid;
         private bool busy;
+        private bool closingForHostShutdown;
 
         public ShmembeeForm(
             PlaylistSyncController controller,
@@ -96,6 +97,18 @@ namespace MusicBeePlugin
         public bool IsBusy => busy;
 
         public Task RefreshFromHostAsync() => RefreshAsync();
+
+        internal void CloseForHostShutdown()
+        {
+            closingForHostShutdown = true;
+            lifetime.Cancel();
+            operation?.Cancel();
+            if (!IsDisposed)
+            {
+                Close();
+                Dispose();
+            }
+        }
 
         protected override void OnHandleCreated(EventArgs e)
         {
@@ -532,6 +545,10 @@ namespace MusicBeePlugin
                 return;
             }
 
+            selectedPlaylistRow = null;
+            membershipGrid.Rows.Clear();
+            orderComparisonGrid.Rows.Clear();
+            ShowWorkspacePage(landingPage);
             var progress = new Progress<HarnessOperationProgress>(update =>
             {
                 if (!IsDisposed)
@@ -552,6 +569,12 @@ namespace MusicBeePlugin
                     UpdateDraftFreshness(requireConfirmation: true);
                     RenderPlaylistRows();
                     RefreshCompleted?.Invoke(this, EventArgs.Empty);
+                },
+                onFailureOrCancel: () =>
+                {
+                    playlistRows = controller.LoadedRows;
+                    UpdateDraftFreshness();
+                    RenderPlaylistRows();
                 });
         }
 
@@ -674,7 +697,13 @@ namespace MusicBeePlugin
             draft.Action = draft.Action == action && draft.IsConfirmed
                 ? PlaylistLandingAction.None
                 : action;
-            draft.IsConfirmed = draft.Action != PlaylistLandingAction.Custom;
+            draft.OrderSide = draft.Action == PlaylistLandingAction.TakeMusicBee
+                ? PlaylistSide.MusicBee
+                : draft.Action == PlaylistLandingAction.TakePhone
+                    ? PlaylistSide.Phone
+                    : (PlaylistSide?)null;
+            draft.IsConfirmed = draft.Action != PlaylistLandingAction.None
+                && draft.Action != PlaylistLandingAction.Custom;
             draft.IsDeletion = draft.Action != PlaylistLandingAction.None
                 && !row.IsPaired
                 && ((row.MusicBeePlaylistId != null
@@ -687,7 +716,13 @@ namespace MusicBeePlugin
 
         private void PlaylistGridCellDoubleClick(object? sender, DataGridViewCellEventArgs e)
         {
-            if (e.RowIndex < 0)
+            if (e.RowIndex < 0 || e.ColumnIndex < 0)
+            {
+                return;
+            }
+
+            string columnName = playlistGrid.Columns[e.ColumnIndex].Name;
+            if (columnName == "TakeMusicBee" || columnName == "TakePhone")
             {
                 return;
             }
@@ -773,7 +808,16 @@ namespace MusicBeePlugin
 
         private void SaveReviewDrafts()
         {
-            reviewDraftStore?.Save(reviewDrafts.Values.Select(item => item.ToPersisted()));
+            try
+            {
+                reviewDraftStore?.Save(reviewDrafts.Values.Select(item => item.ToPersisted()));
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
         }
 
         private void RenderMembershipRows()
@@ -781,6 +825,7 @@ namespace MusicBeePlugin
             HarnessPlaylistRow? row = selectedPlaylistRow;
             if (row?.Diff == null)
             {
+                membershipGrid.Rows.Clear();
                 return;
             }
 
@@ -791,14 +836,14 @@ namespace MusicBeePlugin
                 membershipGrid.Rows.Clear();
                 foreach (PlaylistOccurrence occurrence in row.Diff.Occurrences)
                 {
+                    OccurrenceChoice choice = draft.ChoiceFor(occurrence);
                     if (!showMatchingTracks.Checked
                         && occurrence.Membership == OccurrenceMembership.Both
-                        && !occurrence.HasPhonePathDifference)
+                        && !occurrence.HasPhonePathDifference
+                        && !occurrence.IsChoiceBlocked(choice, out _))
                     {
                         continue;
                     }
-
-                    OccurrenceChoice choice = draft.ChoiceFor(occurrence);
                     string marker = occurrence.HasPhonePathDifference
                         ? "Path →"
                         : occurrence.Change == PlaylistOccurrenceChange.Unchanged
@@ -889,7 +934,9 @@ namespace MusicBeePlugin
                 {
                     token.ThrowIfCancellationRequested();
                     controller.MatchTracksManually(rowId, musicBee.Key, phone.Key);
-                    return controller.RefreshPlaylistRows(reloadPhoneSnapshot: false);
+                    return controller.RefreshPlaylistRows(
+                        reloadPhoneSnapshot: false,
+                        cancellationToken: token);
                 }, token),
                 result =>
                 {
@@ -912,9 +959,16 @@ namespace MusicBeePlugin
                     SaveReviewDrafts();
                     RenderPlaylistRows();
                     selectedPlaylistRow = result.FirstOrDefault(row => row.RowId == rowId);
-                    showMatchingTracks.Checked = true;
-                    RenderMembershipRows();
-                    ShowWorkspacePage(membershipPage);
+                    if (showMatchingTracks.Checked)
+                    {
+                        RenderMembershipRows();
+                    }
+                    else
+                    {
+                        showMatchingTracks.Checked = true;
+                    }
+
+                    ShowWorkspacePage(selectedPlaylistRow?.Diff != null ? membershipPage : landingPage);
                 },
                 completeWhenCancelled: true);
         }
@@ -1189,20 +1243,6 @@ namespace MusicBeePlugin
                     CancellationToken.None),
                 result =>
                 {
-                    MessageBox.Show(
-                        this,
-                        result.Summary,
-                        result.WasCancelled
-                            ? "Playlist changes cancelled"
-                            : result.FailedCount == 0 && result.NotStartedCount == 0
-                                ? "Playlist changes complete"
-                                : "Playlist changes need attention",
-                        MessageBoxButtons.OK,
-                        result.WasCancelled
-                            ? MessageBoxIcon.Information
-                            : result.FailedCount == 0 && result.NotStartedCount == 0
-                                ? MessageBoxIcon.Information
-                                : MessageBoxIcon.Warning);
                     foreach (string rowId in result.SucceededRowIds)
                     {
                         reviewDrafts.Remove(rowId);
@@ -1213,6 +1253,21 @@ namespace MusicBeePlugin
                     UpdateDraftFreshness();
                     RenderPlaylistRows();
                     ApplyCompleted?.Invoke(this, EventArgs.Empty);
+                    bool needsAttention = result.FailedCount > 0 || result.NotStartedCount > 0;
+                    MessageBox.Show(
+                        this,
+                        result.Summary,
+                        result.FailedCount > 0
+                            ? "Playlist changes need attention"
+                            : result.WasCancelled
+                                ? "Playlist changes cancelled"
+                                : needsAttention
+                                    ? "Playlist changes need attention"
+                                    : "Playlist changes complete",
+                        MessageBoxButtons.OK,
+                        result.FailedCount > 0 || (!result.WasCancelled && needsAttention)
+                            ? MessageBoxIcon.Warning
+                            : MessageBoxIcon.Information);
                 },
                 completeWhenCancelled: true);
         }
@@ -1256,7 +1311,8 @@ namespace MusicBeePlugin
             string activity,
             Func<CancellationToken, Task<T>> work,
             Action<T> completed,
-            bool completeWhenCancelled = false)
+            bool completeWhenCancelled = false,
+            Action? onFailureOrCancel = null)
         {
             operation?.Dispose();
             operation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
@@ -1270,12 +1326,17 @@ namespace MusicBeePlugin
                 {
                     completed(result);
                 }
+                else if (!IsDisposed)
+                {
+                    onFailureOrCancel?.Invoke();
+                }
             }
             catch (OperationCanceledException)
             {
                 wasCancelled = true;
                 if (!IsDisposed)
                 {
+                    onFailureOrCancel?.Invoke();
                     activityLabel.Text = "Operation cancelled";
                 }
             }
@@ -1283,6 +1344,7 @@ namespace MusicBeePlugin
             {
                 if (!IsDisposed)
                 {
+                    onFailureOrCancel?.Invoke();
                     MessageBox.Show(
                         this,
                         exception.Message,
@@ -1306,8 +1368,18 @@ namespace MusicBeePlugin
             busy = value;
             activityLabel.Text = activity;
             refreshButton.Enabled = !value;
+            playlistSearch.Enabled = !value && landingPage.Visible;
             playlistGrid.Enabled = !value;
             membershipGrid.Enabled = !value;
+            detailBackButton.Enabled = !value;
+            orderBackButton.Enabled = !value;
+            showMatchingTracks.Enabled = !value;
+            selectAllMusicBeeTracks.Enabled = !value;
+            selectExistingMusicBeeTracks.Enabled = !value;
+            selectAllPhoneTracks.Enabled = !value;
+            selectExistingPhoneTracks.Enabled = !value;
+            musicBeeOrder.Enabled = !value;
+            phoneOrder.Enabled = !value;
             UpdateManualMatchButton();
             continueButton.Enabled = !value;
             confirmDraftButton.Enabled = !value;
@@ -1328,7 +1400,7 @@ namespace MusicBeePlugin
 
         private void OnFormClosing(object? sender, FormClosingEventArgs e)
         {
-            if (busy && e.CloseReason == CloseReason.UserClosing)
+            if (busy && !closingForHostShutdown && e.CloseReason == CloseReason.UserClosing)
             {
                 DialogResult answer = MessageBox.Show(
                     this,

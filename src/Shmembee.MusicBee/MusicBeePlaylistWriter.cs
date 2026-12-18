@@ -82,8 +82,18 @@ namespace MusicBeePlugin
             return playlistUrl;
         }
 
-        public bool Delete(string playlistUrl) =>
-            api.Playlist_DeletePlaylist != null
-            && api.Playlist_DeletePlaylist(playlistUrl);
+        public bool Delete(string playlistUrl)
+        {
+            if (api.Playlist_GetType != null
+                && api.Playlist_GetType(playlistUrl) == Plugin.PlaylistFormat.Auto)
+            {
+                throw new InvalidOperationException(
+                    "MusicBee Auto-Playlists cannot be deleted by Shmembee to protect your smart playlist rules. "
+                        + "Delete it directly in MusicBee if intended.");
+            }
+
+            return api.Playlist_DeletePlaylist != null
+                && api.Playlist_DeletePlaylist(playlistUrl);
+        }
     }
 }

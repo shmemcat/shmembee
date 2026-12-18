@@ -143,14 +143,21 @@ namespace Shmembee.Infrastructure.Playlists
 
             if (value.Length > MaximumBaseFileNameLength)
             {
-                value = value.Substring(0, MaximumBaseFileNameLength).TrimEnd(' ', '.');
+                int length = MaximumBaseFileNameLength;
+                if (char.IsHighSurrogate(value[length - 1]))
+                {
+                    length--;
+                }
+
+                value = value.Substring(0, length).TrimEnd(' ', '.');
                 if (value.Length == 0)
                 {
                     value = "Unnamed Playlist";
                 }
             }
 
-            if (ReservedDeviceNames.Contains(value))
+            string deviceStem = value.Split('.')[0].TrimEnd(' ');
+            if (ReservedDeviceNames.Contains(deviceStem))
             {
                 value = "_" + value;
             }

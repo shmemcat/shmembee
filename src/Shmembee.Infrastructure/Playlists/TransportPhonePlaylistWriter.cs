@@ -17,6 +17,14 @@ namespace Shmembee.Infrastructure.Playlists
     public sealed class TransportPhonePlaylistWriter : IPhonePlaylistWriter
     {
         private static readonly char[] DirectorySeparators = { '/', '\\' };
+        private static readonly HashSet<string> ReservedDeviceNames = new HashSet<string>(
+            new[]
+            {
+                "CON", "PRN", "AUX", "NUL",
+                "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+            },
+            StringComparer.OrdinalIgnoreCase);
         private readonly IPlaylistFileTransport transport;
         private readonly string backupDirectory;
         private readonly DeterministicM3uWriter writer;
@@ -169,11 +177,15 @@ namespace Shmembee.Infrastructure.Playlists
             }
 
             string extension = Path.GetExtension(backingName);
-            if (!string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
-                && !string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase))
+            string baseName = Path.GetFileNameWithoutExtension(backingName);
+            string deviceStem = backingName.Split('.')[0].TrimEnd(' ');
+            if (string.IsNullOrWhiteSpace(baseName)
+                || ReservedDeviceNames.Contains(deviceStem)
+                || (!string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase)))
             {
                 throw new ArgumentException(
-                    "The backing name must end with .m3u or .m3u8.",
+                    "The backing name must be a valid .m3u or .m3u8 filename.",
                     nameof(backingName));
             }
         }

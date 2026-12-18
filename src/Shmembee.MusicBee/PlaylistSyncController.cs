@@ -344,6 +344,16 @@ namespace MusicBeePlugin
                 }
             }
 
+            var canonicalLibraryIds = new Dictionary<string, string>(
+                StringComparer.OrdinalIgnoreCase);
+            foreach (LibraryTrack track in library)
+            {
+                if (!canonicalLibraryIds.ContainsKey(track.Url))
+                {
+                    canonicalLibraryIds[track.Url] = track.Id;
+                }
+            }
+
             var rows = new List<HarnessPlaylistRow>(catalogRows.Count);
             for (int index = 0; index < catalogRows.Count; index++)
             {
@@ -353,7 +363,8 @@ namespace MusicBeePlugin
                     resolverIndex,
                     mediaPaths,
                     phoneStates,
-                    observedMediaPaths));
+                    observedMediaPaths,
+                    canonicalLibraryIds));
                 ReportProgress(
                     progress,
                     65 + ((index + 1) * 35 / Math.Max(1, catalogRows.Count)),
@@ -386,12 +397,15 @@ namespace MusicBeePlugin
             var currentRows = loadedRows.ToDictionary(row => row.RowId, StringComparer.Ordinal);
             var selectedRows = new HashSet<string>(StringComparer.Ordinal);
             var outputNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var musicBeeImportNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (PlaylistReviewDraft draft in drafts)
             {
-                if (!draft.IsConfirmed
+                if (draft.Action == PlaylistLandingAction.None
+                    || !draft.IsConfirmed
                     || draft.IsStale
                     || !currentRows.TryGetValue(draft.RowId, out HarnessPlaylistRow? row)
                     || row.Diff == null
+                    || (!row.IsPaired && draft.Action == PlaylistLandingAction.Custom)
                     || row.MusicBeeChecksum != draft.MusicBeeChecksum
                     || row.PhoneChecksum != draft.PhoneChecksum)
                 {
@@ -399,11 +413,16 @@ namespace MusicBeePlugin
                     continue;
                 }
 
+                bool importsToMusicBee = !row.IsPaired
+                    && row.MusicBeePlaylistId == null
+                    && draft.Action == PlaylistLandingAction.TakePhone;
                 if (!selectedRows.Add(draft.RowId)
                     || (NeedsPhoneChange(row, draft)
-                        && !outputNames.Add(row.PhoneBackingName!)))
+                        && !outputNames.Add(row.PhoneBackingName!))
+                    || (importsToMusicBee
+                        && !musicBeeImportNames.Add(row.PhoneName ?? row.DisplayName)))
                 {
-                    errors.Add(row.DisplayName + ": Duplicate playlist or phone filename in this batch.");
+                    errors.Add(row.DisplayName + ": Duplicate playlist or target filename in this batch.");
                 }
             }
 
@@ -472,6 +491,8 @@ namespace MusicBeePlugin
             }
 
             bool syncedAnyPhoneChange = false;
+            var snapshotWriter = new DeterministicM3uWriter(
+                pathPrefix: settings.AndroidStorageRoot.TrimEnd('/') + "/");
             foreach (PlaylistReviewDraft draft in drafts)
             {
                 if (cancellationToken.IsCancellationRequested)
@@ -482,6 +503,7 @@ namespace MusicBeePlugin
 
                 HarnessPlaylistRow row = currentRows[draft.RowId];
                 var playlistElapsed = Stopwatch.StartNew();
+                bool startedRow = false;
                 ReportProgress(
                     stageProgress,
                     10 + (attempted * 85 / Math.Max(1, drafts.Count)),
@@ -489,6 +511,7 @@ namespace MusicBeePlugin
                 AppendSyncLog(logPath, "Playlist", "Starting " + row.DisplayName);
                 try
                 {
+                    startedRow = true;
                     SynchronizationApplyStatus status;
                     string details;
                     PlaylistState? musicBeeResult;
@@ -563,6 +586,15 @@ namespace MusicBeePlugin
                     if (touchedPhone)
                     {
                         syncedAnyPhoneChange = true;
+                        if (row.PhoneBackingName != null)
+                        {
+                            phoneReadSnapshot.UpdatePlaylist(
+                                row.PhoneBackingName,
+                                phoneDeleted
+                                    ? null
+                                    : snapshotWriter.Write(
+                                        phoneResult?.Entries ?? Array.Empty<string>()));
+                        }
                     }
 
                     succeeded.Add(row.RowId);
@@ -598,6 +630,7 @@ namespace MusicBeePlugin
                 }
                 catch (OperationCanceledException)
                 {
+                    startedRow = false;
                     cancelled = true;
                     break;
                 }
@@ -613,7 +646,11 @@ namespace MusicBeePlugin
                 }
                 finally
                 {
-                    attempted++;
+                    if (startedRow)
+                    {
+                        attempted++;
+                    }
+
                     progress?.Report(attempted * 100 / Math.Max(1, drafts.Count));
                 }
             }
@@ -748,6 +785,17 @@ namespace MusicBeePlugin
                         cancellationToken);
                 }
 
+                PlaylistState currentMusicBee = musicBeeWriter.Read(row.MusicBeePlaylistId);
+                if (!currentMusicBee.Exists
+                    || !string.Equals(
+                        currentMusicBee.Checksum,
+                        draft.MusicBeeChecksum,
+                        StringComparison.Ordinal))
+                {
+                    return SynchronizationLifecycleResult.Stale(
+                        "The MusicBee playlist changed after review. Refresh before syncing.");
+                }
+
                 IReadOnlyList<PlaylistOccurrence> ordered =
                     OrderOccurrences(row.Diff!, PlaylistSide.MusicBee);
                 List<PlaylistSideEntry> available = ordered
@@ -830,13 +878,11 @@ namespace MusicBeePlugin
             TrackResolverIndex resolverIndex,
             IReadOnlyDictionary<string, string> mediaPaths,
             IDictionary<string, PlaylistState> phoneStates,
-            ISet<string> observedMediaPaths)
+            ISet<string> observedMediaPaths,
+            IReadOnlyDictionary<string, string> canonicalLibraryIds)
         {
             MusicPlaylist? musicBee = catalog.MusicBeePlaylist;
             PhonePlaylistFile? phone = catalog.PhonePlaylist;
-            string? generatedBackingName = musicBee == null
-                ? null
-                : PlaylistCatalogService.CreatePhoneBackingName(musicBee.Name);
             try
             {
                 if (catalog.Status == PlaylistPairingStatus.Paired
@@ -872,7 +918,8 @@ namespace MusicBeePlugin
                             musicBeeState.Entries,
                             phoneTracks,
                             baseline,
-                            mediaPaths);
+                            mediaPaths,
+                            canonicalLibraryIds);
                     PlaylistDiff diff = PlaylistDiffEngine.Compare(
                         musicBeeTracks.Select(ToMusicBeeDiffEntry),
                         phoneTracks.Select(ToPhoneDiffEntry),
@@ -889,6 +936,8 @@ namespace MusicBeePlugin
 
                 if (catalog.Status == PlaylistPairingStatus.MusicBeeOnly && musicBee != null)
                 {
+                    string generatedBackingName =
+                        PlaylistCatalogService.CreatePhoneBackingName(musicBee.Name);
                     PlaylistState musicBeeState = StateFromPlaylist(musicBee);
                     var phoneState = new PlaylistState(
                         exists: false,
@@ -899,7 +948,8 @@ namespace MusicBeePlugin
                             musicBeeState.Entries,
                             Array.Empty<ResolvedHarnessTrack>(),
                             baselineStore.Load(catalog.RowId),
-                            mediaPaths);
+                            mediaPaths,
+                            canonicalLibraryIds);
                     PlaylistDiff diff = PlaylistDiffEngine.Compare(
                         tracks.Select(ToMusicBeeDiffEntry),
                         Array.Empty<PlaylistSideEntry>());
@@ -1023,6 +1073,14 @@ namespace MusicBeePlugin
             bool deletedMusicBee = false,
             bool deletedPhone = false)
         {
+            HarnessPlaylistVisualState visualState = status.StartsWith(
+                "ATTENTION",
+                StringComparison.Ordinal)
+                ? HarnessPlaylistVisualState.Attention
+                : HarnessPlaylistVisualState.Unchanged;
+            string? updatedPhoneName = deletedPhone || deletedMusicBee
+                ? null
+                : row.PhoneName ?? row.MusicBeeName;
             loadedRows = loadedRows.Select(item => item.RowId != row.RowId ? item :
                 new HarnessPlaylistRow(
                     row.RowId,
@@ -1032,9 +1090,7 @@ namespace MusicBeePlugin
                         : createdMusicBeeUrl != null
                             ? row.PhoneName
                             : row.MusicBeeName,
-                    deletedPhone
-                        ? null
-                        : row.PhoneName ?? row.MusicBeeName,
+                    updatedPhoneName,
                     deletedMusicBee
                         ? PlaylistChecksum.Compute(Array.Empty<string>())
                         : musicBeeState?.Checksum ?? row.MusicBeeChecksum,
@@ -1042,7 +1098,7 @@ namespace MusicBeePlugin
                         ? PlaylistChecksum.Compute(Array.Empty<string>())
                         : phoneState?.Checksum ?? row.PhoneChecksum,
                     status,
-                    HarnessPlaylistVisualState.Unchanged,
+                    visualState,
                     null,
                     row.PairContext,
                     deletedMusicBee ? null : createdMusicBeeUrl ?? row.MusicBeePlaylistId,
@@ -1236,7 +1292,8 @@ namespace MusicBeePlugin
                 throw new OperationCanceledException(
                     "Shmembee window closed before MusicBee could be accessed safely.");
             }
-            catch (InvalidOperationException) when (dispatcher.IsDisposed)
+            catch (InvalidOperationException) when (
+                dispatcher.IsDisposed || dispatcher.Disposing || !dispatcher.IsHandleCreated)
             {
                 throw new OperationCanceledException(
                     "Shmembee window closed before MusicBee could be accessed safely.");

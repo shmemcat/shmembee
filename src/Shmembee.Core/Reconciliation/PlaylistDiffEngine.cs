@@ -189,11 +189,11 @@ namespace Shmembee.Core.Reconciliation
                     return choice;
                 }
 
-                if (Membership == OccurrenceMembership.Both
-                    && choice == OccurrenceChoice.MusicBee
-                    && !IsChoiceBlocked(OccurrenceChoice.Phone, out _))
+                if (Membership == OccurrenceMembership.Both)
                 {
-                    return OccurrenceChoice.Phone;
+                    return !IsChoiceBlocked(OccurrenceChoice.Phone, out _)
+                        ? OccurrenceChoice.Phone
+                        : OccurrenceChoice.MusicBee;
                 }
 
                 return OccurrenceChoice.Exclude;

@@ -104,8 +104,9 @@ namespace MusicBeePlugin
             if (baseline != null)
             {
                 foreach (KeyValuePair<string, string> item in baseline.Tracks
-                    .GroupBy(track => TrackPathNormalizer.NormalizePhonePath(
-                        track.PhonePath))
+                    .GroupBy(
+                        track => TrackPathNormalizer.NormalizePhonePath(track.PhonePath),
+                        StringComparer.OrdinalIgnoreCase)
                     .Where(group => group
                         .Select(track => track.MusicBeeUrl)
                         .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -263,31 +264,35 @@ namespace MusicBeePlugin
             IReadOnlyList<string> musicBeeUrls,
             IReadOnlyList<ResolvedHarnessTrack> phoneTracks,
             AcceptedBaseline? baseline,
-            IReadOnlyDictionary<string, string>? mediaPaths = null)
+            IReadOnlyDictionary<string, string>? mediaPaths = null,
+            IReadOnlyDictionary<string, string>? canonicalTrackIds = null)
         {
             var available = new Dictionary<string, Queue<string>>(
                 StringComparer.OrdinalIgnoreCase);
-            if (mediaPaths == null)
+            IEnumerable<ResolvedHarnessTrack> fallbackSources = phoneTracks
+                .Where(track => track.IsResolved
+                    && track.PhonePathIsCurrent
+                    && !string.IsNullOrWhiteSpace(track.PhonePath));
+            if (mediaPaths == null && baseline != null)
             {
-                foreach (ResolvedHarnessTrack track in phoneTracks
-                    .Where(track => track.IsResolved)
-                    .Concat(
-                        baseline?.Tracks.Select(track => new ResolvedHarnessTrack(
-                            track.TrackId,
-                            track.MusicBeeUrl,
-                            track.PhonePath))
-                        ?? Enumerable.Empty<ResolvedHarnessTrack>()))
-                {
-                    if (!available.TryGetValue(
+                fallbackSources = fallbackSources.Concat(
+                    baseline.Tracks.Select(track => new ResolvedHarnessTrack(
+                        track.TrackId,
                         track.MusicBeeUrl,
-                        out Queue<string>? paths))
-                    {
-                        paths = new Queue<string>();
-                        available.Add(track.MusicBeeUrl, paths);
-                    }
+                        track.PhonePath)));
+            }
 
-                    paths.Enqueue(track.PhonePath);
+            foreach (ResolvedHarnessTrack track in fallbackSources)
+            {
+                if (!available.TryGetValue(
+                    track.MusicBeeUrl,
+                    out Queue<string>? paths))
+                {
+                    paths = new Queue<string>();
+                    available.Add(track.MusicBeeUrl, paths);
                 }
+
+                paths.Enqueue(track.PhonePath);
             }
 
             var result = new List<ResolvedHarnessTrack>(musicBeeUrls.Count);
@@ -298,6 +303,7 @@ namespace MusicBeePlugin
                 string phonePath = reusableMediaPaths.TryGetValue(
                         musicBeeUrl,
                         out string? mediaPath)
+                    && !string.IsNullOrWhiteSpace(mediaPath)
                     ? mediaPath
                     : available.TryGetValue(
                         musicBeeUrl,
@@ -305,8 +311,12 @@ namespace MusicBeePlugin
                         && paths.Count > 0
                         ? paths.Dequeue()
                         : string.Empty;
+                string trackId = canonicalTrackIds != null
+                    && canonicalTrackIds.TryGetValue(musicBeeUrl, out string? canonicalId)
+                    ? canonicalId
+                    : musicBeeUrl;
                 result.Add(new ResolvedHarnessTrack(
-                    musicBeeUrl,
+                    trackId,
                     musicBeeUrl,
                     phonePath));
             }
@@ -412,10 +422,11 @@ namespace MusicBeePlugin
                 .Split(SlashSeparator, StringSplitOptions.RemoveEmptyEntries);
             int rootIndex = FindSegmentSequence(segments, rootSegments);
             int contentIndex = rootIndex < 0 ? -1 : rootIndex + rootSegments.Length;
-            string? artist = contentIndex >= 0 && contentIndex < segments.Length
+            int directorySegmentCount = Math.Max(0, segments.Length - 1);
+            string? artist = contentIndex >= 0 && contentIndex < directorySegmentCount
                 ? segments[contentIndex]
                 : null;
-            string? album = contentIndex >= 0 && contentIndex + 1 < segments.Length
+            string? album = contentIndex >= 0 && contentIndex + 1 < directorySegmentCount
                 ? segments[contentIndex + 1]
                 : null;
             string fileName = segments.Length == 0
