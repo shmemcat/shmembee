@@ -15,6 +15,12 @@ namespace MusicBeePlugin
             this.api = api;
         }
 
+        public bool IsAutoPlaylist(string playlistUrl) =>
+            !string.IsNullOrWhiteSpace(playlistUrl)
+            && ((api.Playlist_GetType != null
+                    && api.Playlist_GetType(playlistUrl) == Plugin.PlaylistFormat.Auto)
+                || playlistUrl.EndsWith(".xautopf", StringComparison.OrdinalIgnoreCase));
+
         public PlaylistState Read(string playlistUrl)
         {
             string[] files;

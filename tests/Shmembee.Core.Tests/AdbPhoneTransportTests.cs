@@ -226,9 +226,11 @@ public sealed class AdbPhoneTransportTests : IDisposable
         Assert.False(File.Exists(localTempPath));
         Assert.NotNull(remoteTempPath);
         Assert.StartsWith("/storage/emulated/0/gmmp/playlists/.shmembee-", remoteTempPath!, StringComparison.Ordinal);
-        string moveCommand = calls.Last()[^1];
-        Assert.Contains("mv -f -- ", moveCommand, StringComparison.Ordinal);
-        Assert.Contains("base64 -d", moveCommand, StringComparison.Ordinal);
+        Assert.Contains(calls, call =>
+            call[^1].Contains("mv -f -- ", StringComparison.Ordinal)
+            && call[^1].Contains("base64 -d", StringComparison.Ordinal));
+        Assert.Contains(calls, call =>
+            call[^1].Contains("content call --uri content://media --method scan_file --arg ", StringComparison.Ordinal));
 
         // Failure during mv must clean up remote temp file.
         bool cleanedRemoteTemp = false;

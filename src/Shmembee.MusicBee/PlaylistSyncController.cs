@@ -131,6 +131,7 @@ namespace MusicBeePlugin
     internal sealed class PlaylistSyncController
     {
         private readonly MusicBeeLibraryReader libraryReader;
+        private readonly MusicBeePlaylistWriter directMusicBeeWriter;
         private readonly DispatchedMusicBeePlaylistWriter musicBeeWriter;
         private readonly PhonePlaylistStateReader phoneReader;
         private readonly IPhonePlaylistWriter phoneWriter;
@@ -162,7 +163,7 @@ namespace MusicBeePlugin
             manualMatchStore = new ManualTrackMatchStore(
                 Path.Combine(storagePath, "manual-track-matches.json"));
             manualMatches = manualMatchStore.Load();
-            var directMusicBeeWriter = new MusicBeePlaylistWriter(api);
+            directMusicBeeWriter = new MusicBeePlaylistWriter(api);
             musicBeeWriter = new DispatchedMusicBeePlaylistWriter(
                 directMusicBeeWriter,
                 InvokeOnMusicBeeThread,
@@ -519,7 +520,12 @@ namespace MusicBeePlugin
                     string? createdMusicBeeUrl = null;
                     if (row.IsPaired)
                     {
-                        PlaylistDetailDiff detail = LoadPlaylistDetail(row.PairContext!);
+                        bool isAutoTakeMusicBee = draft.Action == PlaylistLandingAction.TakeMusicBee
+                            && InvokeOnMusicBeeThread(() =>
+                                directMusicBeeWriter.IsAutoPlaylist(row.PairContext!.MusicBeePlaylistId));
+                        PlaylistDetailDiff detail = LoadPlaylistDetail(
+                            row.PairContext!,
+                            isAutoTakeMusicBee);
                         var reviewed = new ReviewedPlaylistDraft(
                             row.PairContext!.Pair,
                             draft.MusicBeeChecksum,
@@ -534,6 +540,7 @@ namespace MusicBeePlugin
                         SynchronizationApplyResult result = ApplyReviewedResult(
                             detail,
                             reviewed,
+                            isAutoTakeMusicBee,
                             cancellationToken);
                         status = result.Status;
                         details = result.Details;
@@ -701,26 +708,47 @@ namespace MusicBeePlugin
                 notStarted);
         }
 
-        private PlaylistDetailDiff LoadPlaylistDetail(PlaylistPairContext context)
+        private PlaylistDetailDiff LoadPlaylistDetail(
+            PlaylistPairContext context,
+            bool useReviewedMusicBeeSnapshot = false)
         {
             HarnessPlaylistRow row = loadedRows.SingleOrDefault(item =>
                 item.RowId == context.PairId && item.Diff != null)
                 ?? throw new InvalidOperationException(
                     "Load or refresh this playlist before reviewing it.");
+            PlaylistState musicBeeState;
+            if (useReviewedMusicBeeSnapshot)
+            {
+                List<string> reviewedUrls = OrderOccurrences(row.Diff!, PlaylistSide.MusicBee)
+                    .Select(item => item.MusicBeeEntry?.MusicBeeValue ?? item.MusicBeeEntry?.SourceValue ?? string.Empty)
+                    .Where(url => !string.IsNullOrWhiteSpace(url))
+                    .ToList();
+                musicBeeState = new PlaylistState(
+                    exists: true,
+                    row.MusicBeeChecksum,
+                    reviewedUrls);
+            }
+            else
+            {
+                musicBeeState = musicBeeWriter.Read(context.MusicBeePlaylistId);
+            }
+
             return new PlaylistDetailDiff(
                 context,
                 row.DisplayName,
-                musicBeeWriter.Read(context.MusicBeePlaylistId),
+                musicBeeState,
                 phoneReader.Read(context.PhoneBackingName),
                 row.Diff!);
         }
 
         private ReviewedPlanResult FinalizeReviewedResult(
             PlaylistDetailDiff detail,
-            ReviewedPlaylistDraft draft)
+            ReviewedPlaylistDraft draft,
+            bool useReviewedMusicBeeSnapshot)
         {
-            PlaylistState currentMusicBee = musicBeeWriter.Read(
-                detail.Context.MusicBeePlaylistId);
+            PlaylistState currentMusicBee = useReviewedMusicBeeSnapshot
+                ? detail.MusicBeeState
+                : musicBeeWriter.Read(detail.Context.MusicBeePlaylistId);
             PlaylistState currentPhone = phoneWriter.Read(
                 detail.Context.PhoneBackingName);
             return ReviewedPlaylistPlanningService.Finalize(
@@ -734,9 +762,13 @@ namespace MusicBeePlugin
         private SynchronizationApplyResult ApplyReviewedResult(
             PlaylistDetailDiff detail,
             ReviewedPlaylistDraft draft,
+            bool isAutoTakeMusicBee,
             CancellationToken cancellationToken)
         {
-            ReviewedPlanResult finalized = FinalizeReviewedResult(detail, draft);
+            ReviewedPlanResult finalized = FinalizeReviewedResult(
+                detail,
+                draft,
+                isAutoTakeMusicBee);
             if (!finalized.IsReady || finalized.Plan == null)
             {
                 return SynchronizationApplyResult.Failed(
@@ -766,7 +798,13 @@ namespace MusicBeePlugin
                         musicBeeUrl,
                         musicBeeUrl,
                         phonePath)));
-            return Coordinator().Apply(plan, cancellationToken);
+            IMusicBeePlaylistWriter effectiveMusicBee = isAutoTakeMusicBee
+                ? (IMusicBeePlaylistWriter)new ReadOnlySnapshotMusicBeeWriter(detail.MusicBeeState)
+                : musicBeeWriter;
+            return new SynchronizationCoordinator(
+                effectiveMusicBee,
+                phoneWriter,
+                history).Apply(plan, cancellationToken);
         }
 
         private SynchronizationLifecycleResult ApplyOneSided(
@@ -785,12 +823,15 @@ namespace MusicBeePlugin
                         cancellationToken);
                 }
 
+                bool isAutoPlaylist = InvokeOnMusicBeeThread(() =>
+                    directMusicBeeWriter.IsAutoPlaylist(row.MusicBeePlaylistId));
                 PlaylistState currentMusicBee = musicBeeWriter.Read(row.MusicBeePlaylistId);
                 if (!currentMusicBee.Exists
-                    || !string.Equals(
-                        currentMusicBee.Checksum,
-                        draft.MusicBeeChecksum,
-                        StringComparison.Ordinal))
+                    || (!isAutoPlaylist
+                        && !string.Equals(
+                            currentMusicBee.Checksum,
+                            draft.MusicBeeChecksum,
+                            StringComparison.Ordinal)))
                 {
                     return SynchronizationLifecycleResult.Stale(
                         "The MusicBee playlist changed after review. Refresh before syncing.");
@@ -1335,6 +1376,30 @@ namespace MusicBeePlugin
 
             public bool Delete(string playlistUrl) =>
                 invokeWrite(() => inner.Delete(playlistUrl));
+        }
+
+        private sealed class ReadOnlySnapshotMusicBeeWriter : IMusicBeePlaylistWriter
+        {
+            private readonly PlaylistState snapshot;
+
+            public ReadOnlySnapshotMusicBeeWriter(PlaylistState snapshot)
+            {
+                this.snapshot = snapshot;
+            }
+
+            public PlaylistState Read(string playlistUrl) => snapshot;
+
+            public bool Replace(string playlistUrl, IReadOnlyList<string> canonicalUrls) =>
+                throw new InvalidOperationException(
+                    "MusicBee Auto-Playlists are read-only and cannot be overwritten.");
+
+            public string Create(string playlistName, IReadOnlyList<string> canonicalUrls) =>
+                throw new InvalidOperationException(
+                    "MusicBee Auto-Playlists are read-only.");
+
+            public bool Delete(string playlistUrl) =>
+                throw new InvalidOperationException(
+                    "MusicBee Auto-Playlists cannot be deleted.");
         }
 
         private sealed class SnapshotMusicLibraryReader : IMusicLibraryReader

@@ -313,6 +313,26 @@ public sealed class OfflineApplyTests : IDisposable
     }
 
     [Fact]
+    public void AutoPlaylistPushesToPhoneEvenWhenLiveEvaluationOrderShiftsBeforeApply()
+    {
+        PlaylistSyncController controller = Controller();
+        const string autoUrl = @"D:\MusicBee\Playlists\Top 25 Most Played.xautopf";
+        playlists[autoUrl] = [First, Second];
+        var row = Assert.Single(controller.RefreshPlaylistRows());
+
+        // Simulate MusicBee live-updating the Auto-Playlist tie-breaker order between Refresh and Apply.
+        playlists[autoUrl] = [Second, First];
+
+        var result = controller.ApplyAll([Draft(row, PlaylistLandingAction.TakeMusicBee)], default);
+        Assert.Equal(1, result.SucceededCount);
+        Assert.Equal(0, result.FailedCount);
+        byte[]? created = phone.Read(row.PhoneBackingName!);
+        Assert.NotNull(created);
+        Assert.Contains(PhoneFirst, Encoding.UTF8.GetString(created!), StringComparison.Ordinal);
+        Assert.Equal(0, writes);
+    }
+
+    [Fact]
     public void CaseDifferingWindowsPlaylistUrlStillReconcilesAsBoth()
     {
         PlaylistSyncController controller = Controller("Road");

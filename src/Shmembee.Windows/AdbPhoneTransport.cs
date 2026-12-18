@@ -370,6 +370,7 @@ namespace Shmembee.Windows
                     "promote '" + backingName + "'",
                     cancellationToken);
                 attemptedPush = false;
+                TryNotifyMediaScanner(serial, remoteTargetPath);
             }
             catch
             {
@@ -399,6 +400,7 @@ namespace Shmembee.Windows
                 "rm -f -- " + EncodePosixUtf8Arg(remoteTarget),
                 "delete '" + backingName + "'",
                 cancellationToken);
+            TryNotifyMediaScanner(serial, remoteTarget);
         }
 
         public string ResolveDeviceSerial(CancellationToken cancellationToken = default)
@@ -761,6 +763,27 @@ namespace Shmembee.Windows
                     "Could not start ADB at '" + adbPath
                         + "'. Install Android Platform Tools or check AdbPath in settings.json.",
                     exception);
+            }
+        }
+
+        private void TryNotifyMediaScanner(string serial, string remotePath)
+        {
+            try
+            {
+                string command = "content call --uri content://media --method scan_file --arg "
+                    + EncodePosixUtf8Arg(remotePath);
+                processRunner.Run(
+                    adbPath,
+                    new[] { "-s", serial, "shell", command },
+                    TimeSpan.FromSeconds(10),
+                    CancellationToken.None);
+            }
+            catch (Exception exception) when (
+                exception is IOException
+                || exception is TimeoutException
+                || exception is Win32Exception
+                || exception is InvalidOperationException)
+            {
             }
         }
 
