@@ -19,4 +19,8 @@
     <NoWarn>$(NoWarn);CA1707;CS0649;CS8618</NoWarn>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Shmembee.Net48.Tests" />
+  </ItemGroup>
+
 </Project>

@@ -80,6 +80,35 @@ namespace Shmembee.Net48.Tests
         }
 
         [Fact]
+        public void ShmembeeFormConstructsAndLaysOutSplitContainerOnNet48X86()
+        {
+            Directory.CreateDirectory(root);
+            Exception? threadError = null;
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    var controller = new PlaylistSyncController(default, root);
+                    controller.UpdateSettings(s => s.SplitterDistance = 360);
+                    using (var form = new ShmembeeForm(controller, MusicBeeTheme.CreateDefault(), root))
+                    {
+                        form.CreateControl();
+                        form.PerformLayout();
+                        form.ApplySafeSplitterLayout();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    threadError = ex;
+                }
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            thread.Join();
+            Assert.Null(threadError);
+        }
+
+        [Fact]
         public void AdbProcessRunnerWorksOnNet48X86()
         {
             var runner = new AdbProcessRunner();

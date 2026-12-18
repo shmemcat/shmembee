@@ -421,6 +421,93 @@ public sealed class OfflineApplyTests : IDisposable
         Assert.Equal(0, singleTagCalls);
     }
 
+    [Fact]
+    public void FullLibraryMatchAndRemoveManualMatchUpdateReconciliationOffline()
+    {
+        const string phoneOnlyPath = "Music/Artist/Alt/99 - Alternate.mp3";
+        PlaylistSyncController controller = Controller();
+        playlists["Mix"] = [First];
+        phone.Files.Add(new PhonePlaylistContent("Mix", "Mix.m3u", Encoding.UTF8.GetBytes(phoneOnlyPath + "\n")));
+
+        var initial = Assert.Single(controller.RefreshPlaylistRows());
+        Assert.Contains(controller.LibraryTracks, t => t.Url == Second && t.DisplayTitle == "Second — Artist");
+        Assert.Equal(1, initial.MusicBeeTrackCount);
+        Assert.Equal(1, initial.PhoneTrackCount);
+        Assert.Equal(1, initial.UnmatchedCount);
+
+        controller.MatchPhonePathToLibraryTrack(phoneOnlyPath, Second);
+        Assert.Single(controller.GetManualMatches());
+
+        var afterMatch = Assert.Single(controller.RefreshPlaylistRows(reloadPhoneSnapshot: false));
+        Assert.Equal(0, afterMatch.UnmatchedCount);
+        var resolvedPhone = Assert.Single(afterMatch.Diff!.Occurrences, o => o.Membership == OccurrenceMembership.PhoneOnly);
+        Assert.Equal(Second, resolvedPhone.PhoneEntry!.MusicBeeValue);
+
+        Assert.True(controller.RemoveManualMatch(phoneOnlyPath));
+        Assert.Empty(controller.GetManualMatches());
+        var afterRemove = Assert.Single(controller.RefreshPlaylistRows(reloadPhoneSnapshot: false));
+        Assert.Equal(1, afterRemove.UnmatchedCount);
+    }
+
+    [Fact]
+    public void IgnoredPlaylistsExplicitPairingsAndLayoutSettingsPersistAcrossRestarts()
+    {
+        PlaylistSyncController controller = Controller();
+        playlists["Desktop Workout"] = [First];
+        phone.Files.Add(new PhonePlaylistContent("gym", "Gym Mix.m3u", Encoding.UTF8.GetBytes(PhoneSecond + "\n")));
+
+        var rows = controller.RefreshPlaylistRows();
+        Assert.Equal(2, rows.Count);
+        HarnessPlaylistRow mbRow = Assert.Single(rows, r => r.MusicBeePlaylistId != null);
+        HarnessPlaylistRow phoneRow = Assert.Single(rows, r => r.MusicBeePlaylistId == null);
+
+        controller.SetPlaylistIgnored(mbRow.RowId, true);
+        Assert.True(controller.IsPlaylistIgnored(mbRow.RowId));
+        controller.UpdateSettings(s =>
+        {
+            s.WindowWidth = 1400;
+            s.WindowHeight = 900;
+            s.SplitterDistance = 360;
+            s.ShowFilePaths = true;
+        });
+
+        controller.SaveExplicitPairing(
+            mbRow.MusicBeePlaylistId!,
+            mbRow.MusicBeeName!,
+            phoneRow.PhonePlaylistId ?? phoneRow.PhoneBackingName!,
+            phoneRow.PhoneBackingName!);
+
+        var pairedRows = controller.RefreshPlaylistRows(reloadPhoneSnapshot: false);
+        var paired = Assert.Single(pairedRows);
+        Assert.True(paired.IsPaired);
+        Assert.Equal(1, paired.AddedMusicBeeCount);
+        Assert.Equal(1, paired.AddedPhoneCount);
+
+        var reloadedSettings = new DesktopSettingsStore(Path.Combine(root, "settings.json")).Load();
+        Assert.Equal(1400, reloadedSettings.WindowWidth);
+        Assert.Equal(900, reloadedSettings.WindowHeight);
+        Assert.Equal(360, reloadedSettings.SplitterDistance);
+        Assert.True(reloadedSettings.ShowFilePaths);
+        Assert.Contains(mbRow.RowId, reloadedSettings.IgnoredPlaylistIds);
+        Assert.True(controller.RemoveExplicitPairing(mbRow.MusicBeePlaylistId!));
+    }
+
+    [Fact]
+    public void BatchApplyPopulatesPerPlaylistResultItemsAndPaths()
+    {
+        PlaylistSyncController controller = Controller("Road");
+        var row = Assert.Single(controller.RefreshPlaylistRows());
+        var result = controller.ApplyAll([Draft(row, PlaylistLandingAction.TakeMusicBee)], default);
+
+        Assert.Equal(1, result.SucceededCount);
+        HarnessPlaylistApplyItem item = Assert.Single(result.Items);
+        Assert.Equal("Road", item.DisplayName);
+        Assert.True(item.Succeeded);
+        Assert.False(string.IsNullOrWhiteSpace(result.MusicBeeBackupPath));
+        Assert.False(string.IsNullOrWhiteSpace(result.SyncLogPath));
+        Assert.True(result.SyncedAnyPhoneChange);
+    }
+
     private PlaylistSyncController Controller(params string[] names)
     {
         Directory.CreateDirectory(root);

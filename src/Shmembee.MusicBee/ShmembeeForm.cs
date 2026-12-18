@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
@@ -12,82 +13,237 @@ using Shmembee.Infrastructure.Persistence;
 
 namespace MusicBeePlugin
 {
-    internal sealed class ShmembeeForm : Form
+    internal sealed partial class ShmembeeForm : Form
     {
+        private enum PlaylistFilterMode
+        {
+            Changed,
+            Staged,
+            All,
+            Ignored
+        }
+
+        private enum TrackCategoryFilter
+        {
+            All,
+            AddedMusicBee,
+            AddedPhone,
+            Removed,
+            PathUpdated,
+            Unmatched
+        }
+
+        private enum TrackSortColumn
+        {
+            Default,
+            Track,
+            Detail,
+            Change,
+            Decision
+        }
+
         private readonly PlaylistSyncController controller;
         private readonly MusicBeeTheme theme;
-        private readonly Font boldFont;
-        private readonly Font headingFont;
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
-        private readonly Label activityLabel = new Label();
         private readonly ReviewedPlaylistDraftStore? reviewDraftStore;
-        private readonly Button refreshButton = new Button();
-        private readonly Button cancelButton = new Button();
-        private readonly Panel workspace = new Panel();
-        private readonly Panel landingPage = new Panel();
-        private readonly Panel membershipPage = new Panel();
-        private readonly Panel orderPage = new Panel();
-        private readonly DataGridView playlistGrid = new DataGridView();
-        private readonly DataGridView membershipGrid = new DataGridView();
-        private readonly DataGridView orderComparisonGrid = new DataGridView();
-        private readonly TextBox playlistSearch = new TextBox();
-        private readonly CheckBox showMatchingTracks = new CheckBox();
-        private readonly Button matchTracksButton = new Button();
-        private readonly Button selectAllMusicBeeTracks = new Button();
-        private readonly Button selectExistingMusicBeeTracks = new Button();
-        private readonly Button selectAllPhoneTracks = new Button();
-        private readonly Button selectExistingPhoneTracks = new Button();
-        private readonly RadioButton musicBeeOrder = new RadioButton();
-        private readonly RadioButton phoneOrder = new RadioButton();
-        private readonly Label modernTitle = new Label();
-        private readonly Label modernSubtitle = new Label();
-        private readonly Button applyAllButton = new Button();
-        private readonly Button detailBackButton = new Button();
-        private readonly Button orderBackButton = new Button();
-        private readonly Button continueButton = new Button();
-        private readonly Button confirmDraftButton = new Button();
         private readonly Dictionary<string, PlaylistReviewDraft> reviewDrafts =
             new Dictionary<string, PlaylistReviewDraft>(StringComparer.Ordinal);
-        private IReadOnlyList<HarnessPlaylistRow> playlistRows =
-            Array.Empty<HarnessPlaylistRow>();
+        private readonly HashSet<string> checkedOccurrenceKeys =
+            new HashSet<string>(StringComparer.Ordinal);
+
+        // Top chrome & busy strip
+        private readonly Label brandLabel = new Label();
+        private readonly Label devicePillLabel = new Label();
+        private readonly Button historyButton = new Button();
+        private readonly Button settingsButton = new Button();
+        private readonly Button refreshButton = new Button();
+        private readonly Button refreshMenuButton = new Button();
+        private readonly ContextMenuStrip refreshMenu = new ContextMenuStrip();
+        private readonly AccentProgressBar progressBar;
+        private readonly Panel busyBanner = new Panel();
+        private readonly TableLayoutPanel busyBannerRow = new TableLayoutPanel();
+        private readonly Label busyLabel = new Label();
+        private readonly Button cancelButton = new Button();
+
+        // Main split workspace
+        private readonly SplitContainer splitContainer = new SplitContainer();
+
+        // Left pane controls
+        private readonly Button filterChangedButton = new Button();
+        private readonly Button filterStagedButton = new Button();
+        private readonly Button filterAllButton = new Button();
+        private readonly Button filterIgnoredButton = new Button();
+        private readonly Button bulkPlaylistsButton = new Button();
+        private readonly ContextMenuStrip bulkPlaylistsMenu = new ContextMenuStrip();
+        private readonly TextBox playlistSearchBox = new TextBox();
+        private readonly DataGridView playlistGrid = new DataGridView();
+        private readonly ContextMenuStrip playlistContextMenu = new ContextMenuStrip();
+
+        // Right pane controls
+        private readonly Panel detailEmptyPanel = new Panel();
+        private readonly Label detailEmptyTitle = new Label();
+        private readonly Label detailEmptyBody = new Label();
+        private readonly Button detailEmptyPairButton = new Button();
+        private readonly Panel detailContentPanel = new Panel();
+        private readonly Label detailTitleLabel = new Label();
+        private readonly Label detailMetaLabel = new Label();
+        private readonly FlowLayoutPanel detailActionButtons = new FlowLayoutPanel();
+        private readonly Button stageMbToPhoneButton = new Button();
+        private readonly Button stagePhoneToMbButton = new Button();
+        private readonly Button stageCustomButton = new Button();
+        private readonly Button deletePlaylistButton = new Button();
+        private readonly Button unstagePlaylistButton = new Button();
+        private readonly Button pairPlaylistButton = new Button();
+        private readonly Button ignorePlaylistButton = new Button();
+
+        // Right pane tabs
+        private readonly Panel detailTabBar = new Panel();
+        private readonly Button tracksTabButton = new Button();
+        private readonly Button orderTabButton = new Button();
+        private readonly Panel detailTabHost = new Panel();
+        private readonly Panel tracksTabPanel = new Panel();
+        private readonly Panel orderTabPanel = new Panel();
+
+        // Tracks tab controls
+        private readonly Panel tracksToolbar = new Panel();
+        private readonly FlowLayoutPanel presetStrip = new FlowLayoutPanel();
+        private readonly Button presetSmartButton = new Button();
+        private readonly Button presetKeepAllButton = new Button();
+        private readonly Button presetMirrorMbButton = new Button();
+        private readonly Button presetMirrorPhoneButton = new Button();
+        private readonly Button massToggleButton = new Button();
+        private readonly ContextMenuStrip massToggleMenu = new ContextMenuStrip();
+        private readonly TextBox trackSearchBox = new TextBox();
+        private readonly CheckBox diffsOnlyCheck = new CheckBox();
+        private readonly CheckBox showPathsCheck = new CheckBox();
+        private readonly FlowLayoutPanel categoryChipBar = new FlowLayoutPanel();
+        private readonly Button chipAllButton = new Button();
+        private readonly Button chipAddedMbButton = new Button();
+        private readonly Button chipAddedPhoneButton = new Button();
+        private readonly Button chipRemovedButton = new Button();
+        private readonly Button chipPathButton = new Button();
+        private readonly Button chipUnmatchedButton = new Button();
+        private readonly Panel selectionBanner = new Panel();
+        private readonly TableLayoutPanel selectionBannerRow = new TableLayoutPanel();
+        private readonly Label selectionBannerLabel = new Label();
+        private readonly Button keepSelectedButton = new Button();
+        private readonly Button excludeSelectedButton = new Button();
+        private readonly Button matchSelectedPairButton = new Button();
+        private readonly Button selectAllVisibleButton = new Button();
+        private readonly Button clearSelectionButton = new Button();
+        private readonly DataGridView trackGrid = new DataGridView();
+        private readonly ContextMenuStrip trackContextMenu = new ContextMenuStrip();
+        private readonly Label trackFooterLeftLabel = new Label();
+        private readonly Label trackFooterRightLabel = new Label();
+
+        // Order tab controls
+        private readonly Panel orderMbCard = new Panel();
+        private readonly Panel orderPhoneCard = new Panel();
+        private readonly RadioButton orderMbRadio = new RadioButton();
+        private readonly RadioButton orderPhoneRadio = new RadioButton();
+        private readonly CheckBox movedOnlyCheck = new CheckBox();
+        private readonly TextBox orderSearchBox = new TextBox();
+        private readonly DataGridView orderGrid = new DataGridView();
+        private readonly Label orderFooterLabel = new Label();
+
+        // Bottom sticky footer
+        private readonly Label footerSummaryLabel = new Label();
+        private readonly Button applyAllButton = new Button();
+
+        private readonly Panel playlistSearchHost;
+        private readonly Panel trackSearchHost;
+        private readonly Panel orderSearchHost;
+        private readonly TableLayoutPanel tracksPresetRow = new TableLayoutPanel();
+        private readonly TableLayoutPanel tracksFilterRow = new TableLayoutPanel();
+        private readonly FlowLayoutPanel rightFiltersPanel = new FlowLayoutPanel();
+
+        // View state
+        private IReadOnlyList<HarnessPlaylistRow> playlistRows = Array.Empty<HarnessPlaylistRow>();
         private HarnessPlaylistRow? selectedPlaylistRow;
+        private List<TrackRowItem> visibleTrackItems = new List<TrackRowItem>();
+        private PlaylistFilterMode activePlaylistFilter = PlaylistFilterMode.Changed;
+        private TrackCategoryFilter activeCategoryFilter = TrackCategoryFilter.All;
+        private TrackSortColumn trackSortColumn = TrackSortColumn.Default;
+        private bool trackSortDescending;
+        private bool showingOrderTab;
+        private int lastCheckedTrackRowIndex = -1;
         private CancellationTokenSource? operation;
-        private bool updatingMembershipGrid;
+        private bool suppressPlaylistSelectionEvent;
         private bool busy;
         private bool closingForHostShutdown;
+        private bool restoringLayout;
 
         public ShmembeeForm(
             PlaylistSyncController controller,
             MusicBeeTheme theme,
             string? storagePath = null)
         {
-            this.controller = controller
-                ?? throw new ArgumentNullException(nameof(controller));
+            this.controller = controller ?? throw new ArgumentNullException(nameof(controller));
             this.theme = theme ?? throw new ArgumentNullException(nameof(theme));
-            boldFont = new Font(this.theme.Font, FontStyle.Bold);
-            headingFont = new Font(
-                this.theme.Font.FontFamily,
-                this.theme.Font.Size + 3F,
-                FontStyle.Bold);
+            progressBar = new AccentProgressBar(this.theme);
+            playlistSearchHost = ShmembeeDrawing.CreateSearchBoxHost(playlistSearchBox, "Search playlists…", this.theme);
+            trackSearchHost = ShmembeeDrawing.CreateSearchBoxHost(trackSearchBox, "Filter tracks…", this.theme, width: 190);
+            orderSearchHost = ShmembeeDrawing.CreateSearchBoxHost(orderSearchBox, "Filter order…", this.theme, width: 195);
+
             string resolvedStorage = storagePath ?? string.Empty;
             reviewDraftStore = string.IsNullOrWhiteSpace(resolvedStorage)
                 ? null
                 : new ReviewedPlaylistDraftStore(
                     Path.Combine(resolvedStorage, "reviewed-drafts.json"));
             LoadReviewDrafts();
-            Text = "Shmembee";
+
+            Text = "Shmembee — Playlist Sync";
             StartPosition = FormStartPosition.CenterParent;
-            MinimumSize = new Size(960, 640);
-            Size = new Size(1440, 1000);
+            MinimumSize = new Size(1040, 660);
+            int savedW = this.controller.Settings.WindowWidth;
+            int savedH = this.controller.Settings.WindowHeight;
+            Size = new Size(savedW > 0 ? savedW : 1380, savedH > 0 ? savedH : 880);
             FormBorderStyle = FormBorderStyle.Sizable;
+            KeyPreview = true;
+
             BuildLayout();
-            controller.AttachUiDispatcher(this);
+            this.controller.AttachUiDispatcher(this);
             this.theme.Apply(this);
-            BackColor = this.theme.Background;
-            ForeColor = this.theme.Foreground;
+            ApplyCustomThemeStyles();
             this.theme.ApplyDarkTitleBar(this);
-            Shown += async (_, _) => await RefreshAsync();
+
+            restoringLayout = true;
+            showPathsCheck.Checked = this.controller.Settings.ShowFilePaths;
+            restoringLayout = false;
+
+            Load += (_, _) => ApplySafeSplitterLayout();
+            Shown += async (_, _) => await RefreshAsync(reloadPhoneSnapshot: true);
             FormClosing += OnFormClosing;
+        }
+
+        internal void ApplySafeSplitterLayout()
+        {
+            int availableWidth = splitContainer.Width;
+            if (availableWidth <= 0)
+            {
+                return;
+            }
+
+            int splitterWidth = Math.Max(1, splitContainer.SplitterWidth);
+            int panel1Min = Math.Min(260, Math.Max(120, availableWidth / 4));
+            int panel2Min = Math.Min(480, Math.Max(200, availableWidth / 2));
+            if (panel1Min + panel2Min + splitterWidth >= availableWidth)
+            {
+                panel1Min = Math.Max(50, availableWidth / 3);
+                panel2Min = Math.Max(50, availableWidth - panel1Min - splitterWidth - 20);
+            }
+
+            splitContainer.Panel1MinSize = 0;
+            splitContainer.Panel2MinSize = 0;
+
+            int desired = controller.Settings.SplitterDistance > 0
+                ? controller.Settings.SplitterDistance
+                : 355;
+            int maxDistance = Math.Max(panel1Min, availableWidth - panel2Min - splitterWidth);
+            int clamped = Math.Max(panel1Min, Math.Min(desired, maxDistance));
+            splitContainer.SplitterDistance = clamped;
+            splitContainer.Panel1MinSize = panel1Min;
+            splitContainer.Panel2MinSize = panel2Min;
         }
 
         public event EventHandler? RefreshCompleted;
@@ -96,7 +252,7 @@ namespace MusicBeePlugin
 
         public bool IsBusy => busy;
 
-        public Task RefreshFromHostAsync() => RefreshAsync();
+        public Task RefreshFromHostAsync() => RefreshAsync(reloadPhoneSnapshot: true);
 
         internal void CloseForHostShutdown()
         {
@@ -116,75 +272,276 @@ namespace MusicBeePlugin
             theme.ApplyDarkTitleBar(this);
         }
 
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            if (e.Control && e.Shift && e.KeyCode == Keys.F)
+            {
+                if (trackSearchBox.Visible && trackSearchBox.Enabled)
+                {
+                    trackSearchBox.Focus();
+                    trackSearchBox.SelectAll();
+                    e.Handled = true;
+                    return;
+                }
+            }
+            else if (e.Control && e.KeyCode == Keys.F)
+            {
+                if (playlistSearchBox.Enabled)
+                {
+                    playlistSearchBox.Focus();
+                    playlistSearchBox.SelectAll();
+                    e.Handled = true;
+                    return;
+                }
+            }
+            else if (e.KeyCode == Keys.F5 && !busy)
+            {
+                _ = RefreshAsync(reloadPhoneSnapshot: true);
+                e.Handled = true;
+                return;
+            }
+            else if (e.Control && e.KeyCode == Keys.R && !busy && controller.HasPhoneSnapshot)
+            {
+                _ = RefreshAsync(reloadPhoneSnapshot: false);
+                e.Handled = true;
+                return;
+            }
+            else if (e.Control && e.KeyCode == Keys.A && trackGrid.Focused && !busy)
+            {
+                SelectAllVisibleTracks();
+                e.Handled = true;
+                return;
+            }
+            else if (e.KeyCode == Keys.Escape && checkedOccurrenceKeys.Count > 0)
+            {
+                ClearTrackSelection();
+                e.Handled = true;
+                return;
+            }
+
+            base.OnKeyDown(e);
+        }
+
         private void BuildLayout()
         {
             SuspendLayout();
             AutoScaleMode = AutoScaleMode.Dpi;
+
             var root = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 3,
-                Padding = new Padding(8)
+                RowCount = 4,
+                Padding = new Padding(0)
             };
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.Controls.Add(BuildToolbar(), 0, 0);
-            workspace.Dock = DockStyle.Fill;
-            workspace.Controls.Add(BuildLandingPage());
-            workspace.Controls.Add(BuildMembershipPage());
-            workspace.Controls.Add(BuildOrderPage());
-            root.Controls.Add(workspace, 0, 1);
-            root.Controls.Add(BuildFooter(), 0, 2);
+
+            root.Controls.Add(BuildHeader(), 0, 0);
+            root.Controls.Add(BuildBusyArea(), 0, 1);
+            root.Controls.Add(BuildSplitWorkspace(), 0, 2);
+            root.Controls.Add(BuildFooter(), 0, 3);
+
             Controls.Add(root);
-            ShowWorkspacePage(landingPage);
             ResumeLayout();
         }
 
-        private TableLayoutPanel BuildToolbar()
+        private TableLayoutPanel BuildHeader()
         {
-            var toolbar = new TableLayoutPanel
+            var header = new TableLayoutPanel
+            {
+                Name = "TopHeader",
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 3,
+                Padding = new Padding(14, 10, 14, 10)
+            };
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            brandLabel.Text = "Shmembee";
+            brandLabel.Font = theme.TitleFont;
+            brandLabel.AutoSize = true;
+            brandLabel.Margin = new Padding(0, 2, 12, 0);
+
+            devicePillLabel.Text = "● " + controller.Settings.DeviceName + " · Not scanned yet";
+            devicePillLabel.Font = theme.SmallFont;
+            devicePillLabel.AutoSize = true;
+            devicePillLabel.Padding = new Padding(10, 4, 10, 4);
+            devicePillLabel.Margin = new Padding(0, 3, 8, 0);
+
+            var rightButtons = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Right,
+                AutoSize = true,
+                WrapContents = false,
+                Margin = new Padding(0)
+            };
+
+            historyButton.Text = "History && Matches";
+            historyButton.AutoSize = true;
+            historyButton.MinimumSize = new Size(124, 28);
+            historyButton.Margin = new Padding(0, 0, 6, 0);
+            historyButton.Click += (_, _) => OpenHistoryAndMatches();
+
+            settingsButton.Text = "Settings";
+            settingsButton.AutoSize = true;
+            settingsButton.MinimumSize = new Size(76, 28);
+            settingsButton.Margin = new Padding(0, 0, 8, 0);
+            settingsButton.Click += (_, _) => OpenSettings();
+
+            refreshButton.Text = "↻ Refresh";
+            refreshButton.AutoSize = true;
+            refreshButton.MinimumSize = new Size(88, 28);
+            refreshButton.Margin = new Padding(0);
+            refreshButton.Click += async (_, _) => await RefreshAsync(reloadPhoneSnapshot: true);
+
+            refreshMenuButton.Text = "▾";
+            refreshMenuButton.Width = 26;
+            refreshMenuButton.Height = 28;
+            refreshMenuButton.Margin = new Padding(1, 0, 0, 0);
+            refreshMenuButton.Click += (_, _) => ShowRefreshMenu();
+
+            rightButtons.Controls.Add(historyButton);
+            rightButtons.Controls.Add(settingsButton);
+            rightButtons.Controls.Add(refreshButton);
+            rightButtons.Controls.Add(refreshMenuButton);
+
+            header.Controls.Add(brandLabel, 0, 0);
+            header.Controls.Add(devicePillLabel, 1, 0);
+            header.Controls.Add(rightButtons, 2, 0);
+            return header;
+        }
+
+        private Panel BuildBusyArea()
+        {
+            var container = new Panel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true
+            };
+            progressBar.Visible = false;
+            busyBanner.Dock = DockStyle.Top;
+            busyBanner.Height = 36;
+            busyBanner.Padding = new Padding(14, 4, 14, 4);
+            busyBanner.Visible = false;
+
+            busyBannerRow.Dock = DockStyle.Fill;
+            busyBannerRow.ColumnCount = 2;
+            busyBannerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            busyBannerRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            busyLabel.Text = "Ready";
+            busyLabel.Font = theme.SmallBoldFont;
+            busyLabel.AutoSize = true;
+            busyLabel.Anchor = AnchorStyles.Left;
+
+            cancelButton.Text = "Cancel";
+            cancelButton.AutoSize = true;
+            cancelButton.MinimumSize = new Size(76, 24);
+            cancelButton.Anchor = AnchorStyles.Right;
+            cancelButton.Click += (_, _) => operation?.Cancel();
+
+            busyBannerRow.Controls.Add(busyLabel, 0, 0);
+            busyBannerRow.Controls.Add(cancelButton, 1, 0);
+            busyBanner.Controls.Add(busyBannerRow);
+
+            container.Controls.Add(busyBanner);
+            container.Controls.Add(progressBar);
+            return container;
+        }
+
+        private SplitContainer BuildSplitWorkspace()
+        {
+            splitContainer.Dock = DockStyle.Fill;
+            splitContainer.Orientation = Orientation.Vertical;
+            splitContainer.SplitterWidth = 4;
+            splitContainer.FixedPanel = FixedPanel.Panel1;
+
+            BuildLeftPane(splitContainer.Panel1);
+            BuildRightPane(splitContainer.Panel2);
+            return splitContainer;
+        }
+
+        private void BuildLeftPane(SplitterPanel panel)
+        {
+            var layout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3,
+                Padding = new Padding(10, 8, 8, 8)
+            };
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+            var filterTabs = new FlowLayoutPanel
             {
                 Dock = DockStyle.Top,
                 AutoSize = true,
-                ColumnCount = 4,
-                Padding = new Padding(0, 0, 0, 6)
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = true,
+                Margin = new Padding(0, 0, 0, 6)
             };
-            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 220F));
-            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            modernTitle.Text = "PLAYLIST DIFF";
-            modernTitle.AutoSize = true;
-            modernTitle.Font = boldFont;
-            modernTitle.Margin = new Padding(2, 8, 18, 0);
-            modernSubtitle.Text = "MusicBee  ↔  Phone";
-            modernSubtitle.AutoSize = true;
-            modernSubtitle.Margin = new Padding(0, 8, 8, 0);
-            playlistSearch.AccessibleName = "Search playlists";
-            playlistSearch.Dock = DockStyle.Fill;
-            playlistSearch.Margin = new Padding(4);
-            playlistSearch.TextChanged += (_, _) => RenderPlaylistRows();
-            refreshButton.Text = "Refresh";
-            refreshButton.AutoSize = true;
-            refreshButton.Click += async (_, _) => await RefreshAsync();
-            toolbar.Controls.Add(modernTitle, 0, 0);
-            toolbar.Controls.Add(modernSubtitle, 1, 0);
-            toolbar.Controls.Add(playlistSearch, 2, 0);
-            toolbar.Controls.Add(refreshButton, 3, 0);
-            return toolbar;
+            ConfigureFilterButton(filterChangedButton, "Changed", PlaylistFilterMode.Changed);
+            ConfigureFilterButton(filterStagedButton, "Staged", PlaylistFilterMode.Staged);
+            ConfigureFilterButton(filterAllButton, "All", PlaylistFilterMode.All);
+            ConfigureFilterButton(filterIgnoredButton, "Ignored", PlaylistFilterMode.Ignored);
+            filterIgnoredButton.Visible = false;
+            filterTabs.Controls.Add(filterChangedButton);
+            filterTabs.Controls.Add(filterStagedButton);
+            filterTabs.Controls.Add(filterAllButton);
+            filterTabs.Controls.Add(filterIgnoredButton);
+
+            var searchAndBulkRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 2,
+                Margin = new Padding(0, 0, 0, 8)
+            };
+            searchAndBulkRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            searchAndBulkRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            playlistSearchBox.AccessibleName = "Filter playlists";
+            playlistSearchBox.TextChanged += (_, _) => RenderPlaylistList();
+            playlistSearchHost.Dock = DockStyle.Fill;
+            playlistSearchHost.Margin = new Padding(0, 0, 6, 0);
+
+            bulkPlaylistsButton.Text = "Bulk ▾";
+            bulkPlaylistsButton.AutoSize = true;
+            bulkPlaylistsButton.MinimumSize = new Size(64, 28);
+            bulkPlaylistsButton.Margin = new Padding(0);
+            bulkPlaylistsButton.Click += (_, _) => ShowBulkPlaylistsMenu();
+
+            searchAndBulkRow.Controls.Add(playlistSearchHost, 0, 0);
+            searchAndBulkRow.Controls.Add(bulkPlaylistsButton, 1, 0);
+
+            ConfigurePlaylistGrid();
+
+            layout.Controls.Add(filterTabs, 0, 0);
+            layout.Controls.Add(searchAndBulkRow, 0, 1);
+            layout.Controls.Add(playlistGrid, 0, 2);
+            panel.Controls.Add(layout);
         }
 
-        private Panel BuildLandingPage()
+        private void ConfigureFilterButton(Button button, string text, PlaylistFilterMode mode)
         {
-            landingPage.Dock = DockStyle.Fill;
-            ConfigurePlaylistGrid();
-            playlistGrid.CellContentClick += PlaylistGridCellContentClick;
-            playlistGrid.CellDoubleClick += PlaylistGridCellDoubleClick;
-            playlistGrid.CellFormatting += PlaylistGridCellFormatting;
-            landingPage.Controls.Add(playlistGrid);
-            return landingPage;
+            button.Text = text;
+            button.AutoSize = true;
+            button.MinimumSize = new Size(0, 26);
+            button.Padding = new Padding(4, 0, 4, 0);
+            button.Margin = new Padding(0, 0, 4, 2);
+            button.Click += (_, _) =>
+            {
+                activePlaylistFilter = mode;
+                RenderPlaylistList();
+            };
         }
 
         private void ConfigurePlaylistGrid()
@@ -194,48 +551,205 @@ namespace MusicBeePlugin
             playlistGrid.AllowUserToAddRows = false;
             playlistGrid.AllowUserToDeleteRows = false;
             playlistGrid.AllowUserToResizeRows = false;
+            playlistGrid.ReadOnly = true;
             playlistGrid.RowHeadersVisible = false;
+            playlistGrid.ColumnHeadersVisible = false;
             playlistGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             playlistGrid.MultiSelect = false;
+            playlistGrid.RowTemplate.Height = 44;
             playlistGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
-            playlistGrid.Columns.Add(new DataGridViewCheckBoxColumn
+            playlistGrid.Columns.Add(new DataGridViewTextBoxColumn
             {
-                Name = "TakeMusicBee",
-                HeaderText = string.Empty,
-                FillWeight = 7
+                Name = "PlaylistInfo",
+                FillWeight = 70
             });
             playlistGrid.Columns.Add(new DataGridViewTextBoxColumn
             {
-                Name = "MusicBee",
-                HeaderText = "MusicBee",
-                FillWeight = 25,
-                ReadOnly = true
+                Name = "PlaylistBadge",
+                FillWeight = 30
             });
-            playlistGrid.Columns.Add(new DataGridViewTextBoxColumn
-            {
-                Name = "Status",
-                HeaderText = "Status",
-                FillWeight = 36,
-                ReadOnly = true
-            });
-            playlistGrid.Columns.Add(new DataGridViewTextBoxColumn
-            {
-                Name = "Phone",
-                HeaderText = "Phone",
-                FillWeight = 25,
-                ReadOnly = true
-            });
-            playlistGrid.Columns.Add(new DataGridViewCheckBoxColumn
-            {
-                Name = "TakePhone",
-                HeaderText = string.Empty,
-                FillWeight = 7
-            });
+            playlistGrid.SelectionChanged += PlaylistGridSelectionChanged;
+            playlistGrid.CellPainting += PlaylistGridCellPainting;
+            playlistGrid.CellMouseDown += PlaylistGridCellMouseDown;
         }
 
-        private Panel BuildMembershipPage()
+        private void BuildRightPane(SplitterPanel panel)
         {
-            membershipPage.Dock = DockStyle.Fill;
+            detailEmptyPanel.Dock = DockStyle.Fill;
+            detailEmptyPanel.Padding = new Padding(36);
+            var emptyStack = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                FlowDirection = FlowDirection.TopDown,
+                AutoSize = true,
+                WrapContents = false
+            };
+            detailEmptyTitle.Text = "Select a playlist to inspect";
+            detailEmptyTitle.Font = theme.TitleFont;
+            detailEmptyTitle.AutoSize = true;
+            detailEmptyBody.Text = "Choose any playlist on the left to review track differences, choose ordering, or stage changes.";
+            detailEmptyBody.Font = theme.Font;
+            detailEmptyBody.AutoSize = true;
+            detailEmptyBody.MaximumSize = new Size(560, 0);
+            detailEmptyBody.Margin = new Padding(0, 8, 0, 14);
+            detailEmptyPairButton.Text = "Pair Playlist Manually…";
+            detailEmptyPairButton.AutoSize = true;
+            detailEmptyPairButton.MinimumSize = new Size(165, 30);
+            detailEmptyPairButton.Visible = false;
+            detailEmptyPairButton.Click += async (_, _) => await PairSelectedPlaylistAsync();
+            emptyStack.Controls.Add(detailEmptyTitle);
+            emptyStack.Controls.Add(detailEmptyBody);
+            emptyStack.Controls.Add(detailEmptyPairButton);
+            detailEmptyPanel.Controls.Add(emptyStack);
+
+            detailContentPanel.Dock = DockStyle.Fill;
+            var rightRoot = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3,
+                Padding = new Padding(12, 8, 12, 8)
+            };
+            rightRoot.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            rightRoot.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            rightRoot.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+            rightRoot.Controls.Add(BuildDetailHeader(), 0, 0);
+            rightRoot.Controls.Add(BuildDetailTabBar(), 0, 1);
+
+            detailTabHost.Dock = DockStyle.Fill;
+            BuildTracksTab();
+            BuildOrderTab();
+            detailTabHost.Controls.Add(tracksTabPanel);
+            detailTabHost.Controls.Add(orderTabPanel);
+            rightRoot.Controls.Add(detailTabHost, 0, 2);
+
+            detailContentPanel.Controls.Add(rightRoot);
+            detailContentPanel.Visible = false;
+            detailEmptyPanel.Visible = true;
+            detailEmptyTitle.Text = "Scanning playlists…";
+            detailEmptyBody.Text = "Reading your MusicBee library and connected phone playlists over ADB.";
+            panel.Controls.Add(detailContentPanel);
+            panel.Controls.Add(detailEmptyPanel);
+            detailEmptyPanel.BringToFront();
+        }
+
+        private TableLayoutPanel BuildDetailHeader()
+        {
+            var header = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 2,
+                Padding = new Padding(0, 0, 0, 8)
+            };
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            var titleStack = new Panel { Dock = DockStyle.Fill, AutoSize = true };
+            detailTitleLabel.Font = theme.SectionFont;
+            detailTitleLabel.AutoSize = true;
+            detailTitleLabel.Dock = DockStyle.Top;
+            detailMetaLabel.Font = theme.SmallFont;
+            detailMetaLabel.AutoSize = true;
+            detailMetaLabel.Dock = DockStyle.Top;
+            detailMetaLabel.Padding = new Padding(0, 2, 0, 0);
+            titleStack.Controls.Add(detailMetaLabel);
+            titleStack.Controls.Add(detailTitleLabel);
+
+            detailActionButtons.Anchor = AnchorStyles.Right | AnchorStyles.Top;
+            detailActionButtons.AutoSize = true;
+            detailActionButtons.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            detailActionButtons.WrapContents = false;
+            detailActionButtons.Margin = new Padding(8, 2, 0, 0);
+
+            stageMbToPhoneButton.Text = "MB → Phone";
+            stageMbToPhoneButton.AutoSize = true;
+            stageMbToPhoneButton.MinimumSize = new Size(92, 28);
+            stageMbToPhoneButton.Margin = new Padding(0, 0, 5, 0);
+            stageMbToPhoneButton.Click += (_, _) => StageSelectedAction(PlaylistLandingAction.TakeMusicBee);
+
+            stagePhoneToMbButton.Text = "MB ← Phone";
+            stagePhoneToMbButton.AutoSize = true;
+            stagePhoneToMbButton.MinimumSize = new Size(92, 28);
+            stagePhoneToMbButton.Margin = new Padding(0, 0, 5, 0);
+            stagePhoneToMbButton.Click += (_, _) => StageSelectedAction(PlaylistLandingAction.TakePhone);
+
+            stageCustomButton.Text = "Stage Custom";
+            stageCustomButton.AutoSize = true;
+            stageCustomButton.MinimumSize = new Size(102, 28);
+            stageCustomButton.Margin = new Padding(0, 0, 5, 0);
+            stageCustomButton.Click += (_, _) => StageCustomDraft();
+
+            pairPlaylistButton.Text = "Pair…";
+            pairPlaylistButton.AutoSize = true;
+            pairPlaylistButton.MinimumSize = new Size(64, 28);
+            pairPlaylistButton.Margin = new Padding(0, 0, 5, 0);
+            pairPlaylistButton.Click += async (_, _) => await PairSelectedPlaylistAsync();
+
+            deletePlaylistButton.Text = "Delete";
+            deletePlaylistButton.AutoSize = true;
+            deletePlaylistButton.MinimumSize = new Size(112, 28);
+            deletePlaylistButton.Margin = new Padding(0, 0, 5, 0);
+            deletePlaylistButton.Click += (_, _) => StageOneSidedDelete();
+
+            unstagePlaylistButton.Text = "Unstage";
+            unstagePlaylistButton.AutoSize = true;
+            unstagePlaylistButton.MinimumSize = new Size(72, 28);
+            unstagePlaylistButton.Margin = new Padding(0, 0, 5, 0);
+            unstagePlaylistButton.Click += (_, _) => UnstageSelectedPlaylist();
+
+            ignorePlaylistButton.Text = "Ignore";
+            ignorePlaylistButton.AutoSize = true;
+            ignorePlaylistButton.MinimumSize = new Size(64, 28);
+            ignorePlaylistButton.Margin = new Padding(0);
+            ignorePlaylistButton.Click += (_, _) => ToggleIgnoreSelectedPlaylist();
+
+            detailActionButtons.Controls.Add(stageMbToPhoneButton);
+            detailActionButtons.Controls.Add(stagePhoneToMbButton);
+            detailActionButtons.Controls.Add(stageCustomButton);
+            detailActionButtons.Controls.Add(pairPlaylistButton);
+            detailActionButtons.Controls.Add(deletePlaylistButton);
+            detailActionButtons.Controls.Add(unstagePlaylistButton);
+            detailActionButtons.Controls.Add(ignorePlaylistButton);
+
+            header.Controls.Add(titleStack, 0, 0);
+            header.Controls.Add(detailActionButtons, 1, 0);
+            return header;
+        }
+
+        private Panel BuildDetailTabBar()
+        {
+            detailTabBar.Dock = DockStyle.Top;
+            detailTabBar.Height = 34;
+            detailTabBar.Padding = new Padding(0, 0, 0, 4);
+
+            var flow = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                WrapContents = false
+            };
+            tracksTabButton.Text = "Track Choices";
+            tracksTabButton.AutoSize = true;
+            tracksTabButton.MinimumSize = new Size(120, 26);
+            tracksTabButton.Margin = new Padding(0, 0, 6, 0);
+            tracksTabButton.Click += (_, _) => SwitchDetailTab(orderTab: false);
+
+            orderTabButton.Text = "Track Order";
+            orderTabButton.AutoSize = true;
+            orderTabButton.MinimumSize = new Size(120, 26);
+            orderTabButton.Margin = new Padding(0);
+            orderTabButton.Click += (_, _) => SwitchDetailTab(orderTab: true);
+
+            flow.Controls.Add(tracksTabButton);
+            flow.Controls.Add(orderTabButton);
+            detailTabBar.Controls.Add(flow);
+            return detailTabBar;
+        }
+
+        private void BuildTracksTab()
+        {
+            tracksTabPanel.Dock = DockStyle.Fill;
             var root = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
@@ -246,952 +760,845 @@ namespace MusicBeePlugin
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            var top = new FlowLayoutPanel
+
+            // Toolbar: optional Presets row (paired editable only) + Category Chips & Search row
+            tracksToolbar.Dock = DockStyle.Top;
+            tracksToolbar.AutoSize = true;
+            tracksToolbar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            tracksToolbar.Padding = new Padding(0, 2, 0, 6);
+            var tbLayout = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
                 AutoSize = true,
-                WrapContents = true
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 2
             };
-            detailBackButton.Text = "Save && return to playlists";
-            detailBackButton.AutoSize = true;
-            detailBackButton.Click += (_, _) => SaveDetailAndReturn();
-            showMatchingTracks.Text = "Show matching tracks";
-            showMatchingTracks.AutoSize = true;
-            showMatchingTracks.Margin = new Padding(18, 8, 0, 0);
-            showMatchingTracks.CheckedChanged += (_, _) => RenderMembershipRows();
-            matchTracksButton.Text = "Match selected rows";
-            matchTracksButton.AutoSize = true;
-            matchTracksButton.Enabled = false;
-            matchTracksButton.Click += async (_, _) => await MatchSelectedTracksAsync();
-            top.Controls.Add(detailBackButton);
-            top.Controls.Add(showMatchingTracks);
-            top.Controls.Add(matchTracksButton);
-            top.Controls.Add(new Label
-            {
-                Text = "Ctrl-click one MusicBee-only row and one phone-only row to match them.",
-                AutoSize = true,
-                Margin = new Padding(8, 8, 0, 0)
-            });
-            Control bulkChoices = BuildMembershipBulkChoices();
-            ConfigureMembershipGrid();
-            continueButton.Text = "Choose order (optional) →";
-            continueButton.AutoSize = true;
-            continueButton.Anchor = AnchorStyles.Right;
-            continueButton.Click += (_, _) => ContinueToOrder();
-            root.Controls.Add(top, 0, 0);
-            root.Controls.Add(bulkChoices, 0, 1);
-            root.Controls.Add(membershipGrid, 0, 2);
-            root.Controls.Add(continueButton, 0, 3);
-            membershipPage.Controls.Add(root);
-            return membershipPage;
-        }
+            tbLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            tbLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-        private TableLayoutPanel BuildMembershipBulkChoices()
-        {
-            var choices = new TableLayoutPanel
+            tracksPresetRow.Dock = DockStyle.Top;
+            tracksPresetRow.AutoSize = true;
+            tracksPresetRow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            tracksPresetRow.ColumnCount = 1;
+            tracksPresetRow.Margin = new Padding(0, 0, 0, 6);
+
+            presetStrip.Dock = DockStyle.Top;
+            presetStrip.AutoSize = true;
+            presetStrip.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            presetStrip.WrapContents = false;
+            presetStrip.Margin = new Padding(0);
+
+            ConfigurePresetButton(presetSmartButton, "Smart Default", ApplySmartDefaultPreset);
+            ConfigurePresetButton(presetKeepAllButton, "Keep All (Both)", ApplyKeepAllPreset);
+            ConfigurePresetButton(presetMirrorMbButton, "Mirror MB", () => ApplyMirrorPreset(PlaylistSide.MusicBee));
+            ConfigurePresetButton(presetMirrorPhoneButton, "Mirror Phone", () => ApplyMirrorPreset(PlaylistSide.Phone));
+
+            massToggleButton.Text = "Mass Toggle ▾";
+            massToggleButton.AutoSize = true;
+            massToggleButton.MinimumSize = new Size(104, 26);
+            massToggleButton.Margin = new Padding(4, 0, 0, 0);
+            massToggleButton.Click += (_, _) => ShowMassToggleMenu();
+
+            presetStrip.Controls.Add(presetSmartButton);
+            presetStrip.Controls.Add(presetKeepAllButton);
+            presetStrip.Controls.Add(presetMirrorMbButton);
+            presetStrip.Controls.Add(presetMirrorPhoneButton);
+            presetStrip.Controls.Add(massToggleButton);
+            tracksPresetRow.Controls.Add(presetStrip, 0, 0);
+
+            tracksFilterRow.Dock = DockStyle.Top;
+            tracksFilterRow.AutoSize = true;
+            tracksFilterRow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            tracksFilterRow.ColumnCount = 2;
+            tracksFilterRow.Margin = new Padding(0);
+            tracksFilterRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            tracksFilterRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            categoryChipBar.Dock = DockStyle.Fill;
+            categoryChipBar.AutoSize = true;
+            categoryChipBar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            categoryChipBar.WrapContents = true;
+            categoryChipBar.Margin = new Padding(0, 2, 0, 0);
+            ConfigureCategoryChip(chipAllButton, "All diffs", TrackCategoryFilter.All);
+            ConfigureCategoryChip(chipAddedMbButton, "+ MB", TrackCategoryFilter.AddedMusicBee);
+            ConfigureCategoryChip(chipAddedPhoneButton, "+ Phone", TrackCategoryFilter.AddedPhone);
+            ConfigureCategoryChip(chipRemovedButton, "− Removed", TrackCategoryFilter.Removed);
+            ConfigureCategoryChip(chipPathButton, "↪ Path fix", TrackCategoryFilter.PathUpdated);
+            ConfigureCategoryChip(chipUnmatchedButton, "⚠ Unmatched", TrackCategoryFilter.Unmatched);
+            categoryChipBar.Controls.Add(chipAllButton);
+            categoryChipBar.Controls.Add(chipAddedMbButton);
+            categoryChipBar.Controls.Add(chipAddedPhoneButton);
+            categoryChipBar.Controls.Add(chipRemovedButton);
+            categoryChipBar.Controls.Add(chipPathButton);
+            categoryChipBar.Controls.Add(chipUnmatchedButton);
+
+            rightFiltersPanel.Anchor = AnchorStyles.Right | AnchorStyles.Top;
+            rightFiltersPanel.AutoSize = true;
+            rightFiltersPanel.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            rightFiltersPanel.WrapContents = false;
+            rightFiltersPanel.Margin = new Padding(8, 0, 0, 0);
+
+            trackSearchBox.AccessibleName = "Filter tracks";
+            trackSearchBox.TextChanged += (_, _) => RenderTrackGrid();
+            trackSearchHost.Margin = new Padding(0, 0, 8, 0);
+
+            diffsOnlyCheck.Text = "Diffs only";
+            diffsOnlyCheck.AutoSize = true;
+            diffsOnlyCheck.Checked = true;
+            diffsOnlyCheck.Margin = new Padding(0, 5, 8, 0);
+            diffsOnlyCheck.CheckedChanged += (_, _) => RenderTrackGrid();
+
+            showPathsCheck.Text = "Paths";
+            showPathsCheck.AutoSize = true;
+            showPathsCheck.Margin = new Padding(0, 5, 0, 0);
+            showPathsCheck.CheckedChanged += (_, _) =>
             {
-                Dock = DockStyle.Top,
-                AutoSize = true,
-                ColumnCount = 3,
-                Padding = new Padding(0, 6, 0, 6)
+                RenderTrackGrid();
+                if (showingOrderTab)
+                {
+                    RenderOrderGrid();
+                }
+
+                if (!restoringLayout)
+                {
+                    controller.UpdateSettings(s => s.ShowFilePaths = showPathsCheck.Checked);
+                }
             };
-            choices.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42F));
-            choices.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 16F));
-            choices.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42F));
 
-            var musicBeeChoices = new FlowLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                AutoSize = true,
-                WrapContents = false
-            };
-            selectAllMusicBeeTracks.Text = "Select all MusicBee";
-            selectAllMusicBeeTracks.AutoSize = true;
-            selectAllMusicBeeTracks.Click += (_, _) => SelectMembershipSide(
-                PlaylistSide.MusicBee,
-                existingOnly: false);
-            selectExistingMusicBeeTracks.Text = "Select existing MusicBee";
-            selectExistingMusicBeeTracks.AutoSize = true;
-            selectExistingMusicBeeTracks.Click += (_, _) => SelectMembershipSide(
-                PlaylistSide.MusicBee,
-                existingOnly: true);
-            musicBeeChoices.Controls.Add(selectAllMusicBeeTracks);
-            musicBeeChoices.Controls.Add(selectExistingMusicBeeTracks);
+            rightFiltersPanel.Controls.Add(trackSearchHost);
+            rightFiltersPanel.Controls.Add(diffsOnlyCheck);
+            rightFiltersPanel.Controls.Add(showPathsCheck);
 
-            var phoneChoices = new FlowLayoutPanel
+            tracksFilterRow.Controls.Add(categoryChipBar, 0, 0);
+            tracksFilterRow.Controls.Add(rightFiltersPanel, 1, 0);
+
+            tbLayout.Controls.Add(tracksPresetRow, 0, 0);
+            tbLayout.Controls.Add(tracksFilterRow, 0, 1);
+            tracksToolbar.Controls.Add(tbLayout);
+
+            // Contextual Multi-Select Banner
+            selectionBanner.Dock = DockStyle.Top;
+            selectionBanner.Height = 36;
+            selectionBanner.Padding = new Padding(10, 4, 10, 4);
+            selectionBanner.Visible = false;
+            selectionBannerRow.Dock = DockStyle.Fill;
+            selectionBannerRow.ColumnCount = 2;
+            selectionBannerRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            selectionBannerRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            selectionBannerLabel.AutoSize = true;
+            selectionBannerLabel.Font = theme.SmallBoldFont;
+            selectionBannerLabel.Anchor = AnchorStyles.Left;
+
+            var selButtons = new FlowLayoutPanel
             {
-                Dock = DockStyle.Fill,
+                Name = "SelectionButtonsFlow",
+                Dock = DockStyle.Right,
                 AutoSize = true,
                 WrapContents = false,
-                FlowDirection = FlowDirection.RightToLeft
+                Margin = new Padding(0)
             };
-            selectAllPhoneTracks.Text = "Select all phone";
-            selectAllPhoneTracks.AutoSize = true;
-            selectAllPhoneTracks.Click += (_, _) => SelectMembershipSide(
-                PlaylistSide.Phone,
-                existingOnly: false);
-            selectExistingPhoneTracks.Text = "Select existing phone";
-            selectExistingPhoneTracks.AutoSize = true;
-            selectExistingPhoneTracks.Click += (_, _) => SelectMembershipSide(
-                PlaylistSide.Phone,
-                existingOnly: true);
-            phoneChoices.Controls.Add(selectAllPhoneTracks);
-            phoneChoices.Controls.Add(selectExistingPhoneTracks);
+            keepSelectedButton.Text = "✓ Keep Selected";
+            keepSelectedButton.AutoSize = true;
+            keepSelectedButton.MinimumSize = new Size(106, 24);
+            keepSelectedButton.Margin = new Padding(0, 1, 5, 0);
+            keepSelectedButton.Click += (_, _) => BulkSetCheckedDecision(keep: true);
 
-            var selectExistingTracks = new Button
+            excludeSelectedButton.Text = "✕ Exclude Selected";
+            excludeSelectedButton.AutoSize = true;
+            excludeSelectedButton.MinimumSize = new Size(116, 24);
+            excludeSelectedButton.Margin = new Padding(0, 1, 5, 0);
+            excludeSelectedButton.Click += (_, _) => BulkSetCheckedDecision(keep: false);
+
+            matchSelectedPairButton.Text = "🔗 Match Pair";
+            matchSelectedPairButton.AutoSize = true;
+            matchSelectedPairButton.MinimumSize = new Size(92, 24);
+            matchSelectedPairButton.Margin = new Padding(0, 1, 5, 0);
+            matchSelectedPairButton.Visible = false;
+            matchSelectedPairButton.Click += async (_, _) => await MatchCheckedPairAsync();
+
+            selectAllVisibleButton.Text = "Select all";
+            selectAllVisibleButton.AutoSize = true;
+            selectAllVisibleButton.MinimumSize = new Size(74, 24);
+            selectAllVisibleButton.Margin = new Padding(0, 1, 5, 0);
+            selectAllVisibleButton.Click += (_, _) => SelectAllVisibleTracks();
+
+            clearSelectionButton.Text = "Clear";
+            clearSelectionButton.AutoSize = true;
+            clearSelectionButton.MinimumSize = new Size(54, 24);
+            clearSelectionButton.Margin = new Padding(0, 1, 0, 0);
+            clearSelectionButton.Click += (_, _) => ClearTrackSelection();
+
+            selButtons.Controls.Add(keepSelectedButton);
+            selButtons.Controls.Add(excludeSelectedButton);
+            selButtons.Controls.Add(matchSelectedPairButton);
+            selButtons.Controls.Add(selectAllVisibleButton);
+            selButtons.Controls.Add(clearSelectionButton);
+
+            selectionBannerRow.Controls.Add(selectionBannerLabel, 0, 0);
+            selectionBannerRow.Controls.Add(selButtons, 1, 0);
+            selectionBanner.Controls.Add(selectionBannerRow);
+
+            ConfigureTrackGrid();
+
+            var trackFooter = new TableLayoutPanel
             {
-                Text = "Select existing both",
+                Dock = DockStyle.Bottom,
                 AutoSize = true,
-                Anchor = AnchorStyles.None
+                ColumnCount = 2,
+                Padding = new Padding(2, 6, 2, 0)
             };
-            selectExistingTracks.Click += (_, _) => SelectExistingMembershipTracks();
+            trackFooter.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            trackFooter.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            trackFooterLeftLabel.Font = theme.SmallFont;
+            trackFooterLeftLabel.AutoSize = true;
+            trackFooterRightLabel.Font = theme.SmallFont;
+            trackFooterRightLabel.AutoSize = true;
+            trackFooterRightLabel.Anchor = AnchorStyles.Right;
+            trackFooter.Controls.Add(trackFooterLeftLabel, 0, 0);
+            trackFooter.Controls.Add(trackFooterRightLabel, 1, 0);
 
-            choices.Controls.Add(musicBeeChoices, 0, 0);
-            choices.Controls.Add(selectExistingTracks, 1, 0);
-            choices.Controls.Add(phoneChoices, 2, 0);
-            return choices;
+            root.Controls.Add(tracksToolbar, 0, 0);
+            root.Controls.Add(selectionBanner, 0, 1);
+            root.Controls.Add(trackGrid, 0, 2);
+            root.Controls.Add(trackFooter, 0, 3);
+            tracksTabPanel.Controls.Add(root);
         }
 
-        private void ConfigureMembershipGrid()
+        private static void ConfigurePresetButton(Button button, string text, Action onClick)
         {
-            membershipGrid.Dock = DockStyle.Fill;
-            membershipGrid.AutoGenerateColumns = false;
-            membershipGrid.AllowUserToAddRows = false;
-            membershipGrid.AllowUserToDeleteRows = false;
-            membershipGrid.RowHeadersVisible = false;
-            membershipGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
-            membershipGrid.MultiSelect = true;
-            membershipGrid.SelectionChanged += (_, _) => UpdateManualMatchButton();
-            membershipGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
-            membershipGrid.Columns.Add(new DataGridViewCheckBoxColumn
+            button.Text = text;
+            button.AutoSize = true;
+            button.MinimumSize = new Size(76, 26);
+            button.Margin = new Padding(0, 0, 4, 2);
+            button.Click += (_, _) => onClick();
+        }
+
+        private void ConfigureCategoryChip(Button button, string text, TrackCategoryFilter filter)
+        {
+            button.Text = text;
+            button.AutoSize = true;
+            button.MinimumSize = new Size(64, 24);
+            button.Margin = new Padding(0, 0, 5, 2);
+            button.Click += (_, _) =>
             {
-                Name = "TakeMusicBee",
+                activeCategoryFilter = filter;
+                RenderTrackGrid();
+            };
+        }
+
+        private void ConfigureTrackGrid()
+        {
+            trackGrid.Dock = DockStyle.Fill;
+            trackGrid.AutoGenerateColumns = false;
+            trackGrid.AllowUserToAddRows = false;
+            trackGrid.AllowUserToDeleteRows = false;
+            trackGrid.AllowUserToResizeRows = false;
+            trackGrid.ReadOnly = true;
+            trackGrid.RowHeadersVisible = false;
+            trackGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            trackGrid.MultiSelect = false;
+            trackGrid.RowTemplate.Height = 29;
+            trackGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            trackGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "Select",
                 HeaderText = string.Empty,
-                FillWeight = 7
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = 30,
+                SortMode = DataGridViewColumnSortMode.NotSortable
             });
-            membershipGrid.Columns.Add(new DataGridViewTextBoxColumn
+            trackGrid.Columns.Add(new DataGridViewTextBoxColumn
             {
-                Name = "MusicBeeTrack",
-                HeaderText = "MusicBee track",
-                FillWeight = 39,
-                ReadOnly = true
+                Name = "Track",
+                HeaderText = "Track — Artist",
+                FillWeight = 42,
+                SortMode = DataGridViewColumnSortMode.Programmatic
             });
-            membershipGrid.Columns.Add(new DataGridViewTextBoxColumn
+            trackGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "Detail",
+                HeaderText = "Album / Detail",
+                FillWeight = 24,
+                SortMode = DataGridViewColumnSortMode.Programmatic
+            });
+            trackGrid.Columns.Add(new DataGridViewTextBoxColumn
             {
                 Name = "Change",
-                HeaderText = string.Empty,
-                FillWeight = 8,
-                ReadOnly = true
+                HeaderText = "Change",
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = 114,
+                SortMode = DataGridViewColumnSortMode.Programmatic
             });
-            membershipGrid.Columns.Add(new DataGridViewTextBoxColumn
+            trackGrid.Columns.Add(new DataGridViewTextBoxColumn
             {
-                Name = "PhoneTrack",
-                HeaderText = "Phone track",
-                FillWeight = 39,
-                ReadOnly = true
+                Name = "Decision",
+                HeaderText = "Decision",
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = 124,
+                SortMode = DataGridViewColumnSortMode.Programmatic
             });
-            membershipGrid.Columns.Add(new DataGridViewCheckBoxColumn
-            {
-                Name = "TakePhone",
-                HeaderText = string.Empty,
-                FillWeight = 7
-            });
-            membershipGrid.CellFormatting += MembershipGridCellFormatting;
-            membershipGrid.CellValueChanged += MembershipGridCellValueChanged;
-            membershipGrid.CurrentCellDirtyStateChanged += MembershipGridDirtyStateChanged;
+            trackGrid.CellPainting += TrackGridCellPainting;
+            trackGrid.CellMouseDown += TrackGridCellMouseDown;
+            trackGrid.ColumnHeaderMouseClick += TrackGridColumnHeaderMouseClick;
+            trackGrid.KeyDown += TrackGridKeyDown;
         }
 
-        private Panel BuildOrderPage()
+        private void BuildOrderTab()
         {
-            orderPage.Dock = DockStyle.Fill;
+            orderTabPanel.Dock = DockStyle.Fill;
             var root = new TableLayoutPanel
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 3,
-                Padding = new Padding(24)
+                RowCount = 4,
+                Padding = new Padding(0, 6, 0, 0)
             };
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            orderBackButton.Text = "← Track choices";
-            orderBackButton.AutoSize = true;
-            orderBackButton.Click += (_, _) => ShowWorkspacePage(membershipPage);
-            var choices = new TableLayoutPanel
+
+            var cards = new TableLayoutPanel
             {
-                Dock = DockStyle.Fill,
-                ColumnCount = 2,
-                RowCount = 3,
-                Padding = new Padding(20)
-            };
-            choices.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
-            choices.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
-            choices.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            choices.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            choices.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            var heading = new Label
-            {
-                Text = "Choose the final playlist order",
+                Dock = DockStyle.Top,
                 AutoSize = true,
-                Font = headingFont
+                ColumnCount = 2,
+                Margin = new Padding(0, 0, 0, 8)
             };
-            musicBeeOrder.Text = "Preserve MusicBee order";
-            musicBeeOrder.AutoSize = true;
-            musicBeeOrder.Margin = new Padding(0, 18, 0, 8);
-            musicBeeOrder.CheckedChanged += (_, _) => RenderOrderComparison();
-            phoneOrder.Text = "Preserve phone order";
-            phoneOrder.AutoSize = true;
-            phoneOrder.Margin = new Padding(0, 18, 0, 8);
-            ConfigureOrderComparisonGrid();
-            choices.Controls.Add(heading, 0, 0);
-            choices.SetColumnSpan(heading, 2);
-            choices.Controls.Add(musicBeeOrder, 0, 1);
-            choices.Controls.Add(phoneOrder, 1, 1);
-            choices.Controls.Add(orderComparisonGrid, 0, 2);
-            choices.SetColumnSpan(orderComparisonGrid, 2);
-            confirmDraftButton.Text = "Confirm changes";
-            confirmDraftButton.AutoSize = true;
-            confirmDraftButton.Anchor = AnchorStyles.Right;
-            confirmDraftButton.Click += (_, _) => ConfirmDraft();
-            root.Controls.Add(orderBackButton, 0, 0);
-            root.Controls.Add(choices, 0, 1);
-            root.Controls.Add(confirmDraftButton, 0, 2);
-            orderPage.Controls.Add(root);
-            return orderPage;
+            cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+            cards.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
+
+            ConfigureOrderCard(
+                orderMbCard,
+                orderMbRadio,
+                "Preserve MusicBee Order",
+                "Uses desktop order; newly kept phone tracks are anchored near matching neighbors.",
+                PlaylistSide.MusicBee,
+                new Padding(0, 0, 6, 0));
+            ConfigureOrderCard(
+                orderPhoneCard,
+                orderPhoneRadio,
+                "Preserve Phone Order",
+                "Uses shmemplay order; newly kept MusicBee tracks are anchored near matching neighbors.",
+                PlaylistSide.Phone,
+                new Padding(6, 0, 0, 0));
+
+            cards.Controls.Add(orderMbCard, 0, 0);
+            cards.Controls.Add(orderPhoneCard, 1, 0);
+
+            var filterRow = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                ColumnCount = 2,
+                Margin = new Padding(0, 0, 0, 6)
+            };
+            filterRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            filterRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            movedOnlyCheck.Text = "Moved tracks only";
+            movedOnlyCheck.AutoSize = true;
+            movedOnlyCheck.Checked = true;
+            movedOnlyCheck.Margin = new Padding(0, 4, 12, 0);
+            movedOnlyCheck.CheckedChanged += (_, _) => RenderOrderGrid();
+
+            orderSearchBox.AccessibleName = "Filter order preview";
+            orderSearchBox.TextChanged += (_, _) => RenderOrderGrid();
+
+            filterRow.Controls.Add(movedOnlyCheck, 0, 0);
+            filterRow.Controls.Add(orderSearchHost, 1, 0);
+
+            orderGrid.Dock = DockStyle.Fill;
+            orderGrid.AutoGenerateColumns = false;
+            orderGrid.AllowUserToAddRows = false;
+            orderGrid.AllowUserToDeleteRows = false;
+            orderGrid.AllowUserToResizeRows = false;
+            orderGrid.ReadOnly = true;
+            orderGrid.RowHeadersVisible = false;
+            orderGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            orderGrid.MultiSelect = false;
+            orderGrid.RowTemplate.Height = 29;
+            orderGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            orderGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "FinalPos",
+                HeaderText = "#",
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = 48
+            });
+            orderGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "OrderTrack",
+                HeaderText = "Final Track — Artist",
+                FillWeight = 62
+            });
+            orderGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "MoveRange",
+                HeaderText = "Position",
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = 104
+            });
+            orderGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "ShiftBadge",
+                HeaderText = "Shift",
+                AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+                Width = 114
+            });
+            orderGrid.CellPainting += OrderGridCellPainting;
+
+            orderFooterLabel.Font = theme.SmallFont;
+            orderFooterLabel.AutoSize = true;
+            orderFooterLabel.Padding = new Padding(2, 6, 2, 0);
+
+            root.Controls.Add(cards, 0, 0);
+            root.Controls.Add(filterRow, 0, 1);
+            root.Controls.Add(orderGrid, 0, 2);
+            root.Controls.Add(orderFooterLabel, 0, 3);
+            orderTabPanel.Controls.Add(root);
         }
 
-        private void ConfigureOrderComparisonGrid()
+        private void ConfigureOrderCard(
+            Panel card,
+            RadioButton radio,
+            string title,
+            string description,
+            PlaylistSide side,
+            Padding margin)
         {
-            orderComparisonGrid.Dock = DockStyle.Fill;
-            orderComparisonGrid.AutoGenerateColumns = false;
-            orderComparisonGrid.AllowUserToAddRows = false;
-            orderComparisonGrid.AllowUserToDeleteRows = false;
-            orderComparisonGrid.ReadOnly = true;
-            orderComparisonGrid.RowHeadersVisible = false;
-            orderComparisonGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
-            orderComparisonGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
-            orderComparisonGrid.Columns.Add(new DataGridViewTextBoxColumn
+            card.Dock = DockStyle.Fill;
+            card.AutoSize = true;
+            card.Padding = new Padding(12, 9, 12, 9);
+            card.Margin = margin;
+            card.Cursor = Cursors.Hand;
+
+            radio.Text = title;
+            radio.Font = theme.BoldFont;
+            radio.AutoSize = true;
+            radio.Dock = DockStyle.Top;
+            radio.CheckedChanged += (_, _) =>
             {
-                Name = "MusicBeePosition",
-                HeaderText = "#",
-                FillWeight = 6
-            });
-            orderComparisonGrid.Columns.Add(new DataGridViewTextBoxColumn
+                if (radio.Checked)
+                {
+                    SetSelectedOrderSide(side);
+                }
+            };
+
+            var desc = new Label
             {
-                Name = "MusicBeeOrder",
-                HeaderText = "MusicBee order",
-                FillWeight = 44
-            });
-            orderComparisonGrid.Columns.Add(new DataGridViewTextBoxColumn
+                Name = "OrderCardDesc",
+                Text = description,
+                Font = theme.SmallFont,
+                AutoSize = true,
+                Dock = DockStyle.Top,
+                Padding = new Padding(18, 2, 0, 0)
+            };
+
+            void SelectCard(object? sender, EventArgs e)
             {
-                Name = "PhonePosition",
-                HeaderText = "#",
-                FillWeight = 6
-            });
-            orderComparisonGrid.Columns.Add(new DataGridViewTextBoxColumn
-            {
-                Name = "PhoneOrder",
-                HeaderText = "Phone order",
-                FillWeight = 44
-            });
+                if (!busy && radio.Enabled)
+                {
+                    radio.Checked = true;
+                }
+            }
+
+            card.Click += SelectCard;
+            desc.Click += SelectCard;
+            card.Controls.Add(desc);
+            card.Controls.Add(radio);
         }
 
         private TableLayoutPanel BuildFooter()
         {
             var footer = new TableLayoutPanel
             {
+                Name = "AppFooter",
                 Dock = DockStyle.Bottom,
                 AutoSize = true,
-                ColumnCount = 3,
-                Padding = new Padding(0, 6, 0, 0)
+                ColumnCount = 2,
+                Padding = new Padding(14, 10, 14, 10)
             };
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            activityLabel.Text = "Ready";
-            activityLabel.AutoSize = true;
-            activityLabel.Margin = new Padding(2, 9, 8, 0);
-            cancelButton.Text = "Cancel";
-            cancelButton.AutoSize = true;
-            cancelButton.Enabled = false;
-            cancelButton.Click += (_, _) => operation?.Cancel();
-            applyAllButton.Text = "Apply All Changes";
+
+            footerSummaryLabel.Text = "No playlists staged";
+            footerSummaryLabel.AutoSize = true;
+            footerSummaryLabel.Anchor = AnchorStyles.Left;
+
+            applyAllButton.Text = "Apply Changes…";
             applyAllButton.AutoSize = true;
+            applyAllButton.MinimumSize = new Size(148, 32);
             applyAllButton.Enabled = false;
             applyAllButton.Click += async (_, _) => await ApplyAllAsync();
-            footer.Controls.Add(activityLabel, 0, 0);
-            footer.Controls.Add(cancelButton, 1, 0);
-            footer.Controls.Add(applyAllButton, 2, 0);
+
+            footer.Controls.Add(footerSummaryLabel, 0, 0);
+            footer.Controls.Add(applyAllButton, 1, 0);
             return footer;
         }
 
-        private void ShowWorkspacePage(Control page)
+        private void ApplyCustomThemeStyles()
         {
-            landingPage.Visible = page == landingPage;
-            membershipPage.Visible = page == membershipPage;
-            orderPage.Visible = page == orderPage;
-            page.BringToFront();
-            playlistSearch.Enabled = page == landingPage;
-            applyAllButton.Visible = page == landingPage;
-            modernSubtitle.Text = page == landingPage || selectedPlaylistRow == null
-                ? "MusicBee  ↔  Phone"
-                : selectedPlaylistRow.DisplayName + "  ·  MusicBee  ↔  Phone";
+            BackColor = theme.Background;
+            ForeColor = theme.Foreground;
+            splitContainer.BackColor = theme.SubtleBorder;
+            splitContainer.Panel1.BackColor = theme.Background;
+            splitContainer.Panel2.BackColor = theme.Background;
+
+            playlistSearchHost.BackColor = theme.Surface;
+            playlistSearchBox.BackColor = theme.Surface;
+            trackSearchHost.BackColor = theme.Surface;
+            trackSearchBox.BackColor = theme.Surface;
+            orderSearchHost.BackColor = theme.Surface;
+            orderSearchBox.BackColor = theme.Surface;
+
+            devicePillLabel.BackColor = theme.Surface;
+            devicePillLabel.ForeColor = theme.Muted;
+            devicePillLabel.Paint += (_, e) =>
+            {
+                using (var pen = new Pen(theme.SubtleBorder, 1F))
+                {
+                    e.Graphics.DrawRectangle(pen, 0, 0, devicePillLabel.Width - 1, devicePillLabel.Height - 1);
+                }
+            };
+
+            Color bannerTint = theme.SoftFill(theme.Accent);
+            busyBanner.BackColor = bannerTint;
+            busyBannerRow.BackColor = bannerTint;
+            busyLabel.BackColor = bannerTint;
+            busyLabel.ForeColor = theme.Foreground;
+            theme.StyleSemanticButton(cancelButton, theme.DangerColor);
+
+            selectionBanner.BackColor = bannerTint;
+            selectionBannerRow.BackColor = bannerTint;
+            selectionBannerLabel.BackColor = bannerTint;
+            selectionBannerLabel.ForeColor = theme.Accent;
+            foreach (Control c in Controls.Find("SelectionButtonsFlow", true))
+            {
+                c.BackColor = bannerTint;
+            }
+            selectionBanner.Paint += (_, e) =>
+            {
+                using (var pen = new Pen(theme.SoftBorder(theme.Accent), 1F))
+                {
+                    e.Graphics.DrawRectangle(pen, 0, 0, selectionBanner.Width - 1, selectionBanner.Height - 1);
+                }
+            };
+            theme.StyleSemanticButton(keepSelectedButton, theme.SuccessColor);
+            theme.StyleSemanticButton(excludeSelectedButton, theme.DangerColor);
+            theme.StyleSemanticButton(matchSelectedPairButton, theme.WarningColor);
+            theme.StyleGhostButton(clearSelectionButton, subtleBorder: true);
+
+            theme.StyleGhostButton(historyButton, subtleBorder: true);
+            theme.StyleGhostButton(settingsButton, subtleBorder: true);
+            theme.StylePrimaryButton(applyAllButton);
+            theme.StyleSemanticButton(deletePlaylistButton, theme.DangerColor);
+            theme.StyleGhostButton(unstagePlaylistButton, subtleBorder: true);
+            theme.StyleGhostButton(ignorePlaylistButton, subtleBorder: true);
+
+            detailMetaLabel.ForeColor = theme.Muted;
+            detailEmptyBody.ForeColor = theme.Muted;
+            trackFooterLeftLabel.ForeColor = theme.Muted;
+            trackFooterRightLabel.ForeColor = theme.Muted;
+            orderFooterLabel.ForeColor = theme.Muted;
+            footerSummaryLabel.ForeColor = theme.Muted;
+
+            Control? appFooter = Controls.Find("AppFooter", true).FirstOrDefault();
+            if (appFooter != null)
+            {
+                appFooter.BackColor = theme.SurfaceAlt;
+                footerSummaryLabel.BackColor = theme.SurfaceAlt;
+                appFooter.Paint += (_, e) =>
+                {
+                    using (var pen = new Pen(theme.SubtleBorder, 1F))
+                    {
+                        e.Graphics.DrawLine(pen, 0, 0, appFooter.Width, 0);
+                    }
+                };
+            }
+
+            Control? topHeader = Controls.Find("TopHeader", true).FirstOrDefault();
+            if (topHeader != null)
+            {
+                topHeader.Paint += (_, e) =>
+                {
+                    using (var pen = new Pen(theme.SubtleBorder, 1F))
+                    {
+                        e.Graphics.DrawLine(pen, 0, topHeader.Height - 1, topHeader.Width, topHeader.Height - 1);
+                    }
+                };
+            }
+
+            theme.ApplyContextMenu(refreshMenu);
+            theme.ApplyContextMenu(bulkPlaylistsMenu);
+            theme.ApplyContextMenu(playlistContextMenu);
+            theme.ApplyContextMenu(massToggleMenu);
+            theme.ApplyContextMenu(trackContextMenu);
+
+            StyleOrderCardVisuals();
         }
 
-        private async Task RefreshAsync()
+        private async Task RefreshAsync(bool reloadPhoneSnapshot)
         {
             if (busy)
             {
                 return;
             }
 
-            selectedPlaylistRow = null;
-            membershipGrid.Rows.Clear();
-            orderComparisonGrid.Rows.Clear();
-            ShowWorkspacePage(landingPage);
+            string? previousSelectedId = selectedPlaylistRow?.RowId;
             var progress = new Progress<HarnessOperationProgress>(update =>
             {
                 if (!IsDisposed)
                 {
-                    activityLabel.Text = update.Percentage + "% - " + update.Status;
+                    progressBar.Percentage = update.Percentage;
+                    busyLabel.Text = update.Percentage + "% — " + update.Status;
                 }
             });
+
             await RunOperationAsync(
-                "0% - Starting",
+                reloadPhoneSnapshot
+                    ? "0% — Scanning MusicBee and phone playlists…"
+                    : "0% — Re-reading MusicBee playlists…",
                 token => Task.Run(() =>
                 {
                     token.ThrowIfCancellationRequested();
-                    return controller.RefreshPlaylistRows(progress, cancellationToken: token);
+                    return controller.RefreshPlaylistRows(
+                        progress,
+                        reloadPhoneSnapshot: reloadPhoneSnapshot,
+                        cancellationToken: token);
                 }, token),
                 result =>
                 {
                     playlistRows = result;
-                    UpdateDraftFreshness(requireConfirmation: true);
-                    RenderPlaylistRows();
+                    UpdateDraftFreshness(requireConfirmation: reloadPhoneSnapshot);
+                    UpdateDevicePill();
+                    RestoreSelectedPlaylist(previousSelectedId);
+                    RenderPlaylistList();
+                    RenderDetailPane();
                     RefreshCompleted?.Invoke(this, EventArgs.Empty);
                 },
                 onFailureOrCancel: () =>
                 {
                     playlistRows = controller.LoadedRows;
                     UpdateDraftFreshness();
-                    RenderPlaylistRows();
+                    UpdateDevicePill();
+                    RestoreSelectedPlaylist(previousSelectedId);
+                    RenderPlaylistList();
+                    RenderDetailPane();
                 });
         }
 
-        private void RenderPlaylistRows()
+        private void UpdateDevicePill()
         {
-            string filter = playlistSearch.Text.Trim();
-            string? selectedRowId = playlistGrid.CurrentRow?.Tag is HarnessPlaylistRow selected
-                ? selected.RowId
-                : null;
-            string? currentColumnName = playlistGrid.CurrentCell == null
-                ? null
-                : playlistGrid.Columns[playlistGrid.CurrentCell.ColumnIndex].Name;
-            string? firstVisibleRowId = null;
-            int horizontalOffset = playlistGrid.HorizontalScrollingOffset;
-            if (playlistGrid.FirstDisplayedScrollingRowIndex >= 0)
+            string device = controller.Settings.DeviceName;
+            if (busy)
             {
-                firstVisibleRowId =
-                    playlistGrid.Rows[playlistGrid.FirstDisplayedScrollingRowIndex].Tag
-                        is HarnessPlaylistRow firstVisible
-                    ? firstVisible.RowId
-                    : null;
+                devicePillLabel.Text = "● " + device + " · Scanning over ADB…";
+                devicePillLabel.ForeColor = theme.Accent;
+                return;
             }
 
-            playlistGrid.Rows.Clear();
-            foreach (HarnessPlaylistRow row in playlistRows.Where(item =>
-                filter.Length == 0
-                || item.DisplayName.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0))
+            if (controller.LastPhoneSnapshotTime.HasValue)
             {
-                PlaylistReviewDraft? draft = reviewDrafts.TryGetValue(
-                    row.RowId,
-                    out PlaylistReviewDraft value)
-                    ? value
-                    : null;
-                int index = playlistGrid.Rows.Add(
-                    draft?.Action == PlaylistLandingAction.TakeMusicBee
-                        && draft.IsConfirmed
-                        && !draft.IsStale,
-                    row.MusicBeeName ?? "(blank — delete from phone)",
-                    draft?.IsStale == true
-                        ? "REVIEW STALE"
-                        : draft != null
-                            && draft.Action != PlaylistLandingAction.None
-                            && !draft.IsConfirmed
-                            ? "REVIEW AGAIN AFTER REFRESH"
-                            : draft?.Action == PlaylistLandingAction.Custom
-                                ? "CUSTOM"
-                                : row.StatusText,
-                    row.PhoneName ?? "(blank — delete from MusicBee)",
-                    draft?.Action == PlaylistLandingAction.TakePhone
-                        && draft.IsConfirmed
-                        && !draft.IsStale);
-                playlistGrid.Rows[index].Tag = row;
-                playlistGrid.Rows[index].ReadOnly = row.Diff == null;
-            }
-
-            DataGridViewRow? restoredSelection = playlistGrid.Rows
-                .Cast<DataGridViewRow>()
-                .FirstOrDefault(item =>
-                    item.Tag is HarnessPlaylistRow row
-                    && string.Equals(row.RowId, selectedRowId, StringComparison.Ordinal));
-            if (restoredSelection != null)
-            {
-                int columnIndex = currentColumnName == null
-                    ? 0
-                    : playlistGrid.Columns[currentColumnName]?.Index ?? 0;
-                playlistGrid.CurrentCell = restoredSelection.Cells[columnIndex];
-                restoredSelection.Selected = true;
+                string stamp = controller.LastPhoneSnapshotTime.Value
+                    .ToLocalTime()
+                    .ToString("h:mm tt", CultureInfo.CurrentCulture);
+                devicePillLabel.Text = "● " + device + " · Snapshot " + stamp;
+                devicePillLabel.ForeColor = theme.Foreground;
             }
             else
             {
-                playlistGrid.ClearSelection();
-                playlistGrid.CurrentCell = null;
-            }
-
-            DataGridViewRow? restoredFirstVisible = playlistGrid.Rows
-                .Cast<DataGridViewRow>()
-                .FirstOrDefault(item =>
-                    item.Tag is HarnessPlaylistRow row
-                    && string.Equals(row.RowId, firstVisibleRowId, StringComparison.Ordinal));
-            if (restoredFirstVisible != null)
-            {
-                playlistGrid.FirstDisplayedScrollingRowIndex = restoredFirstVisible.Index;
-            }
-
-            playlistGrid.HorizontalScrollingOffset = horizontalOffset;
-            SetActionState();
-            activityLabel.Text = playlistRows.Count + " playlist pairs";
-        }
-
-        private void PlaylistGridCellContentClick(object? sender, DataGridViewCellEventArgs e)
-        {
-            if (e.RowIndex < 0 || e.ColumnIndex < 0)
-            {
-                return;
-            }
-
-            if (!(playlistGrid.Rows[e.RowIndex].Tag is HarnessPlaylistRow row))
-            {
-                return;
-            }
-
-            if (playlistGrid.Columns[e.ColumnIndex].Name == "TakeMusicBee")
-            {
-                SetLandingAction(row, PlaylistLandingAction.TakeMusicBee);
-            }
-            else if (playlistGrid.Columns[e.ColumnIndex].Name == "TakePhone")
-            {
-                SetLandingAction(row, PlaylistLandingAction.TakePhone);
+                devicePillLabel.Text = "● " + device + " · Not scanned";
+                devicePillLabel.ForeColor = theme.Muted;
             }
         }
 
-        private void SetLandingAction(HarnessPlaylistRow row, PlaylistLandingAction action)
+        private void RestoreSelectedPlaylist(string? rowId)
         {
-            if (row.Diff == null)
-            {
-                return;
-            }
+            selectedPlaylistRow = string.IsNullOrEmpty(rowId)
+                ? null
+                : playlistRows.FirstOrDefault(item => string.Equals(item.RowId, rowId, StringComparison.Ordinal));
+            checkedOccurrenceKeys.Clear();
+            lastCheckedTrackRowIndex = -1;
+        }
 
-            PlaylistReviewDraft draft = GetOrCreateDraft(row);
-            draft.Action = draft.Action == action && draft.IsConfirmed
-                ? PlaylistLandingAction.None
-                : action;
-            draft.OrderSide = draft.Action == PlaylistLandingAction.TakeMusicBee
-                ? PlaylistSide.MusicBee
-                : draft.Action == PlaylistLandingAction.TakePhone
-                    ? PlaylistSide.Phone
-                    : (PlaylistSide?)null;
-            draft.IsConfirmed = draft.Action != PlaylistLandingAction.None
-                && draft.Action != PlaylistLandingAction.Custom;
-            draft.IsDeletion = draft.Action != PlaylistLandingAction.None
+        private void ShowRefreshMenu()
+        {
+            refreshMenu.Items.Clear();
+            var fullItem = new ToolStripMenuItem("Full Refresh (MusicBee + Phone ADB)   F5");
+            fullItem.Click += async (_, _) => await RefreshAsync(reloadPhoneSnapshot: true);
+            var localItem = new ToolStripMenuItem("Re-read MusicBee Only (Instant)   Ctrl+R")
+            {
+                Enabled = controller.HasPhoneSnapshot
+            };
+            localItem.Click += async (_, _) => await RefreshAsync(reloadPhoneSnapshot: false);
+            refreshMenu.Items.Add(fullItem);
+            refreshMenu.Items.Add(localItem);
+            refreshMenu.Show(refreshButton, new Point(0, refreshButton.Height + 2));
+        }
+
+        private void ShowBulkPlaylistsMenu()
+        {
+            bulkPlaylistsMenu.Items.Clear();
+
+            int autoCount = playlistRows.Count(row =>
+                !controller.IsPlaylistIgnored(row.RowId)
+                && row.IsAutoPlaylist
+                && row.Diff != null
+                && row.VisualState != HarnessPlaylistVisualState.Unchanged);
+            var stageAuto = new ToolStripMenuItem(
+                "Stage all Auto-Playlists → Phone (" + autoCount + ")")
+            {
+                Enabled = autoCount > 0
+            };
+            stageAuto.Click += (_, _) => BulkStagePlaylists(
+                row => row.IsAutoPlaylist && row.VisualState != HarnessPlaylistVisualState.Unchanged,
+                PlaylistLandingAction.TakeMusicBee);
+
+            int pathCount = playlistRows.Count(row =>
+                !controller.IsPlaylistIgnored(row.RowId)
+                && row.Diff?.Kind == PlaylistDifferenceKind.PhonePath);
+            var stagePaths = new ToolStripMenuItem(
+                "Stage all \"Phone path updated\" fixes (" + pathCount + ")")
+            {
+                Enabled = pathCount > 0
+            };
+            stagePaths.Click += (_, _) => BulkStagePlaylists(
+                row => row.Diff?.Kind == PlaylistDifferenceKind.PhonePath,
+                PlaylistLandingAction.TakeMusicBee);
+
+            int mbOnlyCount = playlistRows.Count(row =>
+                !controller.IsPlaylistIgnored(row.RowId)
                 && !row.IsPaired
-                && ((row.MusicBeePlaylistId != null
-                        && draft.Action == PlaylistLandingAction.TakePhone)
-                    || (row.MusicBeePlaylistId == null
-                        && draft.Action == PlaylistLandingAction.TakeMusicBee));
-            SaveReviewDrafts();
-            RenderPlaylistRows();
-        }
-
-        private void PlaylistGridCellDoubleClick(object? sender, DataGridViewCellEventArgs e)
-        {
-            if (e.RowIndex < 0 || e.ColumnIndex < 0)
+                && row.MusicBeePlaylistId != null
+                && row.Diff != null);
+            var stageMbOnly = new ToolStripMenuItem(
+                "Stage all MusicBee-only → Phone (" + mbOnlyCount + ")")
             {
-                return;
-            }
+                Enabled = mbOnlyCount > 0
+            };
+            stageMbOnly.Click += (_, _) => BulkStagePlaylists(
+                row => !row.IsPaired && row.MusicBeePlaylistId != null,
+                PlaylistLandingAction.TakeMusicBee);
 
-            string columnName = playlistGrid.Columns[e.ColumnIndex].Name;
-            if (columnName == "TakeMusicBee" || columnName == "TakePhone")
+            int stagedCount = GetConfirmedStagedDrafts().Count;
+            var clearStaged = new ToolStripMenuItem(
+                "Clear all staged (" + stagedCount + ")")
             {
-                return;
-            }
-
-            if (!(playlistGrid.Rows[e.RowIndex].Tag is HarnessPlaylistRow row)
-                || !row.IsPaired
-                || row.Diff == null)
+                Enabled = stagedCount > 0
+            };
+            clearStaged.Click += (_, _) =>
             {
-                return;
-            }
-
-            selectedPlaylistRow = row;
-            GetOrCreateDraft(row);
-            RenderMembershipRows();
-            ShowWorkspacePage(membershipPage);
-        }
-
-        private PlaylistReviewDraft GetOrCreateDraft(HarnessPlaylistRow row)
-        {
-            if (reviewDrafts.TryGetValue(row.RowId, out PlaylistReviewDraft draft)
-                && string.Equals(draft.MusicBeeChecksum, row.MusicBeeChecksum, StringComparison.Ordinal)
-                && string.Equals(draft.PhoneChecksum, row.PhoneChecksum, StringComparison.Ordinal))
-            {
-                draft.IsStale = false;
-                return draft;
-            }
-
-            draft = PlaylistReviewDraft.Create(row);
-            reviewDrafts[row.RowId] = draft;
-            SaveReviewDrafts();
-            return draft;
-        }
-
-        private void LoadReviewDrafts()
-        {
-            if (reviewDraftStore == null)
-            {
-                return;
-            }
-
-            try
-            {
-                foreach (PersistedPlaylistReviewDraft persisted in reviewDraftStore.Load())
+                foreach (PlaylistReviewDraft draft in reviewDrafts.Values)
                 {
-                    PlaylistReviewDraft? draft = PlaylistReviewDraft.FromPersisted(persisted);
-                    if (draft != null)
-                    {
-                        reviewDrafts[draft.RowId] = draft;
-                    }
-                }
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
-        }
-
-        private void UpdateDraftFreshness(bool requireConfirmation = false)
-        {
-            foreach (PlaylistReviewDraft draft in reviewDrafts.Values)
-            {
-                if (requireConfirmation)
-                {
+                    draft.Action = PlaylistLandingAction.None;
                     draft.IsConfirmed = false;
+                    draft.IsDeletion = false;
                 }
 
-                HarnessPlaylistRow? row = playlistRows.FirstOrDefault(item =>
-                    string.Equals(item.RowId, draft.RowId, StringComparison.Ordinal));
-                draft.IsStale = row == null
-                    || row.Diff == null
-                    || !string.Equals(
-                        draft.MusicBeeChecksum,
-                        row.MusicBeeChecksum,
-                        StringComparison.Ordinal)
-                    || !string.Equals(
-                        draft.PhoneChecksum,
-                        row.PhoneChecksum,
-                        StringComparison.Ordinal);
-            }
-        }
-
-        private void SaveReviewDrafts()
-        {
-            try
-            {
-                reviewDraftStore?.Save(reviewDrafts.Values.Select(item => item.ToPersisted()));
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
-        }
-
-        private void RenderMembershipRows()
-        {
-            HarnessPlaylistRow? row = selectedPlaylistRow;
-            if (row?.Diff == null)
-            {
-                membershipGrid.Rows.Clear();
-                return;
-            }
-
-            PlaylistReviewDraft draft = GetOrCreateDraft(row);
-            updatingMembershipGrid = true;
-            try
-            {
-                membershipGrid.Rows.Clear();
-                foreach (PlaylistOccurrence occurrence in row.Diff.Occurrences)
-                {
-                    OccurrenceChoice choice = draft.ChoiceFor(occurrence);
-                    if (!showMatchingTracks.Checked
-                        && occurrence.Membership == OccurrenceMembership.Both
-                        && !occurrence.HasPhonePathDifference
-                        && !occurrence.IsChoiceBlocked(choice, out _))
-                    {
-                        continue;
-                    }
-                    string marker = occurrence.HasPhonePathDifference
-                        ? "Path →"
-                        : occurrence.Change == PlaylistOccurrenceChange.Unchanged
-                            ? "="
-                            : occurrence.Change == PlaylistOccurrenceChange.AddedInMusicBee
-                                ? "MusicBee +"
-                                : occurrence.Change == PlaylistOccurrenceChange.AddedOnPhone
-                                    ? "Phone +"
-                                    : occurrence.Change == PlaylistOccurrenceChange.RemovedFromMusicBee
-                                        ? "MusicBee −"
-                                        : "Phone −";
-                    int index = membershipGrid.Rows.Add(
-                        choice == OccurrenceChoice.MusicBee,
-                        occurrence.MusicBeeEntry?.SourceValue ?? string.Empty,
-                        marker,
-                        occurrence.PhoneEntry?.SourceValue ?? string.Empty,
-                        choice == OccurrenceChoice.Phone);
-                    membershipGrid.Rows[index].Tag = occurrence;
-                    bool musicBeeBlocked = occurrence.IsChoiceBlocked(
-                        OccurrenceChoice.MusicBee,
-                        out string? musicBeeReason);
-                    bool phoneBlocked = occurrence.IsChoiceBlocked(
-                        OccurrenceChoice.Phone,
-                        out string? phoneReason);
-                    membershipGrid.Rows[index].Cells["TakeMusicBee"].ReadOnly = musicBeeBlocked;
-                    membershipGrid.Rows[index].Cells["TakeMusicBee"].ToolTipText =
-                        musicBeeReason ?? string.Empty;
-                    membershipGrid.Rows[index].Cells["TakePhone"].ReadOnly = phoneBlocked;
-                    membershipGrid.Rows[index].Cells["TakePhone"].ToolTipText =
-                        phoneReason ?? string.Empty;
-                    string resolutionReason =
-                        occurrence.PhoneEntry?.UnavailableReason ?? string.Empty;
-                    membershipGrid.Rows[index].Cells["PhoneTrack"].ToolTipText =
-                        resolutionReason;
-                    membershipGrid.Rows[index].Cells["Change"].ToolTipText =
-                        resolutionReason.Length > 0
-                            ? resolutionReason
-                            : occurrence.HasPhonePathDifference
-                                ? "The phone playlist contains an old path. Applying this custom "
-                                    + "review writes the current phone media path."
-                                : DescribeOccurrenceChange(occurrence.Change);
-                }
-            }
-            finally
-            {
-                updatingMembershipGrid = false;
-            }
-        }
-
-        private List<PlaylistOccurrence> SelectedMatchRows() => membershipGrid.SelectedRows
-            .Cast<DataGridViewRow>()
-            .Select(row => row.Tag)
-            .OfType<PlaylistOccurrence>()
-            .ToList();
-
-        private void UpdateManualMatchButton()
-        {
-            List<PlaylistOccurrence> selected = SelectedMatchRows();
-            matchTracksButton.Enabled = !busy
-                && selected.Count == 2
-                && selected.Count(row => row.Membership == OccurrenceMembership.MusicBeeOnly) == 1
-                && selected.Count(row => row.Membership == OccurrenceMembership.PhoneOnly) == 1;
-        }
-
-        private async Task MatchSelectedTracksAsync()
-        {
-            List<PlaylistOccurrence> selected = SelectedMatchRows();
-            if (busy || selectedPlaylistRow == null || selected.Count != 2)
-            {
-                return;
-            }
-
-            PlaylistOccurrence? musicBee = selected.SingleOrDefault(
-                row => row.Membership == OccurrenceMembership.MusicBeeOnly);
-            PlaylistOccurrence? phone = selected.SingleOrDefault(
-                row => row.Membership == OccurrenceMembership.PhoneOnly);
-            if (musicBee == null || phone == null)
-            {
-                return;
-            }
-
-            string rowId = selectedPlaylistRow.RowId;
-            IReadOnlyList<HarnessPlaylistRow> previousRows = playlistRows;
-            membershipGrid.EndEdit();
-            await RunOperationAsync(
-                "Saving manual track match",
-                token => Task.Run(() =>
-                {
-                    token.ThrowIfCancellationRequested();
-                    controller.MatchTracksManually(rowId, musicBee.Key, phone.Key);
-                    return controller.RefreshPlaylistRows(
-                        reloadPhoneSnapshot: false,
-                        cancellationToken: token);
-                }, token),
-                result =>
-                {
-                    foreach (HarnessPlaylistRow row in result)
-                    {
-                        HarnessPlaylistRow? previous = previousRows.FirstOrDefault(
-                            item => item.RowId == row.RowId);
-                        if (!(previous?.Diff?.Occurrences.Select(item => item.Key)
-                                ?? Enumerable.Empty<string>())
-                            .SequenceEqual(
-                                row.Diff?.Occurrences.Select(item => item.Key)
-                                    ?? Enumerable.Empty<string>()))
-                        {
-                            reviewDrafts.Remove(row.RowId);
-                        }
-                    }
-
-                    playlistRows = result;
-                    UpdateDraftFreshness();
-                    SaveReviewDrafts();
-                    RenderPlaylistRows();
-                    selectedPlaylistRow = result.FirstOrDefault(row => row.RowId == rowId);
-                    if (showMatchingTracks.Checked)
-                    {
-                        RenderMembershipRows();
-                    }
-                    else
-                    {
-                        showMatchingTracks.Checked = true;
-                    }
-
-                    ShowWorkspacePage(selectedPlaylistRow?.Diff != null ? membershipPage : landingPage);
-                },
-                completeWhenCancelled: true);
-        }
-
-        private static string DescribeOccurrenceChange(PlaylistOccurrenceChange change) =>
-            change == PlaylistOccurrenceChange.AddedInMusicBee
-                ? "Added to the MusicBee playlist since the accepted baseline."
-                : change == PlaylistOccurrenceChange.AddedOnPhone
-                    ? "Added to the phone playlist since the accepted baseline."
-                    : change == PlaylistOccurrenceChange.RemovedFromMusicBee
-                        ? "Removed from the MusicBee playlist since the accepted baseline. "
-                            + "It is excluded by default so the phone playlist removal is propagated."
-                        : change == PlaylistOccurrenceChange.RemovedFromPhone
-                            ? "Removed from the phone playlist since the accepted baseline. "
-                                + "It is excluded by default so the MusicBee playlist removal is propagated."
-                            : "Present in both playlists.";
-
-        private void MembershipGridDirtyStateChanged(object? sender, EventArgs e)
-        {
-            if (membershipGrid.IsCurrentCellDirty)
-            {
-                membershipGrid.CommitEdit(DataGridViewDataErrorContexts.Commit);
-            }
-        }
-
-        private void MembershipGridCellValueChanged(object? sender, DataGridViewCellEventArgs e)
-        {
-            if (updatingMembershipGrid
-                || e.RowIndex < 0
-                || (membershipGrid.Columns[e.ColumnIndex].Name != "TakeMusicBee"
-                    && membershipGrid.Columns[e.ColumnIndex].Name != "TakePhone")
-                || selectedPlaylistRow == null)
-            {
-                return;
-            }
-
-            if (!(membershipGrid.Rows[e.RowIndex].Tag is PlaylistOccurrence occurrence))
-            {
-                return;
-            }
-
-            PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
-            string columnName = membershipGrid.Columns[e.ColumnIndex].Name;
-            bool selected = Convert.ToBoolean(
-                membershipGrid.Rows[e.RowIndex].Cells[columnName].Value,
-                CultureInfo.InvariantCulture);
-            OccurrenceChoice choice = columnName == "TakeMusicBee"
-                ? OccurrenceChoice.MusicBee
-                : OccurrenceChoice.Phone;
-            updatingMembershipGrid = true;
-            try
-            {
-                if (selected)
-                {
-                    if (occurrence.IsChoiceBlocked(choice, out _))
-                    {
-                        membershipGrid.Rows[e.RowIndex].Cells[columnName].Value = false;
-                        return;
-                    }
-
-                    draft.SetChoice(occurrence.Key, choice);
-                    string otherColumn = columnName == "TakeMusicBee"
-                        ? "TakePhone"
-                        : "TakeMusicBee";
-                    membershipGrid.Rows[e.RowIndex].Cells[otherColumn].Value = false;
-                }
-                else
-                {
-                    draft.SetChoice(occurrence.Key, OccurrenceChoice.Exclude);
-                }
-            }
-            finally
-            {
-                updatingMembershipGrid = false;
-            }
-
-            draft.Action = PlaylistLandingAction.Custom;
-            draft.IsConfirmed = true;
-            draft.IsDeletion = false;
-            SaveReviewDrafts();
-        }
-
-        private void SelectMembershipSide(PlaylistSide side, bool existingOnly)
-        {
-            if (selectedPlaylistRow?.Diff == null)
-            {
-                return;
-            }
-
-            PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
-            OccurrenceChoice choice = side == PlaylistSide.MusicBee
-                ? OccurrenceChoice.MusicBee
-                : OccurrenceChoice.Phone;
-            foreach (PlaylistOccurrence occurrence in selectedPlaylistRow.Diff.Occurrences)
-            {
-                bool exists = side == PlaylistSide.MusicBee
-                    ? occurrence.MusicBeeEntry != null
-                    : occurrence.PhoneEntry != null;
-                if ((!existingOnly || exists) && !occurrence.IsChoiceBlocked(choice, out _))
-                {
-                    draft.SetChoice(occurrence.Key, choice);
-                }
-            }
-
-            draft.Action = PlaylistLandingAction.Custom;
-            draft.IsConfirmed = true;
-            draft.IsDeletion = false;
-            SaveReviewDrafts();
-            RenderMembershipRows();
-        }
-
-        private void SelectExistingMembershipTracks()
-        {
-            if (selectedPlaylistRow?.Diff == null)
-            {
-                return;
-            }
-
-            PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
-            foreach (PlaylistOccurrence occurrence in selectedPlaylistRow.Diff.Occurrences)
-            {
-                if (occurrence.Membership == OccurrenceMembership.MusicBeeOnly
-                    && !occurrence.IsChoiceBlocked(OccurrenceChoice.MusicBee, out _))
-                {
-                    draft.SetChoice(occurrence.Key, OccurrenceChoice.MusicBee);
-                }
-                else if (occurrence.Membership == OccurrenceMembership.PhoneOnly
-                    && !occurrence.IsChoiceBlocked(OccurrenceChoice.Phone, out _))
-                {
-                    draft.SetChoice(occurrence.Key, OccurrenceChoice.Phone);
-                }
-            }
-
-            draft.Action = PlaylistLandingAction.Custom;
-            draft.IsConfirmed = true;
-            draft.IsDeletion = false;
-            SaveReviewDrafts();
-            RenderMembershipRows();
-        }
-
-        private void SaveDetailAndReturn()
-        {
-            membershipGrid.EndEdit();
-            if (selectedPlaylistRow != null)
-            {
-                PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
-                draft.Action = PlaylistLandingAction.Custom;
-                draft.IsConfirmed = true;
-                draft.IsDeletion = false;
                 SaveReviewDrafts();
-            }
+                RenderPlaylistList();
+                RenderDetailPane();
+            };
 
-            ShowWorkspacePage(landingPage);
-            RenderPlaylistRows();
+            bulkPlaylistsMenu.Items.Add(stageAuto);
+            bulkPlaylistsMenu.Items.Add(stagePaths);
+            bulkPlaylistsMenu.Items.Add(stageMbOnly);
+            bulkPlaylistsMenu.Items.Add(new ToolStripSeparator());
+            bulkPlaylistsMenu.Items.Add(clearStaged);
+            bulkPlaylistsMenu.Show(bulkPlaylistsButton, new Point(0, bulkPlaylistsButton.Height + 2));
         }
 
-        private void ContinueToOrder()
+        private void BulkStagePlaylists(Func<HarnessPlaylistRow, bool> predicate, PlaylistLandingAction action)
         {
-            membershipGrid.EndEdit();
-            if (selectedPlaylistRow != null)
+            foreach (HarnessPlaylistRow row in playlistRows)
             {
-                PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
-                musicBeeOrder.Checked = draft.OrderSide == PlaylistSide.MusicBee;
-                phoneOrder.Checked = draft.OrderSide == PlaylistSide.Phone;
+                if (row.Diff == null || controller.IsPlaylistIgnored(row.RowId) || !predicate(row))
+                {
+                    continue;
+                }
+
+                SetPlaylistAction(row, action, toggleOffIfSame: false);
             }
 
-            RenderOrderComparison();
-            ShowWorkspacePage(orderPage);
-        }
-
-        private void RenderOrderComparison()
-        {
-            orderComparisonGrid.Rows.Clear();
-            PlaylistDiff? diff = selectedPlaylistRow?.Diff;
-            if (diff == null)
-            {
-                return;
-            }
-
-            var byKey = diff.Occurrences.ToDictionary(
-                item => item.Key,
-                StringComparer.Ordinal);
-            int count = Math.Max(diff.MusicBeeOrder.Count, diff.PhoneOrder.Count);
-            for (int index = 0; index < count; index++)
-            {
-                string musicBeeValue = index < diff.MusicBeeOrder.Count
-                    && byKey.TryGetValue(diff.MusicBeeOrder[index], out PlaylistOccurrence? musicBee)
-                        ? musicBee.MusicBeeEntry?.SourceValue ?? string.Empty
-                        : string.Empty;
-                string phoneValue = index < diff.PhoneOrder.Count
-                    && byKey.TryGetValue(diff.PhoneOrder[index], out PlaylistOccurrence? phone)
-                        ? phone.PhoneEntry?.SourceValue ?? string.Empty
-                        : string.Empty;
-                orderComparisonGrid.Rows.Add(
-                    index < diff.MusicBeeOrder.Count
-                        ? (index + 1).ToString(CultureInfo.CurrentCulture)
-                        : string.Empty,
-                    musicBeeValue,
-                    index < diff.PhoneOrder.Count
-                        ? (index + 1).ToString(CultureInfo.CurrentCulture)
-                        : string.Empty,
-                    phoneValue);
-            }
-        }
-
-        private void ConfirmDraft()
-        {
-            if (selectedPlaylistRow == null)
-            {
-                return;
-            }
-
-            PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
-            draft.OrderSide = musicBeeOrder.Checked
-                ? PlaylistSide.MusicBee
-                : phoneOrder.Checked
-                    ? PlaylistSide.Phone
-                    : (PlaylistSide?)null;
-            draft.Action = PlaylistLandingAction.Custom;
-            draft.IsConfirmed = true;
             SaveReviewDrafts();
-            ShowWorkspacePage(landingPage);
-            RenderPlaylistRows();
+            RenderPlaylistList();
+            RenderDetailPane();
+        }
+
+        private void OpenHistoryAndMatches()
+        {
+            using (var dialog = new HistoryAndMatchesDialog(controller, theme))
+            {
+                dialog.ShowDialog(this);
+                if (dialog.ModifiedSavedState && controller.HasPhoneSnapshot && !busy)
+                {
+                    _ = RefreshAsync(reloadPhoneSnapshot: false);
+                }
+            }
+        }
+
+        private void OpenSettings()
+        {
+            using (var dialog = new SettingsDialog(controller, theme))
+            {
+                dialog.ShowDialog(this);
+                if (dialog.SettingsSaved)
+                {
+                    UpdateDevicePill();
+                }
+            }
+        }
+
+        private async Task PairSelectedPlaylistAsync()
+        {
+            if (busy || selectedPlaylistRow == null || selectedPlaylistRow.IsPaired)
+            {
+                return;
+            }
+
+            bool sourceIsMusicBee = selectedPlaylistRow.MusicBeePlaylistId != null;
+            List<HarnessPlaylistRow> candidates = playlistRows
+                .Where(item => !item.IsPaired
+                    && item.RowId != selectedPlaylistRow.RowId
+                    && (sourceIsMusicBee
+                        ? item.MusicBeePlaylistId == null && item.PhoneBackingName != null
+                        : item.MusicBeePlaylistId != null))
+                .ToList();
+
+            if (candidates.Count == 0)
+            {
+                MessageBox.Show(
+                    this,
+                    "There are no unpaired " + (sourceIsMusicBee ? "phone" : "MusicBee") + " playlists available to pair with.",
+                    "Pair Playlist",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+                return;
+            }
+
+            using (var dialog = new PairPlaylistDialog(theme, selectedPlaylistRow, candidates))
+            {
+                if (dialog.ShowDialog(this) != DialogResult.OK || dialog.SelectedPartner == null)
+                {
+                    return;
+                }
+
+                HarnessPlaylistRow mbRow = sourceIsMusicBee ? selectedPlaylistRow : dialog.SelectedPartner;
+                HarnessPlaylistRow phoneRow = sourceIsMusicBee ? dialog.SelectedPartner : selectedPlaylistRow;
+                controller.SaveExplicitPairing(
+                    mbRow.MusicBeePlaylistId!,
+                    mbRow.MusicBeeName ?? mbRow.DisplayName,
+                    phoneRow.PhonePlaylistId ?? phoneRow.PhoneBackingName!,
+                    phoneRow.PhoneBackingName!);
+            }
+
+            if (controller.HasPhoneSnapshot)
+            {
+                await RefreshAsync(reloadPhoneSnapshot: false);
+            }
         }
 
         private async Task ApplyAllAsync()
@@ -1201,43 +1608,78 @@ namespace MusicBeePlugin
                 return;
             }
 
-            List<PlaylistReviewDraft> selected = reviewDrafts.Values
-                .Where(item => item.Action != PlaylistLandingAction.None
-                    && item.IsConfirmed
-                    && !item.IsStale)
-                .ToList();
+            List<PlaylistReviewDraft> selected = GetConfirmedStagedDrafts();
             if (selected.Count == 0)
             {
                 return;
             }
 
-            int deletes = selected.Count(item => item.IsDeletion);
-            DialogResult answer = MessageBox.Show(
-                this,
-                "Apply " + selected.Count + " reviewed playlist change(s)?"
-                    + (deletes == 0
-                        ? string.Empty
-                        : "\r\n\r\n" + deletes + " playlist deletion(s) are included.")
-                    + "\r\n\r\nShmembee will back up your MusicBee playlists locally, then sync "
-                    + "the reviewed changes directly to MusicBee and your phone over ADB. "
-                    + "If a later item fails, earlier successful changes remain applied.",
-                "Apply all reviewed changes",
-                MessageBoxButtons.OKCancel,
-                MessageBoxIcon.Warning);
-            if (answer != DialogResult.OK)
+            var planItems = new List<SyncPlanSummaryItem>();
+            foreach (PlaylistReviewDraft draft in selected)
             {
-                return;
+                HarnessPlaylistRow? row = playlistRows.FirstOrDefault(item =>
+                    string.Equals(item.RowId, draft.RowId, StringComparison.Ordinal));
+                if (row == null)
+                {
+                    continue;
+                }
+
+                string category;
+                string detail;
+                if (draft.IsDeletion)
+                {
+                    category = "Deletions";
+                    detail = row.MusicBeePlaylistId == null
+                        ? "Delete from Phone"
+                        : "Delete from MusicBee";
+                }
+                else if (draft.Action == PlaylistLandingAction.TakeMusicBee)
+                {
+                    category = "Push to Phone";
+                    detail = row.IsPaired
+                        ? "MB → Phone (" + row.MusicBeeTrackCount + " tracks)"
+                        : "Copy to Phone (" + row.MusicBeeTrackCount + " tracks)";
+                }
+                else if (draft.Action == PlaylistLandingAction.TakePhone)
+                {
+                    category = "Import / Pull to MusicBee";
+                    detail = row.IsPaired
+                        ? "MB ← Phone (" + row.PhoneTrackCount + " tracks)"
+                        : "Import to MusicBee (" + row.PhoneTrackCount + " tracks)";
+                }
+                else
+                {
+                    category = "Custom Merge";
+                    detail = DescribeCustomDraftSummary(row, draft);
+                }
+
+                planItems.Add(new SyncPlanSummaryItem(
+                    row.DisplayName,
+                    category,
+                    detail,
+                    draft.IsDeletion,
+                    row.IsAutoPlaylist));
+            }
+
+            using (var confirm = new ConfirmSyncDialog(theme, controller.Settings.DeviceName, planItems))
+            {
+                if (confirm.ShowDialog(this) != DialogResult.OK)
+                {
+                    return;
+                }
             }
 
             var progress = new Progress<HarnessOperationProgress>(update =>
             {
                 if (!IsDisposed)
                 {
-                    activityLabel.Text = update.Percentage + "% — " + update.Status;
+                    progressBar.Percentage = update.Percentage;
+                    busyLabel.Text = update.Percentage + "% — " + update.Status;
                 }
             });
+
             await RunOperationAsync(
-                "Applying reviewed playlist changes… 0%",
+                "0% — Applying reviewed playlist changes…",
                 token => Task.Run(
                     () => controller.ApplyAll(selected, token, stageProgress: progress),
                     CancellationToken.None),
@@ -1249,62 +1691,20 @@ namespace MusicBeePlugin
                     }
 
                     SaveReviewDrafts();
+                    string? prevId = selectedPlaylistRow?.RowId;
                     playlistRows = controller.LoadedRows;
                     UpdateDraftFreshness();
-                    RenderPlaylistRows();
+                    RestoreSelectedPlaylist(prevId);
+                    RenderPlaylistList();
+                    RenderDetailPane();
                     ApplyCompleted?.Invoke(this, EventArgs.Empty);
-                    bool needsAttention = result.FailedCount > 0 || result.NotStartedCount > 0;
-                    MessageBox.Show(
-                        this,
-                        result.Summary,
-                        result.FailedCount > 0
-                            ? "Playlist changes need attention"
-                            : result.WasCancelled
-                                ? "Playlist changes cancelled"
-                                : needsAttention
-                                    ? "Playlist changes need attention"
-                                    : "Playlist changes complete",
-                        MessageBoxButtons.OK,
-                        result.FailedCount > 0 || (!result.WasCancelled && needsAttention)
-                            ? MessageBoxIcon.Warning
-                            : MessageBoxIcon.Information);
+
+                    using (var resultsDialog = new SyncResultsDialog(theme, result))
+                    {
+                        resultsDialog.ShowDialog(this);
+                    }
                 },
                 completeWhenCancelled: true);
-        }
-
-        private void PlaylistGridCellFormatting(
-            object? sender,
-            DataGridViewCellFormattingEventArgs e)
-        {
-            if (e.RowIndex < 0
-                || !(playlistGrid.Rows[e.RowIndex].Tag is HarnessPlaylistRow row))
-            {
-                return;
-            }
-
-            e.CellStyle.BackColor = row.VisualState == HarnessPlaylistVisualState.Changed
-                || row.VisualState == HarnessPlaylistVisualState.Attention
-                ? MusicBeeTheme.BlendColours(theme.Surface, MusicBeeTheme.Danger, 0.18F)
-                : row.VisualState == HarnessPlaylistVisualState.OneSided
-                    ? MusicBeeTheme.BlendColours(theme.Surface, MusicBeeTheme.Success, 0.17F)
-                    : row.VisualState == HarnessPlaylistVisualState.OrderOnly
-                        ? MusicBeeTheme.BlendColours(theme.Surface, theme.Accent, 0.14F)
-                        : theme.Surface;
-        }
-
-        private void MembershipGridCellFormatting(
-            object? sender,
-            DataGridViewCellFormattingEventArgs e)
-        {
-            if (e.RowIndex < 0
-                || !(membershipGrid.Rows[e.RowIndex].Tag is PlaylistOccurrence occurrence))
-            {
-                return;
-            }
-
-            e.CellStyle.BackColor = occurrence.Membership == OccurrenceMembership.Both
-                ? theme.Surface
-                : MusicBeeTheme.BlendColours(theme.Surface, MusicBeeTheme.Success, 0.15F);
         }
 
         private async Task RunOperationAsync<T>(
@@ -1317,7 +1717,6 @@ namespace MusicBeePlugin
             operation?.Dispose();
             operation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             CancellationToken token = operation.Token;
-            bool wasCancelled = false;
             SetBusy(true, activity);
             try
             {
@@ -1333,11 +1732,9 @@ namespace MusicBeePlugin
             }
             catch (OperationCanceledException)
             {
-                wasCancelled = true;
                 if (!IsDisposed)
                 {
                     onFailureOrCancel?.Invoke();
-                    activityLabel.Text = "Operation cancelled";
                 }
             }
             catch (Exception exception)
@@ -1357,8 +1754,7 @@ namespace MusicBeePlugin
             {
                 if (!IsDisposed)
                 {
-                    SetBusy(false, wasCancelled ? "Operation cancelled" : "Ready");
-                    SetActionState();
+                    SetBusy(false, "Ready");
                 }
             }
         }
@@ -1366,36 +1762,28 @@ namespace MusicBeePlugin
         private void SetBusy(bool value, string activity)
         {
             busy = value;
-            activityLabel.Text = activity;
+            progressBar.Visible = value;
+            progressBar.Percentage = value ? 0 : 100;
+            busyBanner.Visible = value;
+            busyLabel.Text = activity;
             refreshButton.Enabled = !value;
-            playlistSearch.Enabled = !value && landingPage.Visible;
+            refreshMenuButton.Enabled = !value;
+            historyButton.Enabled = !value;
+            settingsButton.Enabled = !value;
+            bulkPlaylistsButton.Enabled = !value;
+            playlistSearchBox.Enabled = !value;
             playlistGrid.Enabled = !value;
-            membershipGrid.Enabled = !value;
-            detailBackButton.Enabled = !value;
-            orderBackButton.Enabled = !value;
-            showMatchingTracks.Enabled = !value;
-            selectAllMusicBeeTracks.Enabled = !value;
-            selectExistingMusicBeeTracks.Enabled = !value;
-            selectAllPhoneTracks.Enabled = !value;
-            selectExistingPhoneTracks.Enabled = !value;
-            musicBeeOrder.Enabled = !value;
-            phoneOrder.Enabled = !value;
-            UpdateManualMatchButton();
-            continueButton.Enabled = !value;
-            confirmDraftButton.Enabled = !value;
+            trackGrid.Enabled = !value;
+            orderGrid.Enabled = !value;
+            detailActionButtons.Enabled = !value;
+            tracksToolbar.Enabled = !value;
+            selectionBanner.Enabled = !value;
+            orderMbRadio.Enabled = !value;
+            orderPhoneRadio.Enabled = !value;
             cancelButton.Enabled = value;
             UseWaitCursor = value;
-            SetActionState();
-        }
-
-        private void SetActionState()
-        {
-            applyAllButton.Enabled = !busy
-                && reviewDrafts.Values.Any(item =>
-                    item.Action != PlaylistLandingAction.None
-                    && item.IsConfirmed
-                    && !item.IsStale);
-            cancelButton.Enabled = busy;
+            UpdateDevicePill();
+            UpdateFooterSummary();
         }
 
         private void OnFormClosing(object? sender, FormClosingEventArgs e)
@@ -1417,6 +1805,23 @@ namespace MusicBeePlugin
                 return;
             }
 
+            try
+            {
+                if (WindowState == FormWindowState.Normal)
+                {
+                    controller.UpdateSettings(s =>
+                    {
+                        s.WindowWidth = Width;
+                        s.WindowHeight = Height;
+                        s.SplitterDistance = splitContainer.SplitterDistance;
+                        s.ShowFilePaths = showPathsCheck.Checked;
+                    });
+                }
+            }
+            catch (Exception)
+            {
+            }
+
             SaveReviewDrafts();
             lifetime.Cancel();
             operation?.Cancel();
@@ -1428,8 +1833,11 @@ namespace MusicBeePlugin
             {
                 operation?.Dispose();
                 lifetime.Dispose();
-                boldFont.Dispose();
-                headingFont.Dispose();
+                refreshMenu.Dispose();
+                bulkPlaylistsMenu.Dispose();
+                playlistContextMenu.Dispose();
+                massToggleMenu.Dispose();
+                trackContextMenu.Dispose();
                 theme.Dispose();
             }
 

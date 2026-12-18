@@ -39,6 +39,7 @@ namespace Shmembee.Infrastructure.Settings
             DeviceSerial = string.Empty;
             AndroidStorageRoot = DefaultAndroidStorageRoot;
             PlaylistAssociations = new List<PlaylistAssociation>();
+            IgnoredPlaylistIds = new List<string>();
         }
 
         [DataMember(Order = 1)]
@@ -82,6 +83,21 @@ namespace Shmembee.Infrastructure.Settings
 
         [DataMember(Order = 14, EmitDefaultValue = false)]
         public string AndroidStorageRoot { get; set; }
+
+        [DataMember(Order = 15, EmitDefaultValue = false)]
+        public List<string> IgnoredPlaylistIds { get; set; }
+
+        [DataMember(Order = 16, EmitDefaultValue = false)]
+        public int WindowWidth { get; set; }
+
+        [DataMember(Order = 17, EmitDefaultValue = false)]
+        public int WindowHeight { get; set; }
+
+        [DataMember(Order = 18, EmitDefaultValue = false)]
+        public int SplitterDistance { get; set; }
+
+        [DataMember(Order = 19, EmitDefaultValue = false)]
+        public bool ShowFilePaths { get; set; }
     }
 
     [DataContract]
@@ -244,8 +260,45 @@ namespace Shmembee.Infrastructure.Settings
                 DeviceSerial = settings.DeviceSerial?.Trim() ?? string.Empty,
                 AndroidStorageRoot = ValidAndroidRootOrDefault(
                     settings.AndroidStorageRoot,
-                    DesktopSettings.DefaultAndroidStorageRoot)
+                    DesktopSettings.DefaultAndroidStorageRoot),
+                IgnoredPlaylistIds = ValidateIgnoredPlaylistIds(settings.IgnoredPlaylistIds),
+                WindowWidth = settings.WindowWidth >= 960 && settings.WindowWidth <= 4096
+                    ? settings.WindowWidth
+                    : 0,
+                WindowHeight = settings.WindowHeight >= 600 && settings.WindowHeight <= 2400
+                    ? settings.WindowHeight
+                    : 0,
+                SplitterDistance = settings.SplitterDistance >= 240 && settings.SplitterDistance <= 800
+                    ? settings.SplitterDistance
+                    : 0,
+                ShowFilePaths = settings.ShowFilePaths
             };
+        }
+
+        private static List<string> ValidateIgnoredPlaylistIds(IEnumerable<string>? ids)
+        {
+            var result = new List<string>();
+            if (ids == null)
+            {
+                return result;
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string? id in ids)
+            {
+                if (string.IsNullOrWhiteSpace(id))
+                {
+                    continue;
+                }
+
+                string trimmed = id!.Trim();
+                if (seen.Add(trimmed))
+                {
+                    result.Add(trimmed);
+                }
+            }
+
+            return result;
         }
 
         private static List<PlaylistAssociation> ValidateAssociations(
