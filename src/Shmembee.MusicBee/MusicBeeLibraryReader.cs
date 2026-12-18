@@ -64,14 +64,10 @@ namespace MusicBeePlugin
             while (!string.IsNullOrEmpty(
                 playlistUrl = api.Playlist_QueryGetNextPlaylist()))
             {
-                if (api.Playlist_GetType != null)
+                if (api.Playlist_GetType != null
+                    && api.Playlist_GetType(playlistUrl) == Plugin.PlaylistFormat.Radio)
                 {
-                    Plugin.PlaylistFormat format = api.Playlist_GetType(playlistUrl);
-                    if (format == Plugin.PlaylistFormat.Auto
-                        || format == Plugin.PlaylistFormat.Radio)
-                    {
-                        continue;
-                    }
+                    continue;
                 }
 
                 string[] files;

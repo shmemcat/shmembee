@@ -36,6 +36,14 @@ namespace MusicBeePlugin
             string playlistUrl,
             IReadOnlyList<string> canonicalUrls)
         {
+            if (api.Playlist_GetType != null
+                && api.Playlist_GetType(playlistUrl) == Plugin.PlaylistFormat.Auto)
+            {
+                throw new InvalidOperationException(
+                    "MusicBee Auto-Playlists are read-only and cannot be overwritten. "
+                        + "Choose 'Take MusicBee' to push its tracks to the phone instead.");
+            }
+
             if (api.Playlist_SetFiles == null)
             {
                 return false;

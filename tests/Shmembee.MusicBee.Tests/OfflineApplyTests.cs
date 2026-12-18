@@ -333,7 +333,7 @@ public sealed class OfflineApplyTests : IDisposable
     }
 
     [Fact]
-    public void MusicBeeLibraryReaderSkipsAutoAndRadioPlaylistsAndUsesBatchGetFileTags()
+    public void MusicBeeLibraryReaderIncludesAutoPlaylistsSkipsRadioAndUsesBatchGetFileTags()
     {
         int batchCalls = 0;
         int singleTagCalls = 0;
@@ -366,8 +366,10 @@ public sealed class OfflineApplyTests : IDisposable
         var playlistsRead = reader.ReadPlaylists();
         var tracksRead = reader.ReadLibrary();
 
-        Assert.Equal("Static", Assert.Single(playlistsRead).Name);
+        Assert.Equal(["Static", "AutoMix"], playlistsRead.Select(item => item.Name));
         Assert.Empty(playlistsRead[0].TrackUrls);
+        var writer = new MusicBeePlaylistWriter(api);
+        Assert.Throws<InvalidOperationException>(() => writer.Replace("AutoMix", [First]));
         MusicLibraryTrack track = Assert.Single(tracksRead);
         Assert.Equal(225, track.DurationSeconds);
         Assert.Equal(1, track.DiscNumber);
