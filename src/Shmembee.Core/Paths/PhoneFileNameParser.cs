@@ -7,10 +7,13 @@ namespace Shmembee.Core.Paths
     public static class PhoneFileNameParser
     {
         private static readonly Regex NumberedPrefix = new Regex(
-            @"^(?:(?<disc>\d{1,2})-(?<track>\d{1,3})|(?<track>\d{1,3}))(?:(?:\s+-\s+)|\s+)(?<title>.+)$",
+            @"^(?:(?<disc>\d{1,2})[-.](?<track>\d{1,3})|(?<track>\d{1,3}))(?:(?:\s+-\s+)|(?:\.\s+)|\s+)(?<title>.+)$",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex CompactNumberedPrefix = new Regex(
+            @"^(?<track>\d{1,2})[-_](?<title>[^\d\s].+)$",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
         private static readonly Regex EmbeddedNumberedPrefix = new Regex(
-            @"^.+?-(?<track>\d{1,3})\s+-\s+(?<title>.+)$",
+            @"^.+?(?:\s+-\s+|-)(?<track>\d{1,3})\s+-\s+(?<title>.+)$",
             RegexOptions.CultureInvariant | RegexOptions.Compiled);
         private static readonly Regex MissingTrackNumberPrefix = new Regex(
             @"^\d{1,2}-\s+-\s+(?<title>.+)$",
@@ -32,6 +35,11 @@ namespace Shmembee.Core.Paths
                 .Normalize(NormalizationForm.FormC)
                 .Trim();
             Match match = NumberedPrefix.Match(title);
+            if (!match.Success)
+            {
+                match = CompactNumberedPrefix.Match(title);
+            }
+
             if (!match.Success)
             {
                 match = EmbeddedNumberedPrefix.Match(title);
@@ -67,36 +75,111 @@ namespace Shmembee.Core.Paths
             }
 
             string artistPrefix = (artist ?? string.Empty).Normalize(NormalizationForm.FormC).Trim();
-            if (artistPrefix.Length > 0
-                && title.StartsWith(
-                    artistPrefix + " - ",
-                    StringComparison.OrdinalIgnoreCase))
+            bool strippedArtistPrefix = false;
+            if (artistPrefix.Length > 0)
             {
-                title = title.Substring(artistPrefix.Length + 3);
-            }
-            else if (artistPrefix.Length > 0)
-            {
-                int separator = title.IndexOf(
-                    " - ",
-                    StringComparison.Ordinal);
-                if (separator > 0)
+                string normalizedArtist = NormalizePrefix(artistPrefix);
+                while (TryStripLeadingArtistPrefix(title, artistPrefix, normalizedArtist, out string remainder))
                 {
-                    string normalizedArtist = NormalizePrefix(artistPrefix);
-                    if (normalizedArtist.Length > 0
-                        && string.Equals(
-                            NormalizePrefix(title.Substring(0, separator)),
-                            normalizedArtist,
-                            StringComparison.Ordinal))
+                    title = remainder;
+                    strippedArtistPrefix = true;
+                }
+            }
+
+            string cleanedTitle = title.Normalize(NormalizationForm.FormC).Trim();
+            string? embeddedArtist = null;
+            string? embeddedTitle = null;
+            if (!strippedArtistPrefix)
+            {
+                TryExtractEmbeddedArtist(cleanedTitle, out embeddedArtist, out embeddedTitle);
+            }
+
+            return new PhoneFileNameMetadata(
+                cleanedTitle,
+                discNumber,
+                trackNumber,
+                embeddedArtist,
+                embeddedTitle);
+        }
+
+        private static bool TryStripLeadingArtistPrefix(
+            string value,
+            string artistPrefix,
+            string normalizedArtist,
+            out string remainder)
+        {
+            if (value.StartsWith(
+                artistPrefix + " - ",
+                StringComparison.OrdinalIgnoreCase))
+            {
+                string candidate = value.Substring(artistPrefix.Length + 3).TrimStart();
+                if (candidate.Length > 0)
+                {
+                    remainder = candidate;
+                    return true;
+                }
+            }
+
+            if (normalizedArtist.Length > 0)
+            {
+                int separator = value.IndexOf(" - ", StringComparison.Ordinal);
+                if (separator > 0
+                    && separator + 3 < value.Length
+                    && string.Equals(
+                        NormalizePrefix(value.Substring(0, separator)),
+                        normalizedArtist,
+                        StringComparison.Ordinal))
+                {
+                    string candidate = value.Substring(separator + 3).TrimStart();
+                    if (candidate.Length > 0)
                     {
-                        title = title.Substring(separator + 3);
+                        remainder = candidate;
+                        return true;
                     }
                 }
             }
 
-            return new PhoneFileNameMetadata(
-                title.Normalize(NormalizationForm.FormC).Trim(),
-                discNumber,
-                trackNumber);
+            remainder = value;
+            return false;
+        }
+
+        private static void TryExtractEmbeddedArtist(
+            string cleanedTitle,
+            out string? embeddedArtist,
+            out string? embeddedTitle)
+        {
+            embeddedArtist = null;
+            embeddedTitle = null;
+            int separator = cleanedTitle.IndexOf(" - ", StringComparison.Ordinal);
+            if (separator <= 0 || separator + 3 >= cleanedTitle.Length)
+            {
+                return;
+            }
+
+            string candidateArtist = cleanedTitle.Substring(0, separator).Trim();
+            string normalizedCandidateArtist = NormalizePrefix(candidateArtist);
+            if (normalizedCandidateArtist.Length == 0)
+            {
+                return;
+            }
+
+            string remainder = cleanedTitle.Substring(separator + 3).Trim();
+            if (remainder.Length == 0)
+            {
+                return;
+            }
+
+            while (TryStripLeadingArtistPrefix(
+                remainder,
+                candidateArtist,
+                normalizedCandidateArtist,
+                out string stripped))
+            {
+                remainder = stripped;
+            }
+
+            embeddedArtist = candidateArtist;
+            embeddedTitle = remainder;
         }
 
         private static string StripFileExtension(string fileName)
@@ -128,11 +211,15 @@ namespace Shmembee.Core.Paths
         public PhoneFileNameMetadata(
             string title,
             int? discNumber,
-            int? trackNumber)
+            int? trackNumber,
+            string? embeddedArtist = null,
+            string? embeddedTitle = null)
         {
             Title = title;
             DiscNumber = discNumber;
             TrackNumber = trackNumber;
+            EmbeddedArtist = embeddedArtist;
+            EmbeddedTitle = embeddedTitle;
         }
 
         public string Title { get; }
@@ -140,5 +227,9 @@ namespace Shmembee.Core.Paths
         public int? DiscNumber { get; }
 
         public int? TrackNumber { get; }
+
+        public string? EmbeddedArtist { get; }
+
+        public string? EmbeddedTitle { get; }
     }
 }

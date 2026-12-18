@@ -13,14 +13,59 @@ namespace Shmembee.Core.Resolution
         private static readonly Regex FeaturedTitleSuffix = new Regex(
             @"\s*(?:[\(\[]\s*)?\b(?:feat\.?|ft\.?|featuring)\s+(?<guests>[^()\[\]]+)[)\]]?\s*$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex ReleaseEditionTitleSuffix = new Regex(
+            @"\s*(?:[\(\[]\s*(?:(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|album\s+version|explicit|clean|bonus\s+track(?:\s+version)?|digital(?:\s+(?:edition|version))?)\s*[\)\]]|\s+-\s+(?:(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|album\s+version|explicit|clean|bonus\s+track))\s*$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
         private static readonly Regex ArtistSeparator = new Regex(
-            @"\s*(?:[,;&]|\b(?:feat\.?|ft\.?|featuring)\s+)\s*",
+            @"\s*(?:[,;&/]|\s{2,}|\b(?:feat\.?|ft\.?|featuring)\s+)\s*",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex LeadingAlbumYearPrefix = new Regex(
+            @"^\s*(?:[\(\[]\s*\d{4}\s*[\)\]]\s*(?:[-–—]\s*)?|\d{4}\s*[-–—]\s*)",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex TrailingAlbumQualifier = new Regex(
+            @"\s*(?:[\(\[]\s*(?:\d{4}|(?:disc|disk|cd)\s*\d+|(?:super\s+)?deluxe(?:\s+(?:edition|version))?|expanded(?:\s+(?:edition|version))?|special(?:\s+(?:edition|version))?|collector'?s(?:\s+edition)?|anniversary(?:\s+edition)?|bonus\s+track(?:\s+version)?|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|original\s+(?:motion\s+picture\s+)?soundtrack|ost|explicit|clean|ep|single)\s*[\)\]]|(?:[-–—:]|\s{2,}|\s)\s*(?:original\s+(?:motion\s+picture\s+)?soundtrack|ost|(?:super\s+)?deluxe\s+(?:edition|version)|expanded\s+(?:edition|version)|special\s+(?:edition|version)|bonus\s+track\s+version|(?:\d{4}\s+)?remastered(?:\s+edition)?|(?:disc|disk|cd)\s*\d+|ep))\s*$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex AmpersandOrPlusToken = new Regex(
+            @"(?:\s*&\s*|\s+\+\s+)",
+            RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex LeadingThePrefix = new Regex(
+            @"^\s*the\s+",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        private static readonly Regex TrailingTheSuffix = new Regex(
+            @",\s*the\s*$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.Compiled);
         private static readonly string VariousArtistsKey = NormalizeMetadata("Various Artists");
+        private static readonly string VariousArtistsFoldedKey = NormalizeArtistFolded("Various Artists");
         private readonly bool requireUniqueMatches;
 
         internal static string ReplacementTitleKey(string title) =>
-            NormalizeMetadata(FeaturedTitleSuffix.Replace(title, string.Empty));
+            NormalizeMetadata(StripReplacementTitleSuffixes(title));
+
+        internal static string ReplacementTitleKeyFolded(string title) =>
+            NormalizeMetadataFolded(StripReplacementTitleSuffixes(title));
+
+        internal static string StripReplacementTitleSuffixes(string title)
+        {
+            if (string.IsNullOrWhiteSpace(title))
+            {
+                return string.Empty;
+            }
+
+            string current = title.Trim();
+            for (int iteration = 0; iteration < 4; iteration++)
+            {
+                string next = FeaturedTitleSuffix.Replace(current, string.Empty).Trim();
+                next = ReleaseEditionTitleSuffix.Replace(next, string.Empty).Trim();
+                if (next.Length == 0 || string.Equals(next, current, StringComparison.Ordinal))
+                {
+                    break;
+                }
+
+                current = next;
+            }
+
+            return current;
+        }
 
         internal static string PrimaryArtistKey(string? artist)
         {
@@ -33,6 +78,19 @@ namespace Shmembee.Core.Resolution
             string first = ArtistSeparator.Split(trimmed)[0];
             string primary = NormalizeMetadata(first);
             return primary.Length > 0 ? primary : NormalizeMetadata(trimmed);
+        }
+
+        internal static string PrimaryArtistFoldedKey(string? artist)
+        {
+            if (string.IsNullOrWhiteSpace(artist))
+            {
+                return string.Empty;
+            }
+
+            string trimmed = artist!.Trim();
+            string first = ArtistSeparator.Split(trimmed)[0];
+            string primary = NormalizeArtistFolded(first);
+            return primary.Length > 0 ? primary : NormalizeArtistFolded(trimmed);
         }
 
         private static string CreditedArtistKey(string? artist, string? title)
@@ -48,11 +106,25 @@ namespace Shmembee.Core.Resolution
                 : string.Empty;
         }
 
+        private static string CreditedArtistFoldedKey(string? artist, string? title)
+        {
+            if (string.IsNullOrWhiteSpace(artist) || string.IsNullOrWhiteSpace(title))
+            {
+                return string.Empty;
+            }
+
+            Match featured = FeaturedTitleSuffix.Match(title!);
+            return featured.Success
+                ? NormalizeArtistFolded(artist! + " " + featured.Groups["guests"].Value)
+                : string.Empty;
+        }
+
         internal static bool ReplacementArtistMatches(
             LibraryTrack track,
             TrackReference reference)
         {
-            if (MetadataEquals(track.Artist, reference.Artist))
+            if (MetadataEquals(track.Artist, reference.Artist)
+                || FoldedArtistEquals(track.Artist, reference.Artist))
             {
                 return true;
             }
@@ -61,7 +133,7 @@ namespace Shmembee.Core.Resolution
             string albumArtist = PrimaryArtistKey(reference.AlbumArtist);
             string libraryArtist = PrimaryArtistKey(track.Artist);
             string libraryAlbumArtist = PrimaryArtistKey(track.AlbumArtist);
-            return (artist.Length > 0 && libraryArtist.Length > 0
+            if ((artist.Length > 0 && libraryArtist.Length > 0
                     && artist == libraryArtist)
                 || (libraryArtist.Length > 0
                     && CreditedArtistKey(reference.Artist, reference.Title)
@@ -71,7 +143,32 @@ namespace Shmembee.Core.Resolution
                         == NormalizeMetadata(reference.Artist!))
                 || (albumArtist.Length > 0 && libraryAlbumArtist.Length > 0
                     && albumArtist == libraryAlbumArtist
-                    && albumArtist != VariousArtistsKey);
+                    && albumArtist != VariousArtistsKey))
+            {
+                return true;
+            }
+
+            string foldedArtist = PrimaryArtistFoldedKey(reference.Artist);
+            string foldedAlbumArtist = PrimaryArtistFoldedKey(reference.AlbumArtist);
+            string foldedLibraryArtist = PrimaryArtistFoldedKey(track.Artist);
+            string foldedLibraryAlbumArtist = PrimaryArtistFoldedKey(track.AlbumArtist);
+            return (foldedArtist.Length > 0 && foldedLibraryArtist.Length > 0
+                    && foldedArtist == foldedLibraryArtist)
+                || (foldedLibraryArtist.Length > 0
+                    && CreditedArtistFoldedKey(reference.Artist, reference.Title)
+                        == NormalizeArtistFolded(track.Artist!))
+                || (foldedArtist.Length > 0
+                    && CreditedArtistFoldedKey(track.Artist, track.Title)
+                        == NormalizeArtistFolded(reference.Artist!))
+                || (foldedAlbumArtist.Length > 0 && foldedLibraryAlbumArtist.Length > 0
+                    && foldedAlbumArtist == foldedLibraryAlbumArtist
+                    && foldedAlbumArtist != VariousArtistsFoldedKey)
+                || (foldedArtist.Length > 0 && foldedLibraryAlbumArtist.Length > 0
+                    && foldedArtist == foldedLibraryAlbumArtist
+                    && foldedArtist != VariousArtistsFoldedKey)
+                || (foldedAlbumArtist.Length > 0 && foldedLibraryArtist.Length > 0
+                    && foldedAlbumArtist == foldedLibraryArtist
+                    && foldedAlbumArtist != VariousArtistsFoldedKey);
         }
 
         public TrackResolver(bool requireUniqueMatches = true)
@@ -145,6 +242,34 @@ namespace Shmembee.Core.Resolution
                 StringComparison.Ordinal);
         }
 
+        internal static bool FoldedMetadataEquals(string? first, string? second)
+        {
+            if (string.IsNullOrWhiteSpace(first)
+                || string.IsNullOrWhiteSpace(second))
+            {
+                return false;
+            }
+
+            string left = NormalizeMetadataFolded(first!);
+            string right = NormalizeMetadataFolded(second!);
+            return left.Length > 0
+                && string.Equals(left, right, StringComparison.Ordinal);
+        }
+
+        internal static bool FoldedArtistEquals(string? first, string? second)
+        {
+            if (string.IsNullOrWhiteSpace(first)
+                || string.IsNullOrWhiteSpace(second))
+            {
+                return false;
+            }
+
+            string left = NormalizeArtistFolded(first!);
+            string right = NormalizeArtistFolded(second!);
+            return left.Length > 0
+                && string.Equals(left, right, StringComparison.Ordinal);
+        }
+
         internal static bool ExactMetadataEquals(string? first, string? second) =>
             !string.IsNullOrWhiteSpace(first)
             && !string.IsNullOrWhiteSpace(second)
@@ -159,13 +284,59 @@ namespace Shmembee.Core.Resolution
             string.IsNullOrWhiteSpace(referenceValue)
             || MetadataEquals(libraryValue, referenceValue);
 
+        internal static bool OptionalAlbumMatches(
+            string? libraryAlbum,
+            string? referenceAlbum) =>
+            string.IsNullOrWhiteSpace(referenceAlbum)
+            || MetadataEquals(libraryAlbum, referenceAlbum)
+            || FoldedMetadataEquals(libraryAlbum, referenceAlbum)
+            || BaseAlbumMatches(libraryAlbum, referenceAlbum);
+
+        internal static bool BaseAlbumMatches(string? first, string? second)
+        {
+            if (string.IsNullOrWhiteSpace(first) || string.IsNullOrWhiteSpace(second))
+            {
+                return false;
+            }
+
+            string left = BaseAlbumKey(first!);
+            string right = BaseAlbumKey(second!);
+            return left.Length > 0
+                && string.Equals(left, right, StringComparison.Ordinal);
+        }
+
+        internal static string BaseAlbumKey(string album)
+        {
+            if (string.IsNullOrWhiteSpace(album))
+            {
+                return string.Empty;
+            }
+
+            string current = LeadingAlbumYearPrefix.Replace(album.Trim(), string.Empty).Trim();
+            for (int iteration = 0; iteration < 4; iteration++)
+            {
+                string next = TrailingAlbumQualifier.Replace(current, string.Empty).Trim();
+                if (next.Length == 0 || string.Equals(next, current, StringComparison.Ordinal))
+                {
+                    break;
+                }
+
+                current = next;
+            }
+
+            string key = NormalizeMetadataFolded(current);
+            return key.Length > 0 ? key : NormalizeMetadataFolded(album);
+        }
+
         internal static bool ArtistOrAlbumArtistMatches(
             LibraryTrack track,
             TrackReference reference) =>
             (string.IsNullOrWhiteSpace(reference.Artist)
                 && string.IsNullOrWhiteSpace(reference.AlbumArtist))
             || MetadataEquals(track.Artist, reference.Artist)
-            || MetadataEquals(track.AlbumArtist, reference.AlbumArtist);
+            || MetadataEquals(track.AlbumArtist, reference.AlbumArtist)
+            || FoldedArtistEquals(track.Artist, reference.Artist)
+            || FoldedArtistEquals(track.AlbumArtist, reference.AlbumArtist);
 
         internal static string NormalizeMetadata(string value)
         {
@@ -204,28 +375,118 @@ namespace Shmembee.Core.Resolution
             return normalized.ToString().Normalize(NormalizationForm.FormC);
         }
 
-        internal static IEnumerable<string> EnumerateAlternateTitles(
-            LibraryTrack track)
+        internal static string NormalizeMetadataFolded(string value)
         {
-            string title = (track.Title ?? string.Empty).Trim();
-            string artist = (track.Artist ?? string.Empty).Trim();
-            if (title.Length == 0 || artist.Length == 0)
+            string expanded = AmpersandOrPlusToken.Replace(value, " AND ");
+            string canonical = expanded.Normalize(NormalizationForm.FormD);
+            var normalized = new StringBuilder(canonical.Length);
+            for (int index = 0; index < canonical.Length; index++)
+            {
+                if (char.IsSurrogatePair(canonical, index))
+                {
+                    if (char.IsLetterOrDigit(canonical, index))
+                    {
+                        normalized.Append(canonical, index, 2);
+                    }
+
+                    index++;
+                    continue;
+                }
+
+                char character = canonical[index];
+                if (char.IsLetterOrDigit(character))
+                {
+                    normalized.Append(char.ToUpperInvariant(character));
+                }
+            }
+
+            return normalized.ToString().Normalize(NormalizationForm.FormC);
+        }
+
+        internal static string NormalizeArtistFolded(string value)
+        {
+            string trimmed = value.Trim();
+            string withoutArticle = LeadingThePrefix.Replace(trimmed, string.Empty);
+            withoutArticle = TrailingTheSuffix.Replace(withoutArticle, string.Empty);
+            string folded = NormalizeMetadataFolded(withoutArticle);
+            return folded.Length > 0 ? folded : NormalizeMetadataFolded(trimmed);
+        }
+
+        internal static IEnumerable<string> EnumerateAlternateTitles(
+            LibraryTrack track) =>
+            EnumerateAlternateTitles(track.Title, track.Artist, track.AlbumArtist);
+
+        internal static IEnumerable<string> EnumerateAlternateTitles(
+            string? rawTitle,
+            string? rawArtist,
+            string? rawAlbumArtist = null)
+        {
+            string title = (rawTitle ?? string.Empty).Trim();
+            if (title.Length == 0)
             {
                 yield break;
             }
 
+            var yielded = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { title };
+            string[] candidateArtists = new[] { rawArtist, rawAlbumArtist }
+                .Where(value => !string.IsNullOrWhiteSpace(value))
+                .Select(value => value!.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
             string[] separators = { " - ", " / " };
-            foreach (string separator in separators)
+
+            foreach (string artist in candidateArtists)
             {
-                if (title.StartsWith(
-                    artist + separator,
-                    StringComparison.OrdinalIgnoreCase))
+                string foldedArtist = NormalizeMetadataFolded(artist);
+                string current = title;
+                for (int iteration = 0; iteration < 8; iteration++)
                 {
-                    string alternate = title.Substring(artist.Length + separator.Length).Trim();
-                    if (alternate.Length > 0)
+                    string? next = null;
+                    foreach (string separator in separators)
                     {
-                        yield return alternate;
+                        if (current.StartsWith(
+                            artist + separator,
+                            StringComparison.OrdinalIgnoreCase))
+                        {
+                            string candidate = current.Substring(artist.Length + separator.Length).Trim();
+                            if (candidate.Length > 0)
+                            {
+                                next = candidate;
+                                break;
+                            }
+                        }
+
+                        if (foldedArtist.Length > 0)
+                        {
+                            int separatorIndex = current.IndexOf(separator, StringComparison.Ordinal);
+                            if (separatorIndex > 0
+                                && separatorIndex + separator.Length < current.Length
+                                && string.Equals(
+                                    NormalizeMetadataFolded(current.Substring(0, separatorIndex)),
+                                    foldedArtist,
+                                    StringComparison.Ordinal))
+                            {
+                                string candidate = current.Substring(separatorIndex + separator.Length).Trim();
+                                if (candidate.Length > 0)
+                                {
+                                    next = candidate;
+                                    break;
+                                }
+                            }
+                        }
                     }
+
+                    if (next == null)
+                    {
+                        break;
+                    }
+
+                    if (yielded.Add(next))
+                    {
+                        yield return next;
+                    }
+
+                    current = next;
                 }
             }
         }
@@ -238,9 +499,13 @@ namespace Shmembee.Core.Resolution
         private readonly Dictionary<string, List<LibraryTrack>> phonePaths;
         private readonly Dictionary<string, List<LibraryTrack>> suffixes;
         private readonly Dictionary<string, List<LibraryTrack>> fileNames;
+        private readonly Dictionary<string, List<LibraryTrack>> fileStems;
         private readonly Dictionary<string, List<LibraryTrack>> artistTitles;
+        private readonly Dictionary<string, List<LibraryTrack>> foldedArtistTitles;
         private readonly Dictionary<string, List<LibraryTrack>> titles;
+        private readonly Dictionary<string, List<LibraryTrack>> foldedTitles;
         private readonly Dictionary<string, List<LibraryTrack>> replacementTitles;
+        private readonly Dictionary<string, List<LibraryTrack>> foldedReplacementTitles;
 
         internal TrackResolverIndex(
             IEnumerable<LibraryTrack> library,
@@ -259,11 +524,19 @@ namespace Shmembee.Core.Resolution
                 StringComparer.OrdinalIgnoreCase);
             fileNames = new Dictionary<string, List<LibraryTrack>>(
                 StringComparer.Ordinal);
+            fileStems = new Dictionary<string, List<LibraryTrack>>(
+                StringComparer.Ordinal);
             artistTitles = new Dictionary<string, List<LibraryTrack>>(
+                StringComparer.Ordinal);
+            foldedArtistTitles = new Dictionary<string, List<LibraryTrack>>(
                 StringComparer.Ordinal);
             titles = new Dictionary<string, List<LibraryTrack>>(
                 StringComparer.Ordinal);
+            foldedTitles = new Dictionary<string, List<LibraryTrack>>(
+                StringComparer.Ordinal);
             replacementTitles = new Dictionary<string, List<LibraryTrack>>(
+                StringComparer.Ordinal);
+            foldedReplacementTitles = new Dictionary<string, List<LibraryTrack>>(
                 StringComparer.Ordinal);
 
             foreach (LibraryTrack track in library)
@@ -273,6 +546,12 @@ namespace Shmembee.Core.Resolution
                 if (fileNameKey.Length > 0)
                 {
                     Add(fileNames, fileNameKey, track);
+                }
+
+                string fileStemKey = TrackPathNormalizer.GetNormalizedFileStemKey(track.Url);
+                if (fileStemKey.Length > 0)
+                {
+                    Add(fileStems, fileStemKey, track);
                 }
 
                 foreach (string suffix in EnumerateSuffixes(track.Url))
@@ -290,12 +569,6 @@ namespace Shmembee.Core.Resolution
 
                 if (!string.IsNullOrWhiteSpace(track.Title))
                 {
-                    string title = TrackResolver.NormalizeMetadata(track.Title!);
-                    if (title.Length == 0)
-                    {
-                        continue;
-                    }
-
                     string? artist = string.IsNullOrWhiteSpace(track.Artist)
                         ? null
                         : TrackResolver.NormalizeMetadata(track.Artist!);
@@ -304,47 +577,85 @@ namespace Shmembee.Core.Resolution
                         artist = null;
                     }
 
-                    Add(titles, title, track);
-                    string replacementKey = TrackResolver.ReplacementTitleKey(track.Title!);
-                    if (replacementKey.Length > 0)
+                    string? foldedArtist = string.IsNullOrWhiteSpace(track.Artist)
+                        ? null
+                        : TrackResolver.NormalizeArtistFolded(track.Artist!);
+                    if (foldedArtist != null && foldedArtist.Length == 0)
                     {
-                        Add(replacementTitles, replacementKey, track);
+                        foldedArtist = null;
                     }
 
-                    if (artist != null)
-                    {
-                        Add(artistTitles, artist + "\0" + title, track);
-                    }
+                    var seenTitles = new HashSet<string>(StringComparer.Ordinal);
+                    var seenFoldedTitles = new HashSet<string>(StringComparer.Ordinal);
+                    var seenReplacement = new HashSet<string>(StringComparer.Ordinal);
+                    var seenFoldedReplacement = new HashSet<string>(StringComparer.Ordinal);
 
-                    foreach (string alternateRaw in
-                        TrackResolver.EnumerateAlternateTitles(track))
-                    {
-                        string alternateTitle = TrackResolver.NormalizeMetadata(alternateRaw);
-                        if (alternateTitle.Length > 0
-                            && !string.Equals(
-                                alternateTitle,
-                                title,
-                                StringComparison.Ordinal))
-                        {
-                            Add(titles, alternateTitle, track);
-                            if (artist != null)
-                            {
-                                Add(artistTitles, artist + "\0" + alternateTitle, track);
-                            }
-                        }
+                    IndexTitleVariant(
+                        track,
+                        track.Title!,
+                        artist,
+                        foldedArtist,
+                        seenTitles,
+                        seenFoldedTitles,
+                        seenReplacement,
+                        seenFoldedReplacement);
 
-                        string alternateReplacement =
-                            TrackResolver.ReplacementTitleKey(alternateRaw);
-                        if (alternateReplacement.Length > 0
-                            && !string.Equals(
-                                alternateReplacement,
-                                replacementKey,
-                                StringComparison.Ordinal))
-                        {
-                            Add(replacementTitles, alternateReplacement, track);
-                        }
+                    foreach (string alternateRaw in TrackResolver.EnumerateAlternateTitles(track))
+                    {
+                        IndexTitleVariant(
+                            track,
+                            alternateRaw,
+                            artist,
+                            foldedArtist,
+                            seenTitles,
+                            seenFoldedTitles,
+                            seenReplacement,
+                            seenFoldedReplacement);
                     }
                 }
+            }
+        }
+
+        private void IndexTitleVariant(
+            LibraryTrack track,
+            string rawTitle,
+            string? artist,
+            string? foldedArtist,
+            HashSet<string> seenTitles,
+            HashSet<string> seenFoldedTitles,
+            HashSet<string> seenReplacement,
+            HashSet<string> seenFoldedReplacement)
+        {
+            string titleKey = TrackResolver.NormalizeMetadata(rawTitle);
+            if (titleKey.Length > 0 && seenTitles.Add(titleKey))
+            {
+                Add(titles, titleKey, track);
+                if (artist != null)
+                {
+                    Add(artistTitles, artist + "\0" + titleKey, track);
+                }
+            }
+
+            string foldedTitleKey = TrackResolver.NormalizeMetadataFolded(rawTitle);
+            if (foldedTitleKey.Length > 0 && seenFoldedTitles.Add(foldedTitleKey))
+            {
+                Add(foldedTitles, foldedTitleKey, track);
+                if (foldedArtist != null)
+                {
+                    Add(foldedArtistTitles, foldedArtist + "\0" + foldedTitleKey, track);
+                }
+            }
+
+            string replacementKey = TrackResolver.ReplacementTitleKey(rawTitle);
+            if (replacementKey.Length > 0 && seenReplacement.Add(replacementKey))
+            {
+                Add(replacementTitles, replacementKey, track);
+            }
+
+            string foldedReplacementKey = TrackResolver.ReplacementTitleKeyFolded(rawTitle);
+            if (foldedReplacementKey.Length > 0 && seenFoldedReplacement.Add(foldedReplacementKey))
+            {
+                Add(foldedReplacementTitles, foldedReplacementKey, track);
             }
         }
 
@@ -453,27 +764,46 @@ namespace Shmembee.Core.Resolution
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(reference.Artist)
-                && !string.IsNullOrWhiteSpace(reference.Title))
+            string fileStemKey = TrackPathNormalizer.GetNormalizedFileStemKey(reference.Path);
+            if (fileStemKey.Length > 0)
             {
-                string artistKey = TrackResolver.NormalizeMetadata(reference.Artist!);
-                string titleKey = TrackResolver.NormalizeMetadata(reference.Title!);
-                List<LibraryTrack> metadataMatches = Lookup(
-                        artistTitles,
-                        artistKey + "\0" + titleKey)
-                    .Where(track => TrackResolver.DurationMatches(
-                        track.DurationSeconds,
+                IReadOnlyList<LibraryTrack> stemCandidates = Lookup(fileStems, fileStemKey);
+                ResolutionResult? stemResult = TrackResolver.FromCandidates(
+                    stemCandidates,
+                    MatchConfidence.UniqueFileName,
+                    "Unique normalized filename stem",
+                    requireUniqueMatches: true);
+                if (stemResult != null
+                    && stemResult.Status == ResolutionStatus.Matched
+                    && TrackResolver.DurationMatches(
+                        stemResult.Match!.DurationSeconds,
                         reference.DurationSeconds)
-                        && TrackResolver.OptionalMetadataMatches(
-                            track.Album,
-                            reference.Album)
-                        && TrackResolver.OptionalNumberMatches(
-                            track.DiscNumber,
-                            reference.DiscNumber)
-                        && TrackResolver.OptionalNumberMatches(
-                            track.TrackNumber,
-                            reference.TrackNumber))
-                    .ToList();
+                    && IsStemCandidateCompatible(stemResult.Match!, reference))
+                {
+                    return stemResult;
+                }
+            }
+
+            List<string> referenceTitles = EnumerateReferenceTitles(reference);
+
+            if (!string.IsNullOrWhiteSpace(reference.Artist)
+                && referenceTitles.Count > 0)
+            {
+                List<LibraryTrack> metadataMatches = LookupArtistTitleCandidates(
+                    reference.Artist!,
+                    referenceTitles,
+                    reference);
+                if (metadataMatches.Count > 1 && !string.IsNullOrWhiteSpace(reference.Album))
+                {
+                    List<LibraryTrack> exactAlbum = metadataMatches
+                        .Where(track => TrackResolver.MetadataEquals(track.Album, reference.Album))
+                        .ToList();
+                    if (exactAlbum.Count > 0)
+                    {
+                        metadataMatches = exactAlbum;
+                    }
+                }
+
                 List<LibraryTrack> exactTitleMatches = metadataMatches
                     .Where(track => TrackResolver.ExactMetadataEquals(
                         track.Title,
@@ -521,24 +851,17 @@ namespace Shmembee.Core.Resolution
             if (!string.IsNullOrWhiteSpace(reference.Title))
             {
                 string titleKey = TrackResolver.NormalizeMetadata(reference.Title!);
-                if (titleKey.Length == 0)
+                string foldedTitleKey = TrackResolver.NormalizeMetadataFolded(reference.Title!);
+                if (titleKey.Length == 0 && foldedTitleKey.Length == 0)
                 {
                     return fallbackAmbiguous
                         ?? ResolutionResult.Unmatched(
                             "Phone title contains no matchable letters or digits");
                 }
 
-                List<LibraryTrack> phoneTemplateMatches = Lookup(
-                        titles,
-                        titleKey)
-                    .Where(track =>
-                        TrackResolver.OptionalMetadataMatches(
-                            track.Album,
-                            reference.Album)
-                        && TrackResolver.DurationMatches(
-                            track.DurationSeconds,
-                            reference.DurationSeconds))
-                    .ToList();
+                List<LibraryTrack> phoneTemplateMatches = LookupTitleCandidates(
+                    referenceTitles,
+                    reference);
                 List<LibraryTrack> artistOrAlbumArtistMatches =
                     phoneTemplateMatches
                         .Where(track =>
@@ -569,6 +892,17 @@ namespace Shmembee.Core.Resolution
                                 track.TrackNumber,
                                 reference.TrackNumber))
                         .ToList();
+                }
+
+                if (phoneTemplateMatches.Count > 1 && !string.IsNullOrWhiteSpace(reference.Album))
+                {
+                    List<LibraryTrack> exactAlbum = phoneTemplateMatches
+                        .Where(track => TrackResolver.MetadataEquals(track.Album, reference.Album))
+                        .ToList();
+                    if (exactAlbum.Count > 0)
+                    {
+                        phoneTemplateMatches = exactAlbum;
+                    }
                 }
 
                 List<LibraryTrack> exactTitleMatches = phoneTemplateMatches
@@ -637,26 +971,34 @@ namespace Shmembee.Core.Resolution
                 }
             }
 
-            if (!string.IsNullOrWhiteSpace(reference.Title))
+            if (referenceTitles.Count > 0)
             {
-                string replacementTitle = TrackResolver.ReplacementTitleKey(reference.Title!);
-                if (replacementTitle.Length > 0)
+                // Album and numbering describe a release, not the recording.
+                // Never use playlist preference to hide multiple possible versions.
+                List<LibraryTrack> replacements = LookupReplacementCandidates(
+                    referenceTitles,
+                    reference);
+                if (replacements.Count > 1 && !string.IsNullOrWhiteSpace(reference.Album))
                 {
-                    // Album and numbering describe a release, not the recording.
-                    // Never use playlist preference to hide multiple possible versions.
-                    List<LibraryTrack> replacements = Lookup(replacementTitles, replacementTitle)
-                        .Where(track => TrackResolver.ReplacementArtistMatches(track, reference)
-                            && TrackResolver.DurationMatches(track.DurationSeconds, reference.DurationSeconds))
+                    List<LibraryTrack> sameBaseAlbum = replacements
+                        .Where(track => TrackResolver.BaseAlbumMatches(
+                            track.Album,
+                            reference.Album))
                         .ToList();
-                    result = TrackResolver.FromCandidates(
-                        replacements,
-                        MatchConfidence.ReplacementMetadata,
-                        "Replacement artist/title match across releases; multiple versions require review",
-                        requireUniqueMatches: true);
-                    if (result != null)
+                    if (sameBaseAlbum.Count == 1)
                     {
-                        return result;
+                        replacements = sameBaseAlbum;
                     }
+                }
+
+                result = TrackResolver.FromCandidates(
+                    replacements,
+                    MatchConfidence.ReplacementMetadata,
+                    "Replacement artist/title match across releases; multiple versions require review",
+                    requireUniqueMatches: true);
+                if (result != null)
+                {
+                    return result;
                 }
             }
 
@@ -666,6 +1008,225 @@ namespace Shmembee.Core.Resolution
             }
 
             return ResolutionResult.Unmatched("No confident library match");
+        }
+
+        private static bool IsStemCandidateCompatible(
+            LibraryTrack candidate,
+            TrackReference reference)
+        {
+            bool hasArtist = !string.IsNullOrWhiteSpace(reference.Artist)
+                || !string.IsNullOrWhiteSpace(reference.AlbumArtist);
+            bool hasAlbum = !string.IsNullOrWhiteSpace(reference.Album);
+            if (!hasArtist && !hasAlbum)
+            {
+                return true;
+            }
+
+            if (hasArtist && TrackResolver.ReplacementArtistMatches(candidate, reference))
+            {
+                return true;
+            }
+
+            if (hasAlbum && TrackResolver.OptionalAlbumMatches(candidate.Album, reference.Album))
+            {
+                return true;
+            }
+
+            return false;
+        }
+
+        private static List<string> EnumerateReferenceTitles(TrackReference reference)
+        {
+            var results = new List<string>();
+            if (string.IsNullOrWhiteSpace(reference.Title))
+            {
+                return results;
+            }
+
+            string raw = reference.Title!.Trim();
+            results.Add(raw);
+            foreach (string alternate in TrackResolver.EnumerateAlternateTitles(
+                raw,
+                reference.Artist,
+                reference.AlbumArtist))
+            {
+                results.Add(alternate);
+            }
+
+            return results;
+        }
+
+        private List<LibraryTrack> LookupArtistTitleCandidates(
+            string referenceArtist,
+            List<string> referenceTitles,
+            TrackReference reference)
+        {
+            string strictArtist = TrackResolver.NormalizeMetadata(referenceArtist);
+            var strictMatches = new List<LibraryTrack>();
+            if (strictArtist.Length > 0)
+            {
+                foreach (string candidateTitle in referenceTitles)
+                {
+                    string titleKey = TrackResolver.NormalizeMetadata(candidateTitle);
+                    if (titleKey.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    strictMatches.AddRange(
+                        Lookup(artistTitles, strictArtist + "\0" + titleKey)
+                            .Where(track => MatchesStrongMetadataConstraints(track, reference)));
+                }
+            }
+
+            if (strictMatches.Count > 0)
+            {
+                return DeduplicateByUrl(strictMatches);
+            }
+
+            string foldedArtist = TrackResolver.NormalizeArtistFolded(referenceArtist);
+            var foldedMatches = new List<LibraryTrack>();
+            if (foldedArtist.Length > 0)
+            {
+                foreach (string candidateTitle in referenceTitles)
+                {
+                    string foldedTitleKey = TrackResolver.NormalizeMetadataFolded(candidateTitle);
+                    if (foldedTitleKey.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    foldedMatches.AddRange(
+                        Lookup(foldedArtistTitles, foldedArtist + "\0" + foldedTitleKey)
+                            .Where(track => MatchesStrongMetadataConstraints(track, reference)));
+                }
+            }
+
+            return DeduplicateByUrl(foldedMatches);
+        }
+
+        private List<LibraryTrack> LookupTitleCandidates(
+            List<string> referenceTitles,
+            TrackReference reference)
+        {
+            var strictMatches = new List<LibraryTrack>();
+            foreach (string candidateTitle in referenceTitles)
+            {
+                string titleKey = TrackResolver.NormalizeMetadata(candidateTitle);
+                if (titleKey.Length == 0)
+                {
+                    continue;
+                }
+
+                strictMatches.AddRange(
+                    Lookup(titles, titleKey)
+                        .Where(track =>
+                            TrackResolver.OptionalAlbumMatches(track.Album, reference.Album)
+                            && TrackResolver.DurationMatches(
+                                track.DurationSeconds,
+                                reference.DurationSeconds)));
+            }
+
+            if (strictMatches.Count > 0)
+            {
+                return DeduplicateByUrl(strictMatches);
+            }
+
+            var foldedMatches = new List<LibraryTrack>();
+            foreach (string candidateTitle in referenceTitles)
+            {
+                string foldedTitleKey = TrackResolver.NormalizeMetadataFolded(candidateTitle);
+                if (foldedTitleKey.Length == 0)
+                {
+                    continue;
+                }
+
+                foldedMatches.AddRange(
+                    Lookup(foldedTitles, foldedTitleKey)
+                        .Where(track =>
+                            TrackResolver.OptionalAlbumMatches(track.Album, reference.Album)
+                            && TrackResolver.DurationMatches(
+                                track.DurationSeconds,
+                                reference.DurationSeconds)));
+            }
+
+            return DeduplicateByUrl(foldedMatches);
+        }
+
+        private List<LibraryTrack> LookupReplacementCandidates(
+            List<string> referenceTitles,
+            TrackReference reference)
+        {
+            var strictMatches = new List<LibraryTrack>();
+            foreach (string candidateTitle in referenceTitles)
+            {
+                string replacementKey = TrackResolver.ReplacementTitleKey(candidateTitle);
+                if (replacementKey.Length == 0)
+                {
+                    continue;
+                }
+
+                strictMatches.AddRange(
+                    Lookup(replacementTitles, replacementKey)
+                        .Where(track =>
+                            TrackResolver.ReplacementArtistMatches(track, reference)
+                            && TrackResolver.DurationMatches(
+                                track.DurationSeconds,
+                                reference.DurationSeconds)));
+            }
+
+            if (strictMatches.Count > 0)
+            {
+                return DeduplicateByUrl(strictMatches);
+            }
+
+            var foldedMatches = new List<LibraryTrack>();
+            foreach (string candidateTitle in referenceTitles)
+            {
+                string foldedReplacementKey = TrackResolver.ReplacementTitleKeyFolded(candidateTitle);
+                if (foldedReplacementKey.Length == 0)
+                {
+                    continue;
+                }
+
+                foldedMatches.AddRange(
+                    Lookup(foldedReplacementTitles, foldedReplacementKey)
+                        .Where(track =>
+                            TrackResolver.ReplacementArtistMatches(track, reference)
+                            && TrackResolver.DurationMatches(
+                                track.DurationSeconds,
+                                reference.DurationSeconds)));
+            }
+
+            return DeduplicateByUrl(foldedMatches);
+        }
+
+        private static bool MatchesStrongMetadataConstraints(
+            LibraryTrack track,
+            TrackReference reference) =>
+            TrackResolver.DurationMatches(track.DurationSeconds, reference.DurationSeconds)
+            && TrackResolver.OptionalAlbumMatches(track.Album, reference.Album)
+            && TrackResolver.OptionalNumberMatches(track.DiscNumber, reference.DiscNumber)
+            && TrackResolver.OptionalNumberMatches(track.TrackNumber, reference.TrackNumber);
+
+        private static List<LibraryTrack> DeduplicateByUrl(List<LibraryTrack> candidates)
+        {
+            if (candidates.Count <= 1)
+            {
+                return candidates;
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var unique = new List<LibraryTrack>(candidates.Count);
+            foreach (LibraryTrack track in candidates)
+            {
+                if (seen.Add(TrackPathNormalizer.NormalizeWindowsPath(track.Url)))
+                {
+                    unique.Add(track);
+                }
+            }
+
+            return unique;
         }
 
         private static bool TryLookupApprovedMapping(

@@ -321,7 +321,8 @@ namespace MusicBeePlugin
                     playlists.SelectMany(item => item.TrackUrls),
                     cancellationToken,
                     traversalProgress,
-                    out HashSet<string> observedMediaPaths);
+                    out HashSet<string> observedMediaPaths,
+                    out IReadOnlyDictionary<string, PhoneMediaTrack> observedMediaTracks);
             cancellationToken.ThrowIfCancellationRequested();
             ReportProgress(progress, 45, "Phone media paths resolved");
             IReadOnlyList<PhonePlaylistContent> phoneSnapshot =
@@ -387,6 +388,7 @@ namespace MusicBeePlugin
                     mediaPaths,
                     phoneStates,
                     observedMediaPaths,
+                    observedMediaTracks,
                     canonicalLibraryIds));
                 ReportProgress(
                     progress,
@@ -963,6 +965,7 @@ namespace MusicBeePlugin
             IReadOnlyDictionary<string, string> mediaPaths,
             IDictionary<string, PlaylistState> phoneStates,
             ISet<string> observedMediaPaths,
+            IReadOnlyDictionary<string, PhoneMediaTrack> observedMediaTracks,
             IReadOnlyDictionary<string, string> canonicalLibraryIds)
         {
             MusicPlaylist? musicBee = catalog.MusicBeePlaylist;
@@ -996,7 +999,8 @@ namespace MusicBeePlugin
                             musicBeeState.Entries,
                             settings.PhoneMediaFolder,
                             mediaPaths,
-                            observedMediaPaths);
+                            observedMediaPaths,
+                            observedMediaTracks);
                     IReadOnlyList<ResolvedHarnessTrack> musicBeeTracks =
                         PhoneTrackResolutionService.PairMusicBeeOccurrences(
                             musicBeeState.Entries,
@@ -1062,7 +1066,8 @@ namespace MusicBeePlugin
                             manualMatches,
                             mediaFolder: settings.PhoneMediaFolder,
                             mediaPaths: mediaPaths,
-                            observedMediaPaths: observedMediaPaths);
+                            observedMediaPaths: observedMediaPaths,
+                            observedMediaTracks: observedMediaTracks);
                     PlaylistDiff diff = PlaylistDiffEngine.Compare(
                         Array.Empty<PlaylistSideEntry>(),
                         tracks.Select(ToPhoneDiffEntry));

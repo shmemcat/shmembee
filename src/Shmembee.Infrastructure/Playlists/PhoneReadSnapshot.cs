@@ -8,7 +8,7 @@ namespace Shmembee.Infrastructure.Playlists
 {
     // Device access is explicit. All ordinary reads use the last complete snapshot.
     public sealed class PhoneReadSnapshot : IPlaylistFileReader,
-        IPhonePlaylistSnapshotReader, IPhonePlaylistCatalogReader, IPhoneMediaPathReader
+        IPhonePlaylistSnapshotReader, IPhonePlaylistCatalogReader, IPhoneMediaTrackReader
     {
         private readonly object gate = new object();
         private SnapshotData? current;
@@ -32,8 +32,18 @@ namespace Shmembee.Infrastructure.Playlists
             lock (gate)
             {
                 InvalidateCore();
-                IReadOnlyList<string> paths = mediaReader
-                    .ReadMediaPaths(cancellationToken, progress)
+                IReadOnlyList<PhoneMediaTrack> tracks = mediaReader is IProgressivePhoneMediaTrackReader trackReader
+                    ? trackReader
+                        .ReadMediaTracks(cancellationToken, progress)
+                        .ToList()
+                        .AsReadOnly()
+                    : mediaReader
+                        .ReadMediaPaths(cancellationToken, progress)
+                        .Select(path => new PhoneMediaTrack(path))
+                        .ToList()
+                        .AsReadOnly();
+                IReadOnlyList<string> paths = tracks
+                    .Select(track => track.Path)
                     .ToList()
                     .AsReadOnly();
                 cancellationToken.ThrowIfCancellationRequested();
@@ -47,7 +57,7 @@ namespace Shmembee.Infrastructure.Playlists
                 Dictionary<string, PhonePlaylistContent> byName = files.ToDictionary(
                     file => file.BackingName,
                     StringComparer.OrdinalIgnoreCase);
-                Interlocked.Exchange(ref current, new SnapshotData(files, byName, paths));
+                Interlocked.Exchange(ref current, new SnapshotData(files, byName, paths, tracks));
             }
         }
 
@@ -100,7 +110,7 @@ namespace Shmembee.Infrastructure.Playlists
                     StringComparer.OrdinalIgnoreCase);
                 Interlocked.Exchange(
                     ref current,
-                    new SnapshotData(readOnly, byName, existing.MediaPaths));
+                    new SnapshotData(readOnly, byName, existing.MediaPaths, existing.MediaTracks));
             }
         }
 
@@ -133,6 +143,9 @@ namespace Shmembee.Infrastructure.Playlists
         public IReadOnlyList<string> ReadMediaPaths() =>
             RequireSnapshot().MediaPaths;
 
+        public IReadOnlyList<PhoneMediaTrack> ReadMediaTracks() =>
+            RequireSnapshot().MediaTracks;
+
         private SnapshotData RequireSnapshot() =>
             Volatile.Read(ref current)
             ?? throw new InvalidOperationException("Load or refresh the phone snapshot first.");
@@ -155,11 +168,13 @@ namespace Shmembee.Infrastructure.Playlists
             public SnapshotData(
                 IReadOnlyList<PhonePlaylistContent> playlists,
                 Dictionary<string, PhonePlaylistContent> playlistsByName,
-                IReadOnlyList<string> mediaPaths)
+                IReadOnlyList<string> mediaPaths,
+                IReadOnlyList<PhoneMediaTrack> mediaTracks)
             {
                 Playlists = playlists;
                 PlaylistsByName = playlistsByName;
                 MediaPaths = mediaPaths;
+                MediaTracks = mediaTracks;
             }
 
             public IReadOnlyList<PhonePlaylistContent> Playlists { get; }
@@ -167,6 +182,8 @@ namespace Shmembee.Infrastructure.Playlists
             public Dictionary<string, PhonePlaylistContent> PlaylistsByName { get; }
 
             public IReadOnlyList<string> MediaPaths { get; }
+
+            public IReadOnlyList<PhoneMediaTrack> MediaTracks { get; }
         }
     }
 }

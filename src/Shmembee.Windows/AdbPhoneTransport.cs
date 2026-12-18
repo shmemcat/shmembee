@@ -56,7 +56,7 @@ namespace Shmembee.Windows
         IPlaylistFileTransport,
         IPhonePlaylistCatalogReader,
         IPhonePlaylistSnapshotReader,
-        IProgressivePhoneMediaPathReader,
+        IProgressivePhoneMediaTrackReader,
         IPhoneConnectionProbe
     {
         private const int MaximumPlaylistBytes = 64 * 1024 * 1024;
@@ -249,6 +249,16 @@ namespace Shmembee.Windows
 
         public IReadOnlyList<string> ReadMediaPaths(
             CancellationToken cancellationToken,
+            IProgress<PhoneMediaTraversalProgress>? progress = null) =>
+            ReadMediaTracks(cancellationToken, progress)
+                .Select(track => track.Path)
+                .ToList();
+
+        public IReadOnlyList<PhoneMediaTrack> ReadMediaTracks() =>
+            ReadMediaTracks(CancellationToken.None, progress: null);
+
+        public IReadOnlyList<PhoneMediaTrack> ReadMediaTracks(
+            CancellationToken cancellationToken,
             IProgress<PhoneMediaTraversalProgress>? progress = null)
         {
             if (RemoteMediaDirectory == null)
@@ -258,12 +268,32 @@ namespace Shmembee.Windows
             }
 
             string serial = ResolveDeviceSerial(cancellationToken);
-            if (TryReadMediaPathsFromMediaStore(serial, cancellationToken, progress, out List<string> mediaStorePaths))
+            if (TryReadMediaTracksFromMediaStore(
+                serial,
+                includeMetadata: true,
+                cancellationToken,
+                progress,
+                out List<PhoneMediaTrack> mediaStoreTracks,
+                out bool metadataQueryFailed))
             {
-                return mediaStorePaths;
+                return mediaStoreTracks;
             }
 
-            return ReadMediaPathsFromFilesystem(serial, cancellationToken, progress);
+            if (metadataQueryFailed
+                && TryReadMediaTracksFromMediaStore(
+                    serial,
+                    includeMetadata: false,
+                    cancellationToken,
+                    progress,
+                    out List<PhoneMediaTrack> pathOnlyMediaStoreTracks,
+                    out _))
+            {
+                return pathOnlyMediaStoreTracks;
+            }
+
+            return ReadMediaPathsFromFilesystem(serial, cancellationToken, progress)
+                .Select(path => new PhoneMediaTrack(path))
+                .ToList();
         }
 
         internal static bool TryParseMediaStoreDataRow(string line, out string path)
@@ -276,7 +306,7 @@ namespace Shmembee.Windows
             }
 
             const string marker = "_data=";
-            int markerIndex = line.IndexOf(marker, StringComparison.Ordinal);
+            int markerIndex = line.LastIndexOf(marker, StringComparison.Ordinal);
             if (markerIndex < 0)
             {
                 return false;
@@ -293,22 +323,166 @@ namespace Shmembee.Windows
             return true;
         }
 
-        private bool TryReadMediaPathsFromMediaStore(
+        internal static bool TryParseMediaStoreTrackRow(
+            string line,
+            out string fullPath,
+            out string? artist,
+            out string? albumArtist,
+            out string? album,
+            out string? title,
+            out int? durationSeconds,
+            out int? discNumber,
+            out int? trackNumber,
+            out long? sizeBytes)
+        {
+            fullPath = string.Empty;
+            artist = null;
+            albumArtist = null;
+            album = null;
+            title = null;
+            durationSeconds = null;
+            discNumber = null;
+            trackNumber = null;
+            sizeBytes = null;
+
+            if (string.IsNullOrEmpty(line)
+                || !line.StartsWith("Row:", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            const string durationMarker = " duration=";
+            const string sizeMarker = ", _size=";
+            const string trackMarker = ", track=";
+            const string artistMarker = ", artist=";
+            const string albumArtistMarker = ", album_artist=";
+            const string albumMarker = ", album=";
+            const string titleMarker = ", title=";
+            const string dataMarker = ", _data=";
+
+            int durationIndex = line.IndexOf(durationMarker, StringComparison.Ordinal);
+            int sizeIndex = durationIndex < 0
+                ? -1
+                : line.IndexOf(sizeMarker, durationIndex + durationMarker.Length, StringComparison.Ordinal);
+            int trackIndex = sizeIndex < 0
+                ? -1
+                : line.IndexOf(trackMarker, sizeIndex + sizeMarker.Length, StringComparison.Ordinal);
+            int artistIndex = trackIndex < 0
+                ? -1
+                : line.IndexOf(artistMarker, trackIndex + trackMarker.Length, StringComparison.Ordinal);
+            int albumArtistIndex = artistIndex < 0
+                ? -1
+                : line.IndexOf(albumArtistMarker, artistIndex + artistMarker.Length, StringComparison.Ordinal);
+            int albumIndex = albumArtistIndex < 0
+                ? -1
+                : line.IndexOf(albumMarker, albumArtistIndex + albumArtistMarker.Length, StringComparison.Ordinal);
+            int titleIndex = albumIndex < 0
+                ? -1
+                : line.IndexOf(titleMarker, albumIndex + albumMarker.Length, StringComparison.Ordinal);
+            int dataIndex = titleIndex < 0
+                ? -1
+                : line.LastIndexOf(dataMarker, StringComparison.Ordinal);
+
+            if (durationIndex < 0
+                || sizeIndex < 0
+                || trackIndex < 0
+                || artistIndex < 0
+                || albumArtistIndex < 0
+                || albumIndex < 0
+                || titleIndex < 0
+                || dataIndex < titleIndex + titleMarker.Length)
+            {
+                return TryParseMediaStoreDataRow(line, out fullPath);
+            }
+
+            string rawPath = line.Substring(dataIndex + dataMarker.Length).TrimEnd('\r');
+            if (string.IsNullOrWhiteSpace(rawPath)
+                || string.Equals(rawPath, "NULL", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            string rawDuration = SliceField(line, durationIndex + durationMarker.Length, sizeIndex);
+            string rawSize = SliceField(line, sizeIndex + sizeMarker.Length, trackIndex);
+            string rawTrack = SliceField(line, trackIndex + trackMarker.Length, artistIndex);
+            string rawArtist = SliceField(line, artistIndex + artistMarker.Length, albumArtistIndex);
+            string rawAlbumArtist = SliceField(line, albumArtistIndex + albumArtistMarker.Length, albumIndex);
+            string rawAlbum = SliceField(line, albumIndex + albumMarker.Length, titleIndex);
+            string rawTitle = SliceField(line, titleIndex + titleMarker.Length, dataIndex);
+
+            if (long.TryParse(rawDuration, NumberStyles.Integer, CultureInfo.InvariantCulture, out long durationMs)
+                && durationMs > 0)
+            {
+                durationSeconds = (int)Math.Round(durationMs / 1000.0, MidpointRounding.AwayFromZero);
+            }
+
+            if (long.TryParse(rawSize, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedSize)
+                && parsedSize > 0)
+            {
+                sizeBytes = parsedSize;
+            }
+
+            if (int.TryParse(rawTrack, NumberStyles.Integer, CultureInfo.InvariantCulture, out int encodedTrack)
+                && encodedTrack > 0)
+            {
+                if (encodedTrack >= 1000)
+                {
+                    discNumber = encodedTrack / 1000;
+                    int remainder = encodedTrack % 1000;
+                    trackNumber = remainder > 0 ? remainder : (int?)null;
+                }
+                else
+                {
+                    trackNumber = encodedTrack;
+                }
+            }
+
+            fullPath = rawPath;
+            artist = CleanMediaStoreTag(rawArtist);
+            albumArtist = CleanMediaStoreTag(rawAlbumArtist);
+            album = CleanMediaStoreTag(rawAlbum);
+            title = CleanMediaStoreTag(rawTitle);
+            return true;
+        }
+
+        private static string SliceField(string line, int start, int end) =>
+            end > start ? line.Substring(start, end - start) : string.Empty;
+
+        private static string? CleanMediaStoreTag(string raw)
+        {
+            string trimmed = raw.Trim();
+            if (trimmed.Length == 0
+                || string.Equals(trimmed, "NULL", StringComparison.Ordinal)
+                || string.Equals(trimmed, "<unknown>", StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+
+            return trimmed;
+        }
+
+        private bool TryReadMediaTracksFromMediaStore(
             string serial,
+            bool includeMetadata,
             CancellationToken cancellationToken,
             IProgress<PhoneMediaTraversalProgress>? progress,
-            out List<string> paths)
+            out List<PhoneMediaTrack> tracks,
+            out bool queryFailed)
         {
-            var collected = new List<string>();
-            paths = collected;
+            var collected = new List<PhoneMediaTrack>();
+            tracks = collected;
+            queryFailed = false;
             string mediaDir = RemoteMediaDirectory!;
             string mediaPrefix = mediaDir.TrimEnd('/') + "/";
             string rootPrefix = androidStorageRoot + "/";
             string whereClause = CanUseDirectSqlLikeFilter(mediaPrefix)
                 ? " --where \"_data LIKE '" + mediaPrefix + "%'\""
                 : string.Empty;
+            string projection = includeMetadata
+                ? "duration:_size:track:artist:album_artist:album:title:_data"
+                : "_data";
             string script =
-                "content query --uri content://media/external/audio/media --projection _data"
+                "content query --uri content://media/external/audio/media --projection " + projection
                 + whereClause
                 + " 2>/dev/null && printf '" + MediaEndSentinel + "\\n'";
 
@@ -329,7 +503,17 @@ namespace Shmembee.Windows
                         return;
                     }
 
-                    if (!TryParseMediaStoreDataRow(line, out string fullPath))
+                    if (!TryParseMediaStoreTrackRow(
+                        line,
+                        out string fullPath,
+                        out string? artist,
+                        out string? albumArtist,
+                        out string? album,
+                        out string? title,
+                        out int? durationSeconds,
+                        out int? discNumber,
+                        out int? trackNumber,
+                        out long? sizeBytes))
                     {
                         return;
                     }
@@ -350,7 +534,16 @@ namespace Shmembee.Windows
                     string relative = StripAndroidRootPrefix(fullPath, rootPrefix);
                     if (IsSafeRelativeMediaPath(relative))
                     {
-                        collected.Add(relative);
+                        collected.Add(new PhoneMediaTrack(
+                            relative,
+                            artist: artist,
+                            albumArtist: albumArtist,
+                            album: album,
+                            title: title,
+                            durationSeconds: durationSeconds,
+                            discNumber: discNumber,
+                            trackNumber: trackNumber,
+                            sizeBytes: sizeBytes));
                     }
 
                     long nowMs = timer.ElapsedMilliseconds;
@@ -368,7 +561,13 @@ namespace Shmembee.Windows
                 },
                 cancellationToken);
 
-            if (result.ExitCode != 0 || !sawEnd || collected.Count == 0)
+            if (result.ExitCode != 0 || !sawEnd)
+            {
+                queryFailed = true;
+                return false;
+            }
+
+            if (collected.Count == 0)
             {
                 return false;
             }

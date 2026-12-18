@@ -2,7 +2,9 @@ using System.Text;
 using Microsoft.Data.Sqlite;
 using MusicBeePlugin;
 using Shmembee.Application.Ports;
+using Shmembee.Application.Synchronization;
 using Shmembee.Core.Reconciliation;
+using Shmembee.Core.Resolution;
 using Shmembee.Infrastructure.Persistence;
 using Shmembee.Infrastructure.Playlists;
 using Shmembee.Infrastructure.Settings;
@@ -540,6 +542,112 @@ public sealed class OfflineApplyTests : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             Files.RemoveAll(item => string.Equals(item.BackingName, backingName, StringComparison.OrdinalIgnoreCase));
         }
+    }
+
+    [Fact]
+    public void PhoneTrackResolutionUsesMediaStoreMetadataAndConfidenceRankingAcrossReorgs()
+    {
+        var target = new LibraryTrack(
+            "vw-holiday",
+            @"D:\Music\Vampire Weekend\2010 - Contra (Deluxe)\Disc 1\06 - Holiday.flac",
+            artist: "Vampire Weekend",
+            title: "Holiday",
+            durationSeconds: 139,
+            albumArtist: "Vampire Weekend",
+            album: "Contra (Deluxe)",
+            discNumber: 1,
+            trackNumber: 6);
+        var soundtrack = new LibraryTrack(
+            "lotr-west",
+            @"D:\Music\Annie Lennox\The Lord Of The Rings  The Return of the King  Original Motion Picture Soundtrack\19 - Annie Lennox - Into the West.mp3",
+            artist: "Annie Lennox",
+            title: "Into the West",
+            durationSeconds: 347,
+            albumArtist: "Howard Shore",
+            album: "The Lord Of The Rings: The Return of the King - Original Motion Picture Soundtrack",
+            trackNumber: 19);
+        var exactWinner = new LibraryTrack(
+            "exact",
+            @"D:\Music\Band\Album A\01 - Band - Song.mp3",
+            artist: "Band",
+            title: "Song",
+            durationSeconds: 200,
+            albumArtist: "Band",
+            album: "Album A",
+            trackNumber: 1);
+        TrackResolverIndex index = new TrackResolver().CreateIndex([target, soundtrack, exactWinner]);
+
+        var reader = new FakeMediaTrackReader(
+        [
+            // Live phone file at completely different folder/filename, matched via real MediaStore tags + duration.
+            new PhoneMediaTrack(
+                "Music/Unsorted/random_dump/track_old_name.mp3",
+                artist: "Vampire Weekend",
+                albumArtist: "Vampire Weekend",
+                album: "Contra",
+                title: "Holiday",
+                durationSeconds: 139,
+                trackNumber: 6),
+            // Exact path match vs leftover duplicate on phone: exact match must win instead of cancelling both.
+            new PhoneMediaTrack("Music/Band/Album A/01 - Band - Song.mp3"),
+            new PhoneMediaTrack(
+                "Music/Band/Old Compilation/99 - Band - Song.mp3",
+                artist: "Band",
+                album: "Old Compilation",
+                title: "Song",
+                durationSeconds: 200,
+                trackNumber: 99)
+        ]);
+
+        IReadOnlyDictionary<string, string> resolvedMedia =
+            PhoneTrackResolutionService.ResolvePhoneMediaPaths(
+                reader,
+                index,
+                "Music",
+                new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                preferredUrls: null,
+                CancellationToken.None,
+                progress: null,
+                out HashSet<string> observedPaths,
+                out IReadOnlyDictionary<string, PhoneMediaTrack> observedTracks);
+
+        Assert.Equal(3, observedPaths.Count);
+        Assert.Equal("Music/Unsorted/random_dump/track_old_name.mp3", resolvedMedia[target.Url]);
+        Assert.Equal("Music/Band/Album A/01 - Band - Song.mp3", resolvedMedia[exactWinner.Url]);
+
+        // Stale playlist paths with disc subfolder and embedded artist under Various Artists.
+        var phonePlaylist = new PlaylistState(
+            exists: true,
+            checksum: "test",
+            entries:
+            [
+                "Music/Vampire Weekend/Contra/Disc 1/06 - Vampire Weekend - Holiday.mp3",
+                "Music/Various Artists/The Lord Of The Rings  The Return Of The King/19 - Annie Lennox - Into The West.mp3"
+            ]);
+        IReadOnlyList<ResolvedHarnessTrack> resolvedTracks =
+            PhoneTrackResolutionService.ResolvePhoneTracks(
+                phonePlaylist,
+                index,
+                baseline: null,
+                manualMatches: new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase),
+                mediaFolder: "Music",
+                mediaPaths: resolvedMedia,
+                observedMediaPaths: observedPaths,
+                observedMediaTracks: observedTracks);
+
+        Assert.Equal(2, resolvedTracks.Count);
+        Assert.True(resolvedTracks[0].IsResolved);
+        Assert.Equal(target.Url, resolvedTracks[0].MusicBeeUrl);
+        Assert.Equal("Music/Unsorted/random_dump/track_old_name.mp3", resolvedTracks[0].PhonePath);
+        Assert.True(resolvedTracks[1].IsResolved);
+        Assert.Equal(soundtrack.Url, resolvedTracks[1].MusicBeeUrl);
+    }
+
+    private sealed class FakeMediaTrackReader(IReadOnlyList<PhoneMediaTrack> tracks) : IPhoneMediaTrackReader
+    {
+        public IReadOnlyList<string> ReadMediaPaths() => tracks.Select(track => track.Path).ToList();
+
+        public IReadOnlyList<PhoneMediaTrack> ReadMediaTracks() => tracks;
     }
 
     public void Dispose()

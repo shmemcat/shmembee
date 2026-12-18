@@ -176,6 +176,69 @@ public sealed class AdbPhoneTransportTests : IDisposable
     }
 
     [Fact]
+    public void ReadMediaTracksParsesRichMediaStoreMetadataAndFallsBackOnColumnError()
+    {
+        var richRunner = new FakeAdbRunner(
+            (_, _, _) => SingleDevice(),
+            (_, args, onLine, _) =>
+            {
+                Assert.Contains("duration:_size:track:artist:album_artist:album:title:_data", args[3], StringComparison.Ordinal);
+                onLine("Row: 0 duration=251693, _size=5769180, track=2005, artist=Earth, Wind & Fire, album_artist=<unknown>, album=Best Of, Vol. 1, title=September, Part 1, _data=/storage/emulated/0/Music/Earth, Wind & Fire/Best Of/2-05 - September.mp3");
+                onLine("Row: 1 duration=138792, _size=3200100, track=NULL, artist=Vampire Weekend, album_artist=Vampire Weekend, album=Contra, title=Holiday, _data=/storage/emulated/0/Music/Vampire Weekend/Contra/Holiday.mp3");
+                onLine("Row: 2 duration=180400, _size=4000000, track=8, artist=NULL, album_artist=NULL, album=NULL, title=NULL, _data=/storage/emulated/0/Music/Solo/08 - Solo.mp3");
+                onLine("SHMEMBEE_END");
+                return new AdbProcessResult(0, Array.Empty<byte>(), string.Empty);
+            });
+
+        IReadOnlyList<PhoneMediaTrack> tracks = CreateTransport(richRunner).ReadMediaTracks();
+        Assert.Equal(3, tracks.Count);
+
+        Assert.Equal("Music/Earth, Wind & Fire/Best Of/2-05 - September.mp3", tracks[0].Path);
+        Assert.Equal("Earth, Wind & Fire", tracks[0].Artist);
+        Assert.Null(tracks[0].AlbumArtist);
+        Assert.Equal("Best Of, Vol. 1", tracks[0].Album);
+        Assert.Equal("September, Part 1", tracks[0].Title);
+        Assert.Equal(252, tracks[0].DurationSeconds);
+        Assert.Equal(2, tracks[0].DiscNumber);
+        Assert.Equal(5, tracks[0].TrackNumber);
+        Assert.Equal(5769180L, tracks[0].SizeBytes);
+
+        Assert.Equal("Vampire Weekend", tracks[1].Artist);
+        Assert.Equal("Vampire Weekend", tracks[1].AlbumArtist);
+        Assert.Equal(139, tracks[1].DurationSeconds);
+        Assert.Null(tracks[1].DiscNumber);
+        Assert.Null(tracks[1].TrackNumber);
+
+        Assert.Null(tracks[2].Artist);
+        Assert.Null(tracks[2].DiscNumber);
+        Assert.Equal(8, tracks[2].TrackNumber);
+        Assert.Equal(180, tracks[2].DurationSeconds);
+
+        // If full projection fails (e.g., older Android missing album_artist), retry _data-only MediaStore query.
+        int calls = 0;
+        var columnErrorRunner = new FakeAdbRunner(
+            (_, _, _) => SingleDevice(),
+            (_, args, onLine, _) =>
+            {
+                calls++;
+                if (args[3].Contains("album_artist", StringComparison.Ordinal))
+                {
+                    return new AdbProcessResult(1, Array.Empty<byte>(), "no such column: album_artist");
+                }
+
+                onLine("Row: 0 _data=/storage/emulated/0/Music/Legacy/01 - Song.mp3");
+                onLine("SHMEMBEE_END");
+                return new AdbProcessResult(0, Array.Empty<byte>(), string.Empty);
+            });
+
+        IReadOnlyList<PhoneMediaTrack> fallbackTracks = CreateTransport(columnErrorRunner).ReadMediaTracks();
+        Assert.Equal(2, calls);
+        PhoneMediaTrack single = Assert.Single(fallbackTracks);
+        Assert.Equal("Music/Legacy/01 - Song.mp3", single.Path);
+        Assert.False(single.HasAudioMetadata);
+    }
+
+    [Fact]
     public void ReadHandlesExistingMissingAndCorruptedFrames()
     {
         byte[] content = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/Track.mp3\n");

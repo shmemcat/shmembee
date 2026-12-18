@@ -47,6 +47,80 @@ namespace Shmembee.Application.Ports
             IProgress<PhoneMediaTraversalProgress>? progress = null);
     }
 
+    public interface IPhoneMediaTrackReader : IPhoneMediaPathReader
+    {
+        IReadOnlyList<PhoneMediaTrack> ReadMediaTracks();
+    }
+
+    public interface IProgressivePhoneMediaTrackReader :
+        IProgressivePhoneMediaPathReader,
+        IPhoneMediaTrackReader
+    {
+        IReadOnlyList<PhoneMediaTrack> ReadMediaTracks(
+            CancellationToken cancellationToken,
+            IProgress<PhoneMediaTraversalProgress>? progress = null);
+    }
+
+    public sealed class PhoneMediaTrack
+    {
+        public PhoneMediaTrack(
+            string path,
+            string? artist = null,
+            string? albumArtist = null,
+            string? album = null,
+            string? title = null,
+            int? durationSeconds = null,
+            int? discNumber = null,
+            int? trackNumber = null,
+            long? sizeBytes = null)
+        {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                throw new ArgumentException("A media path is required.", nameof(path));
+            }
+
+            Path = path;
+            Artist = NormalizeOptional(artist);
+            AlbumArtist = NormalizeOptional(albumArtist);
+            Album = NormalizeOptional(album);
+            Title = NormalizeOptional(title);
+            DurationSeconds = durationSeconds;
+            DiscNumber = discNumber;
+            TrackNumber = trackNumber;
+            SizeBytes = sizeBytes;
+        }
+
+        public string Path { get; }
+
+        public string? Artist { get; }
+
+        public string? AlbumArtist { get; }
+
+        public string? Album { get; }
+
+        public string? Title { get; }
+
+        public int? DurationSeconds { get; }
+
+        public int? DiscNumber { get; }
+
+        public int? TrackNumber { get; }
+
+        public long? SizeBytes { get; }
+
+        public bool HasAudioMetadata =>
+            Artist != null
+            || AlbumArtist != null
+            || Album != null
+            || Title != null
+            || DurationSeconds.HasValue
+            || DiscNumber.HasValue
+            || TrackNumber.HasValue;
+
+        private static string? NormalizeOptional(string? value) =>
+            string.IsNullOrWhiteSpace(value) ? null : value!.Trim();
+    }
+
     public sealed class PhoneMediaTraversalProgress
     {
         public PhoneMediaTraversalProgress(
