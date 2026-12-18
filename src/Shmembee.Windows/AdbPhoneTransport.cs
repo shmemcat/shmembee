@@ -147,6 +147,75 @@ namespace Shmembee.Windows
         public IReadOnlyList<PhonePlaylistContent> ReadPlaylistSnapshot()
         {
             string serial = ResolveDeviceSerial(CancellationToken.None);
+            if (TryReadPlaylistSnapshotViaTar(serial, out IReadOnlyList<PhonePlaylistContent> tarPlaylists))
+            {
+                return tarPlaylists;
+            }
+
+            return ReadPlaylistSnapshotFramed(serial);
+        }
+
+        private bool TryReadPlaylistSnapshotViaTar(
+            string serial,
+            out IReadOnlyList<PhonePlaylistContent> playlists)
+        {
+            playlists = Array.Empty<PhonePlaylistContent>();
+            string dirArg = EncodePosixUtf8Arg(RemotePlaylistDirectory);
+            string script =
+                "if [ ! -d " + dirArg + " ]; then printf 'ERR:NO_DIR\\n'; exit 2; fi; "
+                + "cd " + dirArg + " 2>/dev/null || { printf 'ERR:CD_FAILED\\n'; exit 2; }; "
+                + "set --; "
+                + "for f in *; do "
+                + "[ -f \"./$f\" ] || continue; "
+                + "case \"$f\" in "
+                + "*.[mM]3[uU]|*.[mM]3[uU]8) set -- \"$@\" \"$f\";; "
+                + "esac; "
+                + "done; "
+                + "if [ $# -eq 0 ]; then printf 'EMPTY\\n'; exit 0; fi; "
+                + "printf 'TAR\\n'; "
+                + "tar -cf - -- \"$@\" 2>/dev/null";
+            AdbProcessResult result = RunAdb(
+                new[] { "-s", serial, "exec-out", script },
+                CancellationToken.None);
+            if (result.ExitCode != 0 || result.StandardOutput.Length == 0)
+            {
+                return false;
+            }
+
+            int offset = 0;
+            string? header = ReadUtf8Line(result.StandardOutput, ref offset);
+            if (string.Equals(header, "EMPTY", StringComparison.Ordinal))
+            {
+                playlists = Array.Empty<PhonePlaylistContent>();
+                return true;
+            }
+
+            if (header != null && header.StartsWith("ERR:", StringComparison.Ordinal))
+            {
+                throw new IOException(
+                    "Phone playlist folder '" + RemotePlaylistDirectory
+                        + "' returned ADB error '" + header + "'.");
+            }
+
+            if (!string.Equals(header, "TAR", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (result.StandardOutput.Length - offset < 1024)
+            {
+                return false;
+            }
+
+            playlists = ParseTarPlaylistArchive(
+                result.StandardOutput,
+                offset,
+                RemotePlaylistDirectory);
+            return true;
+        }
+
+        private IReadOnlyList<PhonePlaylistContent> ReadPlaylistSnapshotFramed(string serial)
+        {
             string dirArg = EncodePosixUtf8Arg(RemotePlaylistDirectory);
             string script =
                 "if [ ! -d " + dirArg + " ]; then printf 'ERR:NO_DIR\\n'; exit 2; fi; "
@@ -189,7 +258,135 @@ namespace Shmembee.Windows
             }
 
             string serial = ResolveDeviceSerial(cancellationToken);
-            string dirArg = EncodePosixUtf8Arg(RemoteMediaDirectory);
+            if (TryReadMediaPathsFromMediaStore(serial, cancellationToken, progress, out List<string> mediaStorePaths))
+            {
+                return mediaStorePaths;
+            }
+
+            return ReadMediaPathsFromFilesystem(serial, cancellationToken, progress);
+        }
+
+        internal static bool TryParseMediaStoreDataRow(string line, out string path)
+        {
+            path = string.Empty;
+            if (string.IsNullOrEmpty(line)
+                || !line.StartsWith("Row:", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            const string marker = "_data=";
+            int markerIndex = line.IndexOf(marker, StringComparison.Ordinal);
+            if (markerIndex < 0)
+            {
+                return false;
+            }
+
+            string raw = line.Substring(markerIndex + marker.Length).TrimEnd('\r');
+            if (string.IsNullOrWhiteSpace(raw)
+                || string.Equals(raw, "NULL", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            path = raw;
+            return true;
+        }
+
+        private bool TryReadMediaPathsFromMediaStore(
+            string serial,
+            CancellationToken cancellationToken,
+            IProgress<PhoneMediaTraversalProgress>? progress,
+            out List<string> paths)
+        {
+            var collected = new List<string>();
+            paths = collected;
+            string mediaDir = RemoteMediaDirectory!;
+            string mediaPrefix = mediaDir.TrimEnd('/') + "/";
+            string rootPrefix = androidStorageRoot + "/";
+            string whereClause = CanUseDirectSqlLikeFilter(mediaPrefix)
+                ? " --where \"_data LIKE '" + mediaPrefix + "%'\""
+                : string.Empty;
+            string script =
+                "content query --uri content://media/external/audio/media --projection _data"
+                + whereClause
+                + " 2>/dev/null && printf '" + MediaEndSentinel + "\\n'";
+
+            bool sawEnd = false;
+            int seenLines = 0;
+            var timer = Stopwatch.StartNew();
+            long lastReportMs = 0;
+
+            progress?.Report(new PhoneMediaTraversalProgress(0, 0, 1, 0));
+
+            AdbProcessResult result = RunAdbStreamingLines(
+                new[] { "-s", serial, "exec-out", script },
+                line =>
+                {
+                    if (string.Equals(line, MediaEndSentinel, StringComparison.Ordinal))
+                    {
+                        sawEnd = true;
+                        return;
+                    }
+
+                    if (!TryParseMediaStoreDataRow(line, out string fullPath))
+                    {
+                        return;
+                    }
+
+                    if (!fullPath.StartsWith(mediaPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+
+                    seenLines++;
+                    if (seenLines > MaximumMediaObjectCount)
+                    {
+                        throw new InvalidOperationException(
+                            "The phone media folder contains more than "
+                                + MaximumMediaObjectCount + " files.");
+                    }
+
+                    string relative = StripAndroidRootPrefix(fullPath, rootPrefix);
+                    if (IsSafeRelativeMediaPath(relative))
+                    {
+                        collected.Add(relative);
+                    }
+
+                    long nowMs = timer.ElapsedMilliseconds;
+                    if (progress != null
+                        && (seenLines % MediaProgressFileBatch == 0
+                            || nowMs - lastReportMs >= MediaProgressIntervalMilliseconds))
+                    {
+                        lastReportMs = nowMs;
+                        progress.Report(new PhoneMediaTraversalProgress(
+                            seenLines,
+                            0,
+                            1,
+                            collected.Count));
+                    }
+                },
+                cancellationToken);
+
+            if (result.ExitCode != 0 || !sawEnd || collected.Count == 0)
+            {
+                return false;
+            }
+
+            progress?.Report(new PhoneMediaTraversalProgress(
+                seenLines,
+                1,
+                0,
+                collected.Count));
+            return true;
+        }
+
+        private List<string> ReadMediaPathsFromFilesystem(
+            string serial,
+            CancellationToken cancellationToken,
+            IProgress<PhoneMediaTraversalProgress>? progress)
+        {
+            string dirArg = EncodePosixUtf8Arg(RemoteMediaDirectory!);
             string script =
                 "if [ ! -d " + dirArg + " ]; then printf '" + MediaNoDirSentinel + "\\n'; exit 2; fi; "
                 + "find " + dirArg + "/ -type f 2>/dev/null && printf '" + MediaEndSentinel + "\\n'";
@@ -275,6 +472,22 @@ namespace Shmembee.Windows
                 0,
                 paths.Count));
             return paths;
+        }
+
+        private static bool CanUseDirectSqlLikeFilter(string prefix)
+        {
+            for (int index = 0; index < prefix.Length; index++)
+            {
+                char ch = prefix[index];
+                if (ch < 0x20 || ch > 0x7E
+                    || ch == '\'' || ch == '"' || ch == '%' || ch == '_' || ch == '\\'
+                    || ch == '$' || ch == '`')
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         public byte[]? Read(string backingName)
@@ -560,6 +773,183 @@ namespace Shmembee.Windows
             }
 
             return devices;
+        }
+
+        internal static IReadOnlyList<PhonePlaylistContent> ParseTarPlaylistArchive(
+            byte[] archive,
+            int startOffset,
+            string remoteFolder)
+        {
+            const int blockSize = 512;
+            var result = new List<PhonePlaylistContent>();
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int offset = startOffset;
+            string? pendingLongName = null;
+            bool sawEndOfArchive = false;
+
+            while (offset + blockSize <= archive.Length)
+            {
+                if (IsZeroBlock(archive, offset, blockSize))
+                {
+                    sawEndOfArchive = true;
+                    break;
+                }
+
+                byte typeFlag = archive[offset + 156];
+                int size = ParseTarSize(archive, offset + 124, 12);
+                if (size < 0 || size > MaximumPlaylistBytes)
+                {
+                    throw new IOException(
+                        "ADB tar playlist archive reported an invalid entry size.");
+                }
+
+                string headerName = ReadTarString(archive, offset, 100);
+                string prefix = ReadTarString(archive, offset + 345, 155);
+                string entryName = pendingLongName
+                    ?? (prefix.Length > 0 ? prefix + "/" + headerName : headerName);
+                pendingLongName = null;
+
+                offset += blockSize;
+                if (offset + size > archive.Length)
+                {
+                    throw new IOException(
+                        "ADB tar playlist archive was truncated while reading '" + entryName + "'.");
+                }
+
+                int paddedSize = ((size + blockSize - 1) / blockSize) * blockSize;
+                if (typeFlag == (byte)'L')
+                {
+                    pendingLongName = Utf8NoBom.GetString(archive, offset, size).TrimEnd('\0');
+                }
+                else if (typeFlag == (byte)'x')
+                {
+                    pendingLongName = ParsePaxPath(archive, offset, size);
+                }
+                else if (typeFlag == 0 || typeFlag == (byte)'0')
+                {
+                    string leaf = entryName.StartsWith("./", StringComparison.Ordinal)
+                        ? entryName.Substring(2)
+                        : entryName;
+                    if (IsPlaylistFileName(leaf))
+                    {
+                        if (!seenNames.Add(leaf))
+                        {
+                            throw new IOException(
+                                "Phone playlist folder '" + remoteFolder
+                                    + "' contains multiple playlists whose names differ only by case: '"
+                                    + leaf + "'.");
+                        }
+
+                        var content = new byte[size];
+                        Buffer.BlockCopy(archive, offset, content, 0, size);
+                        result.Add(new PhonePlaylistContent(leaf, leaf, content));
+                    }
+                }
+
+                if (offset + paddedSize > archive.Length)
+                {
+                    throw new IOException(
+                        "ADB tar playlist archive ended unexpectedly after '" + entryName + "'.");
+                }
+
+                offset += paddedSize;
+            }
+
+            if (!sawEndOfArchive)
+            {
+                throw new IOException(
+                    "ADB tar playlist archive for '" + remoteFolder
+                        + "' ended without an end-of-archive marker.");
+            }
+
+            return result;
+        }
+
+        private static bool IsZeroBlock(byte[] buffer, int offset, int length)
+        {
+            for (int index = 0; index < length; index++)
+            {
+                if (buffer[offset + index] != 0)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static string ReadTarString(byte[] buffer, int offset, int maxLength)
+        {
+            int length = 0;
+            while (length < maxLength && buffer[offset + length] != 0)
+            {
+                length++;
+            }
+
+            return length == 0 ? string.Empty : Utf8NoBom.GetString(buffer, offset, length);
+        }
+
+        private static int ParseTarSize(byte[] buffer, int offset, int length)
+        {
+            // GNU base-256 binary size encoding sets high bit on first byte.
+            if ((buffer[offset] & 0x80) != 0)
+            {
+                long value = 0;
+                for (int index = 1; index < length; index++)
+                {
+                    value = (value << 8) | buffer[offset + index];
+                    if (value > MaximumPlaylistBytes)
+                    {
+                        return -1;
+                    }
+                }
+
+                return (int)value;
+            }
+
+            string octal = ReadTarString(buffer, offset, length).Trim(' ', '\0');
+            if (octal.Length == 0)
+            {
+                return 0;
+            }
+
+            try
+            {
+                return Convert.ToInt32(octal, 8);
+            }
+            catch (FormatException)
+            {
+                return -1;
+            }
+            catch (OverflowException)
+            {
+                return -1;
+            }
+        }
+
+        private static string? ParsePaxPath(byte[] buffer, int offset, int length)
+        {
+            string text = Utf8NoBom.GetString(buffer, offset, length);
+            using (var reader = new StringReader(text))
+            {
+                string? line;
+                while ((line = reader.ReadLine()) != null)
+                {
+                    int space = line.IndexOf(' ');
+                    if (space < 0)
+                    {
+                        continue;
+                    }
+
+                    string record = line.Substring(space + 1);
+                    if (record.StartsWith("path=", StringComparison.Ordinal))
+                    {
+                        return record.Substring("path=".Length);
+                    }
+                }
+            }
+
+            return null;
         }
 
         internal static IReadOnlyList<PhonePlaylistContent> ParsePlaylistSnapshot(

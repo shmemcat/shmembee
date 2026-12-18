@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using Shmembee.Application.Ports;
 using Shmembee.Application.Reconciliation;
 using Shmembee.Application.Synchronization;
@@ -40,27 +42,60 @@ namespace MusicBeePlugin
                 phoneMediaPathReader is IProgressivePhoneMediaPathReader progressive
                     ? progressive.ReadMediaPaths(cancellationToken, progress)
                     : phoneMediaPathReader.ReadMediaPaths();
-            foreach (string path in mediaPaths)
+            var localResults = new ConcurrentBag<(HashSet<string> Observed, Dictionary<string, HashSet<string>> Matches)>();
+            var parallelOptions = new ParallelOptions
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                observedMediaPaths.Add(
-                    TrackPathNormalizer.NormalizePhonePath(path));
-                ResolutionResult result = resolver.Resolve(
-                    CreatePhoneReference(path, phoneMediaFolder),
-                    approvedMappings: manualMatches,
-                    preferredUrlKeys);
-                if (result.Status != ResolutionStatus.Matched || result.Match == null)
+                CancellationToken = cancellationToken
+            };
+            Parallel.ForEach(
+                Partitioner.Create(0, mediaPaths.Count),
+                parallelOptions,
+                () => (
+                    Observed: new HashSet<string>(StringComparer.OrdinalIgnoreCase),
+                    Matches: new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase)),
+                (range, _, local) =>
                 {
-                    continue;
-                }
+                    for (int index = range.Item1; index < range.Item2; index++)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        string path = mediaPaths[index];
+                        string normalizedPath = TrackPathNormalizer.NormalizePhonePath(path);
+                        local.Observed.Add(normalizedPath);
+                        ResolutionResult result = resolver.Resolve(
+                            CreatePhoneReference(path, phoneMediaFolder),
+                            approvedMappings: manualMatches,
+                            preferredUrlKeys);
+                        if (result.Status != ResolutionStatus.Matched || result.Match == null)
+                        {
+                            continue;
+                        }
 
-                if (!matches.TryGetValue(result.Match.Url, out HashSet<string>? paths))
+                        if (!local.Matches.TryGetValue(result.Match.Url, out HashSet<string>? paths))
+                        {
+                            paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            local.Matches.Add(result.Match.Url, paths);
+                        }
+
+                        paths.Add(normalizedPath);
+                    }
+
+                    return local;
+                },
+                localResults.Add);
+
+            foreach ((HashSet<string> localObserved, Dictionary<string, HashSet<string>> localMatches) in localResults)
+            {
+                observedMediaPaths.UnionWith(localObserved);
+                foreach (KeyValuePair<string, HashSet<string>> pair in localMatches)
                 {
-                    paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    matches.Add(result.Match.Url, paths);
-                }
+                    if (!matches.TryGetValue(pair.Key, out HashSet<string>? target))
+                    {
+                        target = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        matches.Add(pair.Key, target);
+                    }
 
-                paths.Add(TrackPathNormalizer.NormalizePhonePath(path));
+                    target.UnionWith(pair.Value);
+                }
             }
 
             return matches

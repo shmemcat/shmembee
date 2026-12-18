@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using Shmembee.Application.Desktop;
 using Shmembee.Application.Ports;
@@ -256,16 +257,6 @@ namespace MusicBeePlugin
 
             cancellationToken.ThrowIfCancellationRequested();
             ReportProgress(progress, 0, "Starting");
-            IReadOnlyList<MusicPlaylist> playlists = InvokeOnMusicBeeThread(
-                () => libraryReader.ReadPlaylists());
-            ReportProgress(progress, 10, "MusicBee playlists read");
-            IReadOnlyList<LibraryTrack> library = ToResolutionLibrary(
-                InvokeOnMusicBeeThread(() => libraryReader.ReadLibrary()));
-            ReportProgress(progress, 25, "MusicBee library read");
-            library = AddMissingPlaylistTracks(
-                library,
-                playlists.SelectMany(item => item.TrackUrls));
-            TrackResolverIndex resolverIndex = new TrackResolver().CreateIndex(library);
             var traversalProgress = new InlineProgress<PhoneMediaTraversalProgress>(update =>
                 ReportProgress(
                     progress,
@@ -273,13 +264,52 @@ namespace MusicBeePlugin
                     "Scanning phone media over ADB — "
                         + update.MediaFilesFound.ToString("N0", CultureInfo.CurrentCulture)
                         + " files found"));
-            if (reloadPhoneSnapshot)
+
+            // Overlap phone ADB scan with local MusicBee library reads so both finish together.
+            Task? phoneCaptureTask = reloadPhoneSnapshot
+                ? Task.Run(
+                    () => phoneReadSnapshot.Capture(
+                        devicePlaylistReader,
+                        deviceMediaReader,
+                        cancellationToken,
+                        traversalProgress),
+                    cancellationToken)
+                : null;
+
+            IReadOnlyList<MusicPlaylist> playlists;
+            IReadOnlyList<LibraryTrack> library;
+            try
             {
-                phoneReadSnapshot.Capture(
-                    devicePlaylistReader,
-                    deviceMediaReader,
-                    cancellationToken,
-                    traversalProgress);
+                playlists = InvokeOnMusicBeeThread(
+                    () => libraryReader.ReadPlaylists());
+                ReportProgress(progress, 10, "MusicBee playlists read");
+                library = ToResolutionLibrary(
+                    InvokeOnMusicBeeThread(() => libraryReader.ReadLibrary()));
+                ReportProgress(progress, 25, "MusicBee library read");
+                library = AddMissingPlaylistTracks(
+                    library,
+                    playlists.SelectMany(item => item.TrackUrls));
+            }
+            catch
+            {
+                if (phoneCaptureTask != null)
+                {
+                    try
+                    {
+                        phoneCaptureTask.Wait(2000, CancellationToken.None);
+                    }
+                    catch (AggregateException)
+                    {
+                    }
+                }
+
+                throw;
+            }
+
+            TrackResolverIndex resolverIndex = new TrackResolver().CreateIndex(library);
+            if (phoneCaptureTask != null)
+            {
+                phoneCaptureTask.GetAwaiter().GetResult();
             }
 
             IReadOnlyDictionary<string, string> mediaPaths =

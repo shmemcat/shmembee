@@ -104,21 +104,24 @@ public sealed class AdbPhoneTransportTests : IDisposable
     }
 
     [Fact]
-    public void ReadMediaPathsStreamsLinesStripsAndroidRootAndRequiresEndSentinel()
+    public void ReadMediaPathsUsesFastMediaStoreQueryAndFallsBackToFind()
     {
-        var runner = new FakeAdbRunner(
-            (_, args, _) => SingleDevice(),
+        // Fast path: MediaStore content query returns audio paths directly.
+        var mediaStoreRunner = new FakeAdbRunner(
+            (_, _, _) => SingleDevice(),
             (_, args, onLine, _) =>
             {
                 Assert.Equal("exec-out", args[2]);
-                onLine("/storage/emulated/0/Music/Artist/Album: Special/01 - 言ノ葉.mp3");
-                onLine("/storage/emulated/0/Music/Artist/Album/02 - Café.flac");
+                Assert.Contains("content query --uri content://media/external/audio/media", args[3], StringComparison.Ordinal);
+                onLine("Row: 0 _data=/storage/emulated/0/Music/Artist/Album: Special/01 - 言ノ葉.mp3");
+                onLine("Row: 1 _data=/storage/emulated/0/Music/Artist/Album/02 - Café.flac");
+                onLine("Row: 2 _data=/storage/emulated/0/Notifications/beep.ogg");
                 onLine("SHMEMBEE_END");
                 return new AdbProcessResult(0, Array.Empty<byte>(), string.Empty);
             });
 
         var reported = new List<PhoneMediaTraversalProgress>();
-        IReadOnlyList<string> paths = CreateTransport(runner).ReadMediaPaths(
+        IReadOnlyList<string> fastPaths = CreateTransport(mediaStoreRunner).ReadMediaPaths(
             CancellationToken.None,
             new ProgressCapture<PhoneMediaTraversalProgress>(reported.Add));
 
@@ -127,14 +130,45 @@ public sealed class AdbPhoneTransportTests : IDisposable
                 "Music/Artist/Album: Special/01 - 言ノ葉.mp3",
                 "Music/Artist/Album/02 - Café.flac"
             ],
-            paths);
+            fastPaths);
         Assert.True(reported.Count >= 2);
         Assert.Equal(2, reported[^1].MediaFilesFound);
 
+        // Fallback path: MediaStore returns no rows -> falls back to filesystem find.
+        int streamCalls = 0;
+        var fallbackRunner = new FakeAdbRunner(
+            (_, _, _) => SingleDevice(),
+            (_, args, onLine, _) =>
+            {
+                streamCalls++;
+                if (args[3].Contains("content query", StringComparison.Ordinal))
+                {
+                    onLine("No result found.");
+                    onLine("SHMEMBEE_END");
+                    return new AdbProcessResult(0, Array.Empty<byte>(), string.Empty);
+                }
+
+                Assert.Contains("find ", args[3], StringComparison.Ordinal);
+                onLine("/storage/emulated/0/Music/Artist/Album/03 - Unindexed.mp3");
+                onLine("SHMEMBEE_END");
+                return new AdbProcessResult(0, Array.Empty<byte>(), string.Empty);
+            });
+
+        Assert.Equal(
+            ["Music/Artist/Album/03 - Unindexed.mp3"],
+            CreateTransport(fallbackRunner).ReadMediaPaths());
+        Assert.Equal(2, streamCalls);
+
+        // Incomplete fallback scan without SHMEMBEE_END must throw.
         var incompleteRunner = new FakeAdbRunner(
             (_, _, _) => SingleDevice(),
-            (_, _, onLine, _) =>
+            (_, args, onLine, _) =>
             {
+                if (args[3].Contains("content query", StringComparison.Ordinal))
+                {
+                    return new AdbProcessResult(1, Array.Empty<byte>(), "error");
+                }
+
                 onLine("/storage/emulated/0/Music/Artist/01.mp3");
                 return new AdbProcessResult(0, Array.Empty<byte>(), string.Empty);
             });
@@ -189,6 +223,80 @@ public sealed class AdbPhoneTransportTests : IDisposable
         Assert.Throws<ArgumentException>(() => writer.Read("CON.2024.m3u"));
         Assert.Throws<ArgumentException>(() => writer.Read("NUL .m3u"));
         Assert.Throws<ArgumentException>(() => writer.Read(".m3u"));
+    }
+
+    [Fact]
+    public void ParseTarPlaylistArchiveHandlesRegularUtf8AndPaxLongNamesAndRejectsTruncatedArchives()
+    {
+        byte[] firstBytes = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/Track1.mp3\n");
+        string longName = new string('あ', 40) + " - Driving.m3u";
+        byte[] secondBytes = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/Track2.mp3\n");
+
+        byte[] tar = BuildTarArchive(
+            ("- Driving.m3u", firstBytes, false),
+            (longName, secondBytes, true));
+
+        IReadOnlyList<PhonePlaylistContent> parsed = AdbPhoneTransport.ParseTarPlaylistArchive(
+            tar,
+            0,
+            "/storage/emulated/0/gmmp/playlists");
+        Assert.Equal(2, parsed.Count);
+        Assert.Equal("- Driving.m3u", parsed[0].BackingName);
+        Assert.Equal(firstBytes, parsed[0].Content);
+        Assert.Equal(longName, parsed[1].BackingName);
+        Assert.Equal(secondBytes, parsed[1].Content);
+
+        // Truncated archive missing end-of-archive zero blocks must throw.
+        byte[] truncated = tar.Take(tar.Length - 1024).ToArray();
+        Assert.Throws<IOException>(() =>
+            AdbPhoneTransport.ParseTarPlaylistArchive(truncated, 0, "/storage/emulated/0/gmmp/playlists"));
+    }
+
+    private static byte[] BuildTarArchive(params (string Name, byte[] Bytes, bool UsePax)[] entries)
+    {
+        using var stream = new MemoryStream();
+        foreach ((string name, byte[] content, bool usePax) in entries)
+        {
+            if (usePax)
+            {
+                string body = $"path={name}\n";
+                int totalLen = Encoding.UTF8.GetByteCount(body) + 4;
+                string paxRecord = $"{totalLen} {body}";
+                while (Encoding.UTF8.GetByteCount(paxRecord) != totalLen)
+                {
+                    totalLen = Encoding.UTF8.GetByteCount(paxRecord);
+                    paxRecord = $"{totalLen} {body}";
+                }
+
+                byte[] paxBytes = Encoding.UTF8.GetBytes(paxRecord);
+                WriteTarEntry(stream, "PaxHeader", (byte)'x', paxBytes);
+                WriteTarEntry(stream, "truncated-placeholder", (byte)'0', content);
+            }
+            else
+            {
+                WriteTarEntry(stream, name, (byte)'0', content);
+            }
+        }
+
+        stream.Write(new byte[1024], 0, 1024);
+        return stream.ToArray();
+    }
+
+    private static void WriteTarEntry(Stream stream, string name, byte typeFlag, byte[] content)
+    {
+        var header = new byte[512];
+        byte[] nameBytes = Encoding.UTF8.GetBytes(name);
+        Buffer.BlockCopy(nameBytes, 0, header, 0, Math.Min(100, nameBytes.Length));
+        byte[] sizeBytes = Encoding.ASCII.GetBytes(Convert.ToString(content.Length, 8).PadLeft(11, '0'));
+        Buffer.BlockCopy(sizeBytes, 0, header, 124, sizeBytes.Length);
+        header[156] = typeFlag;
+        stream.Write(header, 0, 512);
+        stream.Write(content, 0, content.Length);
+        int remainder = content.Length % 512;
+        if (remainder != 0)
+        {
+            stream.Write(new byte[512 - remainder], 0, 512 - remainder);
+        }
     }
 
     [Fact]
