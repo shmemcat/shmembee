@@ -227,6 +227,7 @@ namespace MusicBeePlugin
             saveButton.Text = "Save Match";
             saveButton.AutoSize = true;
             saveButton.MinimumSize = new Size(106, 30);
+            saveButton.Margin = new Padding(0);
             saveButton.Enabled = false;
             saveButton.Click += (_, _) => CommitSelection();
             footer.Controls.Add(hint, 0, 0);

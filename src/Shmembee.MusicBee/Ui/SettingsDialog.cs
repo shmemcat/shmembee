@@ -125,6 +125,7 @@ namespace MusicBeePlugin
             saveButton.Text = "Save Settings";
             saveButton.AutoSize = true;
             saveButton.MinimumSize = new Size(112, 32);
+            saveButton.Margin = new Padding(0);
             saveButton.Click += (_, _) => SaveAndClose();
             var cancelButton = new Button
             {

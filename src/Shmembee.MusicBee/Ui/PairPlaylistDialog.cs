@@ -77,6 +77,7 @@ namespace MusicBeePlugin
             pairButton.Text = "Save Pairing";
             pairButton.AutoSize = true;
             pairButton.MinimumSize = new Size(105, 30);
+            pairButton.Margin = new Padding(0);
             pairButton.Enabled = false;
             pairButton.Click += (_, _) => CommitSelection();
             var cancelButton = new Button

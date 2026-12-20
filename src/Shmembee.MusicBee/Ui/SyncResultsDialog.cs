@@ -234,7 +234,8 @@ namespace MusicBeePlugin
                 {
                     Text = "Open Sync Log",
                     AutoSize = true,
-                    MinimumSize = new Size(116, 28)
+                    MinimumSize = new Size(116, 28),
+                    Margin = new Padding(0)
                 };
                 openLog.Click += (_, _) => OpenPath(result.SyncLogPath!);
                 quickLinks.Controls.Add(openLog);

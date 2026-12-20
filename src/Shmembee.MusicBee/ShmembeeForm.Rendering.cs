@@ -679,17 +679,19 @@ namespace MusicBeePlugin
                     + (row.UnmatchedCount > 0 ? " · " + row.UnmatchedCount + " unresolved" : string.Empty);
             }
 
-            // Configure action buttons based on row type
-            stageMbToPhoneButton.Visible = row.IsPaired || row.MusicBeePlaylistId != null;
-            stageMbToPhoneButton.Text = row.IsPaired ? "MB → Phone" : "Copy → Phone";
-            stagePhoneToMbButton.Visible = row.IsPaired || row.MusicBeePlaylistId == null;
-            stagePhoneToMbButton.Text = row.IsPaired ? "MB ← Phone" : "← Import to MB";
-            stagePhoneToMbButton.Enabled = !busy && !(row.IsPaired && row.IsAutoPlaylist);
+            // Configure action buttons without duplicating strategy presets
+            bool pairedEditable = row.IsPaired && !row.IsAutoPlaylist;
+            stageMbToPhoneButton.Visible = (!row.IsPaired && row.MusicBeePlaylistId != null)
+                || (row.IsPaired && row.IsAutoPlaylist);
+            stageMbToPhoneButton.Text = row.IsPaired ? "Push MB → Phone" : "Copy → Phone";
+            stagePhoneToMbButton.Visible = !row.IsPaired && row.MusicBeePlaylistId == null;
+            stagePhoneToMbButton.Text = "← Import to MB";
+            stagePhoneToMbButton.Enabled = !busy;
 
-            stageCustomButton.Visible = row.IsPaired && !row.IsAutoPlaylist;
-            stageCustomButton.Text = isStaged && existingDraft!.Action == PlaylistLandingAction.Custom
-                ? "✓ Custom Staged"
-                : "Stage Custom";
+            stageCustomButton.Visible = pairedEditable;
+            stageCustomButton.Text = isStaged
+                ? "✓ Staged"
+                : "Stage Changes";
 
             pairPlaylistButton.Visible = !row.IsPaired;
             deletePlaylistButton.Visible = !row.IsPaired && !row.IsAutoPlaylist;
@@ -719,7 +721,7 @@ namespace MusicBeePlugin
                 theme.StyleSecondaryButton(stagePhoneToMbButton);
             }
 
-            if (isStaged && existingDraft!.Action == PlaylistLandingAction.Custom)
+            if (isStaged && pairedEditable)
             {
                 theme.StylePrimaryButton(stageCustomButton);
             }
@@ -733,6 +735,8 @@ namespace MusicBeePlugin
                 deletePlaylistButton.Text = "✓ " + deletePlaylistButton.Text;
             }
 
+            UpdateDynamicActionTooltips(row, isIgnored);
+
             // Tabs visibility
             detailTabBar.Visible = row.IsPaired;
             if (!row.IsPaired)
@@ -745,13 +749,11 @@ namespace MusicBeePlugin
                 ? "Track Order  ● " + row.OrderMoveCount + " moved"
                 : "Track Order";
 
-            bool editableTracks = row.IsPaired && !row.IsAutoPlaylist;
-            tracksPresetRow.Visible = editableTracks;
-            presetStrip.Visible = editableTracks;
-            diffsOnlyCheck.Visible = row.IsPaired;
+            tracksPresetRow.Visible = pairedEditable;
+            presetStrip.Visible = pairedEditable;
             if (trackGrid.Columns["Select"] != null)
             {
-                trackGrid.Columns["Select"]!.Visible = editableTracks;
+                trackGrid.Columns["Select"]!.Visible = pairedEditable;
             }
 
             SwitchDetailTab(showingOrderTab);
@@ -968,16 +970,18 @@ namespace MusicBeePlugin
             string search = trackSearchBox.Text.Trim();
             IEnumerable<TrackRowItem> query = items;
 
-            if (paired && diffsOnlyCheck.Checked && activeCategoryFilter == TrackCategoryFilter.All)
-            {
-                query = query.Where(item =>
-                    item.Occurrence.Membership != OccurrenceMembership.Both
-                    || item.Occurrence.HasPhonePathDifference
-                    || item.IsUnmatched);
-            }
-
             switch (activeCategoryFilter)
             {
+                case TrackCategoryFilter.All:
+                    if (paired)
+                    {
+                        query = query.Where(item =>
+                            item.Occurrence.Membership != OccurrenceMembership.Both
+                            || item.Occurrence.HasPhonePathDifference
+                            || item.IsUnmatched);
+                    }
+
+                    break;
                 case TrackCategoryFilter.AddedMusicBee:
                     query = query.Where(item => item.Occurrence.Change == PlaylistOccurrenceChange.AddedInMusicBee);
                     break;
@@ -994,6 +998,8 @@ namespace MusicBeePlugin
                     break;
                 case TrackCategoryFilter.Unmatched:
                     query = query.Where(item => item.IsUnmatched);
+                    break;
+                case TrackCategoryFilter.AllTracks:
                     break;
             }
 
@@ -1196,18 +1202,20 @@ namespace MusicBeePlugin
             int pathFix,
             int unmatched)
         {
-            chipAllButton.Text = paired ? "All diffs (" + diffCount + ")" : "All (" + totalCount + ")";
+            chipAllButton.Text = paired ? "Diffs (" + diffCount + ")" : "All (" + totalCount + ")";
             chipAddedMbButton.Text = "+ MB (" + addedMb + ")";
             chipAddedPhoneButton.Text = "+ Phone (" + addedPhone + ")";
             chipRemovedButton.Text = "− Removed (" + removed + ")";
             chipPathButton.Text = "↪ Path (" + pathFix + ")";
             chipUnmatchedButton.Text = "⚠ Unmatched (" + unmatched + ")";
+            chipAllTracksButton.Text = "All tracks (" + totalCount + ")";
 
             chipAddedMbButton.Visible = paired && addedMb > 0;
             chipAddedPhoneButton.Visible = paired && addedPhone > 0;
             chipRemovedButton.Visible = paired && removed > 0;
             chipPathButton.Visible = paired && pathFix > 0;
             chipUnmatchedButton.Visible = unmatched > 0;
+            chipAllTracksButton.Visible = paired;
 
             theme.StyleSegmentedButton(chipAllButton, activeCategoryFilter == TrackCategoryFilter.All);
             theme.StyleSegmentedButton(chipAddedMbButton, activeCategoryFilter == TrackCategoryFilter.AddedMusicBee, theme.SuccessColor);
@@ -1215,6 +1223,7 @@ namespace MusicBeePlugin
             theme.StyleSegmentedButton(chipRemovedButton, activeCategoryFilter == TrackCategoryFilter.Removed, theme.WarningColor);
             theme.StyleSegmentedButton(chipPathButton, activeCategoryFilter == TrackCategoryFilter.PathUpdated, theme.Accent);
             theme.StyleSegmentedButton(chipUnmatchedButton, activeCategoryFilter == TrackCategoryFilter.Unmatched, theme.DangerColor);
+            theme.StyleSegmentedButton(chipAllTracksButton, activeCategoryFilter == TrackCategoryFilter.AllTracks);
         }
 
         private void UpdateSelectionBanner()
@@ -2379,6 +2388,165 @@ namespace MusicBeePlugin
 
             footerSummaryLabel.Text = staged.Count + " playlist" + (staged.Count == 1 ? string.Empty : "s")
                 + " staged: " + string.Join(" · ", parts);
+        }
+
+        private void ConfigureTooltips()
+        {
+            // Header
+            toolTip.SetToolTip(
+                historyButton,
+                "View Sync History, manage Saved Track Matches, and inspect or remove Manual Playlist Pairings.");
+            toolTip.SetToolTip(
+                settingsButton,
+                "Configure ADB path, device serial, phone playlist/media folders, local backup folder, and test your ADB connection.");
+            toolTip.SetToolTip(
+                refreshButton,
+                "Full Refresh (F5): Re-scans both your MusicBee library and your connected phone over ADB. Requires re-confirming staged drafts.");
+            toolTip.SetToolTip(
+                refreshMenuButton,
+                "Choose between a Full Refresh (MusicBee + Phone ADB) or an instant Re-read MusicBee Only using the cached phone snapshot.");
+            toolTip.SetToolTip(
+                cancelButton,
+                "Cancel the currently running scan or sync operation safely.");
+
+            // Left pane
+            toolTip.SetToolTip(
+                filterChangedButton,
+                "Show playlists that have track differences, order changes, one-sided status, or require attention.");
+            toolTip.SetToolTip(
+                filterStagedButton,
+                "Show only playlists currently staged to be synced when you click Apply.");
+            toolTip.SetToolTip(
+                filterAllButton,
+                "Show all active playlists (including Up to Date playlists), excluding ignored playlists.");
+            toolTip.SetToolTip(
+                filterIgnoredButton,
+                "Show playlists you have hidden from sync. Select one and click Un-ignore to restore it.");
+            toolTip.SetToolTip(
+                bulkPlaylistsButton,
+                "Bulk playlist actions: stage all Auto-Playlists to Phone, apply all phone path fixes, copy all MusicBee-only playlists, or clear all staged items.");
+            toolTip.SetToolTip(
+                playlistSearchBox,
+                "Filter the playlist list by name (Ctrl+F).");
+
+            // Right pane tabs
+            toolTip.SetToolTip(
+                tracksTabButton,
+                "Review which songs are kept or dropped in the final synced playlist.");
+            toolTip.SetToolTip(
+                orderTabButton,
+                "Choose whether the final playlist follows MusicBee's order or your phone's order, and preview which tracks change position.");
+
+            // Strategy presets & mass toggle
+            toolTip.SetToolTip(
+                presetSmartButton,
+                "Smart Merge (3-way default): Keeps newly added tracks from both MusicBee and Phone, and drops tracks removed on either device since your last sync. Automatically stages this playlist.");
+            toolTip.SetToolTip(
+                presetKeepAllButton,
+                "Keep Both (Union): Keeps every track present in either MusicBee or Phone—including tracks removed on one side—so nothing is dropped. Automatically stages this playlist.");
+            toolTip.SetToolTip(
+                presetMirrorMbButton,
+                "Use MusicBee: Sets every MusicBee track to Keep, sets Phone-only tracks to Drop, and picks MusicBee order. You can still tweak individual tracks afterward. Automatically stages this playlist.");
+            toolTip.SetToolTip(
+                presetMirrorPhoneButton,
+                "Use Phone: Sets every Phone track to Keep, sets MusicBee-only tracks to Drop, and picks Phone order. You can still tweak individual tracks afterward. Automatically stages this playlist.");
+            toolTip.SetToolTip(
+                massToggleButton,
+                "Bulk-flip a specific diff category (all +MB additions, all +Phone additions, or all removals) or Keep/Drop every currently filtered track at once.");
+
+            // Filter chips & inputs (display-only)
+            toolTip.SetToolTip(
+                chipAllButton,
+                "Show only tracks that differ between MusicBee and Phone (additions, removals, path updates, and unmatched tracks). Display filter only.");
+            toolTip.SetToolTip(
+                chipAddedMbButton,
+                "Filter view to tracks added in MusicBee since the last sync. Display filter only—does not change decisions.");
+            toolTip.SetToolTip(
+                chipAddedPhoneButton,
+                "Filter view to tracks added on your phone since the last sync. Display filter only—does not change decisions.");
+            toolTip.SetToolTip(
+                chipRemovedButton,
+                "Filter view to tracks removed on one side since the last sync (set to Drop by default). Display filter only.");
+            toolTip.SetToolTip(
+                chipPathButton,
+                "Filter view to matched tracks whose audio file moved on your phone (keeping them updates the phone playlist path). Display filter only.");
+            toolTip.SetToolTip(
+                chipUnmatchedButton,
+                "Filter view to tracks that could not be matched uniquely across devices. Click Match… on a row to link it permanently, or leave it Dropped.");
+            toolTip.SetToolTip(
+                chipAllTracksButton,
+                "Show every track in this playlist, including unchanged tracks already present on both devices. Display filter only.");
+            toolTip.SetToolTip(
+                trackSearchBox,
+                "Filter visible tracks by title, artist, album, or file path (Ctrl+Shift+F).");
+            toolTip.SetToolTip(
+                showPathsCheck,
+                "Toggle between readable 'Title — Artist' metadata and raw MusicBee / Android file paths.");
+
+            // Multi-select bulk bar
+            toolTip.SetToolTip(
+                keepSelectedButton,
+                "Set all checked rows to Keep in the final synced playlist.");
+            toolTip.SetToolTip(
+                excludeSelectedButton,
+                "Set all checked rows to Drop (exclude) from the final synced playlist.");
+            toolTip.SetToolTip(
+                matchSelectedPairButton,
+                "Link the 1 checked MusicBee-only track and 1 checked Phone-only track as the same song (saved permanently across restarts).");
+            toolTip.SetToolTip(
+                selectAllVisibleButton,
+                "Check all rows currently visible in the table (Ctrl+A).");
+            toolTip.SetToolTip(
+                clearSelectionButton,
+                "Uncheck all selected rows (Esc).");
+
+            // Order tab & footer
+            toolTip.SetToolTip(
+                orderMbRadio,
+                "Preserve MusicBee's track order. Any newly kept Phone-only tracks are anchored near matching neighbors.");
+            toolTip.SetToolTip(
+                orderPhoneRadio,
+                "Preserve your phone's (shmemplay) track order. Any newly kept MusicBee-only tracks are anchored near matching neighbors.");
+            toolTip.SetToolTip(
+                movedOnlyCheck,
+                "Show only tracks that are newly added or shift position compared to your phone playlist.");
+            toolTip.SetToolTip(
+                orderSearchBox,
+                "Filter tracks in the live order preview.");
+            toolTip.SetToolTip(
+                applyAllButton,
+                "Open the Confirm Sync Plan dialog to review all staged playlists, create local backups, and apply changes directly to MusicBee and your phone over ADB.");
+        }
+
+        private void UpdateDynamicActionTooltips(HarnessPlaylistRow row, bool isIgnored)
+        {
+            toolTip.SetToolTip(
+                stageCustomButton,
+                "Stage this playlist using the exact Keep / Drop choices shown in the Decision column and the order chosen in Track Order. Nothing is written until you click Apply.");
+            toolTip.SetToolTip(
+                stageMbToPhoneButton,
+                row.IsPaired && row.IsAutoPlaylist
+                    ? "Push this MusicBee Auto-Playlist to your phone. Auto-Playlists are read-only in MusicBee and can only sync one way (MusicBee → Phone)."
+                    : "Copy this MusicBee playlist to your phone as a new .m3u file when you click Apply.");
+            toolTip.SetToolTip(
+                stagePhoneToMbButton,
+                "Import this phone playlist into MusicBee as a new static playlist when you click Apply.");
+            toolTip.SetToolTip(
+                pairPlaylistButton,
+                "Manually pair this one-sided playlist with an unpaired playlist on the other device (helpful when names differ slightly).");
+            toolTip.SetToolTip(
+                deletePlaylistButton,
+                row.MusicBeePlaylistId == null
+                    ? "Schedule this phone-only playlist for deletion from your phone. A local backup is saved first and you'll confirm in a red warning box before anything is deleted."
+                    : "Schedule this MusicBee-only playlist for deletion from MusicBee. A local backup is saved first and you'll confirm in a red warning box before anything is deleted.");
+            toolTip.SetToolTip(
+                unstagePlaylistButton,
+                "Remove this playlist from the staged sync batch so it will not be modified when you click Apply.");
+            toolTip.SetToolTip(
+                ignorePlaylistButton,
+                isIgnored
+                    ? "Restore this playlist back into the Changed and All views."
+                    : "Hide this playlist from Changed and All so Shmembee stops showing it (you can un-ignore it anytime from the Ignored tab).");
         }
 
         private static bool IsOccurrenceUnmatched(PlaylistOccurrence occ) =>

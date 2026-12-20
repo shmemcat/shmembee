@@ -97,6 +97,7 @@ namespace MusicBeePlugin
             pairingsTabButton.Text = "Manual Playlist Pairings";
             pairingsTabButton.AutoSize = true;
             pairingsTabButton.MinimumSize = new Size(160, 28);
+            pairingsTabButton.Margin = new Padding(0);
             pairingsTabButton.Click += (_, _) => ShowPage(pairingsPage);
 
             tabs.Controls.Add(historyTabButton);

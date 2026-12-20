@@ -165,7 +165,8 @@ namespace MusicBeePlugin
                 Text = "Sync " + items.Count + " Playlist" + (items.Count == 1 ? string.Empty : "s"),
                 AutoSize = true,
                 MinimumSize = new Size(130, 32),
-                DialogResult = DialogResult.OK
+                DialogResult = DialogResult.OK,
+                Margin = new Padding(0)
             };
             var cancelButton = new Button
             {

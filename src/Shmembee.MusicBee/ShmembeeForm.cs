@@ -30,7 +30,8 @@ namespace MusicBeePlugin
             AddedPhone,
             Removed,
             PathUpdated,
-            Unmatched
+            Unmatched,
+            AllTracks
         }
 
         private enum TrackSortColumn
@@ -45,6 +46,13 @@ namespace MusicBeePlugin
         private readonly PlaylistSyncController controller;
         private readonly MusicBeeTheme theme;
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
+        private readonly ToolTip toolTip = new ToolTip
+        {
+            InitialDelay = 900,
+            ReshowDelay = 300,
+            AutoPopDelay = 14000,
+            ShowAlways = true
+        };
         private readonly ReviewedPlaylistDraftStore? reviewDraftStore;
         private readonly Dictionary<string, PlaylistReviewDraft> reviewDrafts =
             new Dictionary<string, PlaylistReviewDraft>(StringComparer.Ordinal);
@@ -105,7 +113,6 @@ namespace MusicBeePlugin
         private readonly Panel orderTabPanel = new Panel();
 
         // Tracks tab controls
-        private readonly Panel tracksToolbar = new Panel();
         private readonly FlowLayoutPanel presetStrip = new FlowLayoutPanel();
         private readonly Button presetSmartButton = new Button();
         private readonly Button presetKeepAllButton = new Button();
@@ -114,7 +121,6 @@ namespace MusicBeePlugin
         private readonly Button massToggleButton = new Button();
         private readonly ContextMenuStrip massToggleMenu = new ContextMenuStrip();
         private readonly TextBox trackSearchBox = new TextBox();
-        private readonly CheckBox diffsOnlyCheck = new CheckBox();
         private readonly CheckBox showPathsCheck = new CheckBox();
         private readonly FlowLayoutPanel categoryChipBar = new FlowLayoutPanel();
         private readonly Button chipAllButton = new Button();
@@ -123,6 +129,7 @@ namespace MusicBeePlugin
         private readonly Button chipRemovedButton = new Button();
         private readonly Button chipPathButton = new Button();
         private readonly Button chipUnmatchedButton = new Button();
+        private readonly Button chipAllTracksButton = new Button();
         private readonly Panel selectionBanner = new Panel();
         private readonly TableLayoutPanel selectionBannerRow = new TableLayoutPanel();
         private readonly Label selectionBannerLabel = new Label();
@@ -202,6 +209,7 @@ namespace MusicBeePlugin
             KeyPreview = true;
 
             BuildLayout();
+            ConfigureTooltips();
             this.controller.AttachUiDispatcher(this);
             this.theme.Apply(this);
             ApplyCustomThemeStyles();
@@ -750,54 +758,27 @@ namespace MusicBeePlugin
         private void BuildTracksTab()
         {
             tracksTabPanel.Dock = DockStyle.Fill;
-            var root = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                ColumnCount = 1,
-                RowCount = 4
-            };
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
-            // Toolbar: optional Presets row (paired editable only) + Category Chips & Search row
-            tracksToolbar.Dock = DockStyle.Top;
-            tracksToolbar.AutoSize = true;
-            tracksToolbar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            tracksToolbar.Padding = new Padding(0, 2, 0, 6);
-            var tbLayout = new TableLayoutPanel
-            {
-                Dock = DockStyle.Top,
-                AutoSize = true,
-                AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                ColumnCount = 1,
-                RowCount = 2
-            };
-            tbLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            tbLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-
+            // Row 1: Single clear strategy bar (paired editable playlists only)
             tracksPresetRow.Dock = DockStyle.Top;
-            tracksPresetRow.AutoSize = true;
-            tracksPresetRow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            tracksPresetRow.Height = 32;
             tracksPresetRow.ColumnCount = 1;
-            tracksPresetRow.Margin = new Padding(0, 0, 0, 6);
+            tracksPresetRow.Padding = new Padding(0, 2, 0, 4);
+            tracksPresetRow.Margin = new Padding(0);
 
-            presetStrip.Dock = DockStyle.Top;
-            presetStrip.AutoSize = true;
-            presetStrip.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            presetStrip.Dock = DockStyle.Fill;
             presetStrip.WrapContents = false;
             presetStrip.Margin = new Padding(0);
 
-            ConfigurePresetButton(presetSmartButton, "Smart Default", ApplySmartDefaultPreset);
-            ConfigurePresetButton(presetKeepAllButton, "Keep All (Both)", ApplyKeepAllPreset);
-            ConfigurePresetButton(presetMirrorMbButton, "Mirror MB", () => ApplyMirrorPreset(PlaylistSide.MusicBee));
-            ConfigurePresetButton(presetMirrorPhoneButton, "Mirror Phone", () => ApplyMirrorPreset(PlaylistSide.Phone));
+            ConfigurePresetButton(presetSmartButton, "Smart Merge", ApplySmartDefaultPreset);
+            ConfigurePresetButton(presetKeepAllButton, "Keep Both", ApplyKeepAllPreset);
+            ConfigurePresetButton(presetMirrorMbButton, "Use MusicBee", () => ApplyMirrorPreset(PlaylistSide.MusicBee));
+            ConfigurePresetButton(presetMirrorPhoneButton, "Use Phone", () => ApplyMirrorPreset(PlaylistSide.Phone));
 
             massToggleButton.Text = "Mass Toggle ▾";
             massToggleButton.AutoSize = true;
-            massToggleButton.MinimumSize = new Size(104, 26);
-            massToggleButton.Margin = new Padding(4, 0, 0, 0);
+            massToggleButton.MinimumSize = new Size(102, 26);
+            massToggleButton.Margin = new Padding(6, 0, 0, 0);
             massToggleButton.Click += (_, _) => ShowMassToggleMenu();
 
             presetStrip.Controls.Add(presetSmartButton);
@@ -807,31 +788,32 @@ namespace MusicBeePlugin
             presetStrip.Controls.Add(massToggleButton);
             tracksPresetRow.Controls.Add(presetStrip, 0, 0);
 
+            // Row 2: Unified Display Filter Chips + Search & Paths
             tracksFilterRow.Dock = DockStyle.Top;
-            tracksFilterRow.AutoSize = true;
-            tracksFilterRow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            tracksFilterRow.Height = 36;
             tracksFilterRow.ColumnCount = 2;
+            tracksFilterRow.Padding = new Padding(0, 2, 0, 6);
             tracksFilterRow.Margin = new Padding(0);
             tracksFilterRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             tracksFilterRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             categoryChipBar.Dock = DockStyle.Fill;
-            categoryChipBar.AutoSize = true;
-            categoryChipBar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            categoryChipBar.WrapContents = true;
+            categoryChipBar.WrapContents = false;
             categoryChipBar.Margin = new Padding(0, 2, 0, 0);
-            ConfigureCategoryChip(chipAllButton, "All diffs", TrackCategoryFilter.All);
+            ConfigureCategoryChip(chipAllButton, "Diffs", TrackCategoryFilter.All);
             ConfigureCategoryChip(chipAddedMbButton, "+ MB", TrackCategoryFilter.AddedMusicBee);
             ConfigureCategoryChip(chipAddedPhoneButton, "+ Phone", TrackCategoryFilter.AddedPhone);
             ConfigureCategoryChip(chipRemovedButton, "− Removed", TrackCategoryFilter.Removed);
-            ConfigureCategoryChip(chipPathButton, "↪ Path fix", TrackCategoryFilter.PathUpdated);
+            ConfigureCategoryChip(chipPathButton, "↪ Path", TrackCategoryFilter.PathUpdated);
             ConfigureCategoryChip(chipUnmatchedButton, "⚠ Unmatched", TrackCategoryFilter.Unmatched);
+            ConfigureCategoryChip(chipAllTracksButton, "All tracks", TrackCategoryFilter.AllTracks);
             categoryChipBar.Controls.Add(chipAllButton);
             categoryChipBar.Controls.Add(chipAddedMbButton);
             categoryChipBar.Controls.Add(chipAddedPhoneButton);
             categoryChipBar.Controls.Add(chipRemovedButton);
             categoryChipBar.Controls.Add(chipPathButton);
             categoryChipBar.Controls.Add(chipUnmatchedButton);
+            categoryChipBar.Controls.Add(chipAllTracksButton);
 
             rightFiltersPanel.Anchor = AnchorStyles.Right | AnchorStyles.Top;
             rightFiltersPanel.AutoSize = true;
@@ -842,12 +824,6 @@ namespace MusicBeePlugin
             trackSearchBox.AccessibleName = "Filter tracks";
             trackSearchBox.TextChanged += (_, _) => RenderTrackGrid();
             trackSearchHost.Margin = new Padding(0, 0, 8, 0);
-
-            diffsOnlyCheck.Text = "Diffs only";
-            diffsOnlyCheck.AutoSize = true;
-            diffsOnlyCheck.Checked = true;
-            diffsOnlyCheck.Margin = new Padding(0, 5, 8, 0);
-            diffsOnlyCheck.CheckedChanged += (_, _) => RenderTrackGrid();
 
             showPathsCheck.Text = "Paths";
             showPathsCheck.AutoSize = true;
@@ -867,15 +843,10 @@ namespace MusicBeePlugin
             };
 
             rightFiltersPanel.Controls.Add(trackSearchHost);
-            rightFiltersPanel.Controls.Add(diffsOnlyCheck);
             rightFiltersPanel.Controls.Add(showPathsCheck);
 
             tracksFilterRow.Controls.Add(categoryChipBar, 0, 0);
             tracksFilterRow.Controls.Add(rightFiltersPanel, 1, 0);
-
-            tbLayout.Controls.Add(tracksPresetRow, 0, 0);
-            tbLayout.Controls.Add(tracksFilterRow, 0, 1);
-            tracksToolbar.Controls.Add(tbLayout);
 
             // Contextual Multi-Select Banner
             selectionBanner.Dock = DockStyle.Top;
@@ -945,9 +916,9 @@ namespace MusicBeePlugin
             var trackFooter = new TableLayoutPanel
             {
                 Dock = DockStyle.Bottom,
-                AutoSize = true,
+                Height = 24,
                 ColumnCount = 2,
-                Padding = new Padding(2, 6, 2, 0)
+                Padding = new Padding(2, 4, 2, 0)
             };
             trackFooter.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
             trackFooter.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50F));
@@ -959,11 +930,12 @@ namespace MusicBeePlugin
             trackFooter.Controls.Add(trackFooterLeftLabel, 0, 0);
             trackFooter.Controls.Add(trackFooterRightLabel, 1, 0);
 
-            root.Controls.Add(tracksToolbar, 0, 0);
-            root.Controls.Add(selectionBanner, 0, 1);
-            root.Controls.Add(trackGrid, 0, 2);
-            root.Controls.Add(trackFooter, 0, 3);
-            tracksTabPanel.Controls.Add(root);
+            // WinForms dock Z-order: add Fill first, then Bottom, then Top in reverse visual order (bottom-most Top first).
+            tracksTabPanel.Controls.Add(trackGrid);
+            tracksTabPanel.Controls.Add(trackFooter);
+            tracksTabPanel.Controls.Add(selectionBanner);
+            tracksTabPanel.Controls.Add(tracksFilterRow);
+            tracksTabPanel.Controls.Add(tracksPresetRow);
         }
 
         private static void ConfigurePresetButton(Button button, string text, Action onClick)
@@ -1776,7 +1748,8 @@ namespace MusicBeePlugin
             trackGrid.Enabled = !value;
             orderGrid.Enabled = !value;
             detailActionButtons.Enabled = !value;
-            tracksToolbar.Enabled = !value;
+            tracksPresetRow.Enabled = !value;
+            tracksFilterRow.Enabled = !value;
             selectionBanner.Enabled = !value;
             orderMbRadio.Enabled = !value;
             orderPhoneRadio.Enabled = !value;
@@ -1833,6 +1806,7 @@ namespace MusicBeePlugin
             {
                 operation?.Dispose();
                 lifetime.Dispose();
+                toolTip.Dispose();
                 refreshMenu.Dispose();
                 bulkPlaylistsMenu.Dispose();
                 playlistContextMenu.Dispose();
