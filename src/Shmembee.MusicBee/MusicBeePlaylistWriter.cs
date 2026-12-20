@@ -23,12 +23,18 @@ namespace MusicBeePlugin
 
         public PlaylistState Read(string playlistUrl)
         {
-            string[] files;
-            if (api.Playlist_QueryFilesEx == null
-                || !api.Playlist_QueryFilesEx(playlistUrl, out files))
+            if (api.Playlist_QueryFilesEx == null)
             {
                 throw new InvalidOperationException(
-                    "MusicBee could not read playlist: " + playlistUrl);
+                    "MusicBee does not expose playlist reading.");
+            }
+
+            if (!api.Playlist_QueryFilesEx(playlistUrl, out string[] files))
+            {
+                return new PlaylistState(
+                    exists: false,
+                    PlaylistChecksum.Compute(Array.Empty<string>()),
+                    Array.Empty<string>());
             }
 
             string[] safeFiles = files ?? Array.Empty<string>();
@@ -42,8 +48,7 @@ namespace MusicBeePlugin
             string playlistUrl,
             IReadOnlyList<string> canonicalUrls)
         {
-            if (api.Playlist_GetType != null
-                && api.Playlist_GetType(playlistUrl) == Plugin.PlaylistFormat.Auto)
+            if (IsAutoPlaylist(playlistUrl))
             {
                 throw new InvalidOperationException(
                     "MusicBee Auto-Playlists are read-only and cannot be overwritten. "
@@ -90,8 +95,7 @@ namespace MusicBeePlugin
 
         public bool Delete(string playlistUrl)
         {
-            if (api.Playlist_GetType != null
-                && api.Playlist_GetType(playlistUrl) == Plugin.PlaylistFormat.Auto)
+            if (IsAutoPlaylist(playlistUrl))
             {
                 throw new InvalidOperationException(
                     "MusicBee Auto-Playlists cannot be deleted by Shmembee to protect your smart playlist rules. "

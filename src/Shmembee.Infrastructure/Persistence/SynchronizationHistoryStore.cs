@@ -11,7 +11,7 @@ using Shmembee.Application.Synchronization;
 
 namespace Shmembee.Infrastructure.Persistence
 {
-    public sealed class SynchronizationHistoryStore : ISynchronizationHistory
+    public sealed class SynchronizationHistoryStore : ILifecycleSynchronizationHistory
     {
         private readonly string databasePath;
         private readonly bool exportsOnly;
@@ -87,6 +87,155 @@ VALUES (
                     phoneResult);
                 transaction.Commit();
             }
+        }
+
+        public void SaveAcceptedBaseline(
+            SynchronizationPlan plan,
+            PlaylistState musicBeeResult,
+            PlaylistState phoneResult)
+        {
+            if (plan == null)
+            {
+                throw new ArgumentNullException(nameof(plan));
+            }
+
+            if (musicBeeResult == null)
+            {
+                throw new ArgumentNullException(nameof(musicBeeResult));
+            }
+
+            if (phoneResult == null)
+            {
+                throw new ArgumentNullException(nameof(phoneResult));
+            }
+
+            using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
+            using (SqliteTransaction transaction =
+                SqliteDatabase.BeginImmediateTransaction(connection))
+            {
+                using (SqliteCommand ensureOperation = connection.CreateCommand())
+                {
+                    ensureOperation.Transaction = transaction;
+                    ensureOperation.CommandText = @"
+INSERT OR IGNORE INTO sync_operations(
+    id,
+    playlist_id,
+    started_utc,
+    status,
+    expected_musicbee_checksum,
+    expected_phone_checksum)
+VALUES (
+    $id,
+    $playlistId,
+    $startedUtc,
+    'started',
+    $expectedMusicBee,
+    $expectedPhone);";
+                    ensureOperation.Parameters.AddWithValue("$id", plan.OperationId.ToString("D"));
+                    ensureOperation.Parameters.AddWithValue("$playlistId", plan.PlaylistId);
+                    ensureOperation.Parameters.AddWithValue("$startedUtc", UtcNow());
+                    ensureOperation.Parameters.AddWithValue("$expectedMusicBee", plan.ExpectedMusicBeeChecksum);
+                    ensureOperation.Parameters.AddWithValue("$expectedPhone", plan.ExpectedPhoneChecksum);
+                    ensureOperation.ExecuteNonQuery();
+                }
+
+                AcceptBaselineInTransaction(
+                    connection,
+                    transaction,
+                    plan,
+                    musicBeeResult,
+                    phoneResult);
+                transaction.Commit();
+            }
+        }
+
+        public void DeleteAcceptedBaseline(string playlistId)
+        {
+            if (string.IsNullOrWhiteSpace(playlistId))
+            {
+                return;
+            }
+
+            using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
+            using (SqliteTransaction transaction =
+                SqliteDatabase.BeginImmediateTransaction(connection))
+            using (SqliteCommand command = connection.CreateCommand())
+            {
+                command.Transaction = transaction;
+                command.CommandText = @"
+DELETE FROM accepted_sync_baselines
+WHERE playlist_id = $playlistId COLLATE NOCASE;";
+                command.Parameters.AddWithValue("$playlistId", playlistId);
+                command.ExecuteNonQuery();
+                transaction.Commit();
+            }
+        }
+
+        public void RecordLifecycleOperation(
+            Guid operationId,
+            string playlistId,
+            string operationKind,
+            string status,
+            string details,
+            string? expectedMusicBeeChecksum = null,
+            string? expectedPhoneChecksum = null,
+            string? verifiedMusicBeeChecksum = null,
+            string? verifiedPhoneChecksum = null)
+        {
+            string now = UtcNow();
+            string prefixedDetails = string.IsNullOrWhiteSpace(operationKind)
+                ? details ?? string.Empty
+                : "[" + operationKind + "] " + (details ?? string.Empty);
+            Execute(
+                @"
+INSERT INTO sync_operations(
+    id,
+    playlist_id,
+    started_utc,
+    completed_utc,
+    status,
+    details,
+    expected_musicbee_checksum,
+    expected_phone_checksum,
+    verified_musicbee_checksum,
+    verified_phone_checksum)
+VALUES (
+    $id,
+    $playlistId,
+    $now,
+    $now,
+    $status,
+    $details,
+    $expectedMusicBee,
+    $expectedPhone,
+    $verifiedMusicBee,
+    $verifiedPhone)
+ON CONFLICT(id) DO UPDATE SET
+    completed_utc = excluded.completed_utc,
+    status = excluded.status,
+    details = excluded.details,
+    verified_musicbee_checksum = excluded.verified_musicbee_checksum,
+    verified_phone_checksum = excluded.verified_phone_checksum;",
+                command =>
+                {
+                    command.Parameters.AddWithValue("$id", operationId.ToString("D"));
+                    command.Parameters.AddWithValue("$playlistId", playlistId ?? string.Empty);
+                    command.Parameters.AddWithValue("$now", now);
+                    command.Parameters.AddWithValue("$status", status ?? "failed");
+                    command.Parameters.AddWithValue("$details", prefixedDetails);
+                    command.Parameters.AddWithValue(
+                        "$expectedMusicBee",
+                        (object?)expectedMusicBeeChecksum ?? DBNull.Value);
+                    command.Parameters.AddWithValue(
+                        "$expectedPhone",
+                        (object?)expectedPhoneChecksum ?? DBNull.Value);
+                    command.Parameters.AddWithValue(
+                        "$verifiedMusicBee",
+                        (object?)verifiedMusicBeeChecksum ?? DBNull.Value);
+                    command.Parameters.AddWithValue(
+                        "$verifiedPhone",
+                        (object?)verifiedPhoneChecksum ?? DBNull.Value);
+                });
         }
 
         private static void AcceptBaselineInTransaction(
@@ -337,6 +486,13 @@ WHERE musicbee_url = $url COLLATE NOCASE
                     return false;
                 }
 
+                if (!OperationExists(connection, transaction, pending.OperationId))
+                {
+                    DeletePendingExport(connection, transaction, musicBeeUrl, backingName);
+                    transaction.Commit();
+                    return false;
+                }
+
                 AcceptBaselineInTransaction(
                     connection,
                     transaction,
@@ -345,6 +501,40 @@ WHERE musicbee_url = $url COLLATE NOCASE
                     observedPhone);
                 transaction.Commit();
                 return true;
+            }
+        }
+
+        private static bool OperationExists(
+            SqliteConnection connection,
+            SqliteTransaction transaction,
+            Guid operationId)
+        {
+            using (SqliteCommand command = connection.CreateCommand())
+            {
+                command.Transaction = transaction;
+                command.CommandText = "SELECT EXISTS(SELECT 1 FROM sync_operations WHERE id = $id LIMIT 1);";
+                command.Parameters.AddWithValue("$id", operationId.ToString("D"));
+                object? scalar = command.ExecuteScalar();
+                return scalar != null && Convert.ToInt64(scalar, CultureInfo.InvariantCulture) != 0;
+            }
+        }
+
+        private static void DeletePendingExport(
+            SqliteConnection connection,
+            SqliteTransaction transaction,
+            string musicBeeUrl,
+            string backingName)
+        {
+            using (SqliteCommand deleteCommand = connection.CreateCommand())
+            {
+                deleteCommand.Transaction = transaction;
+                deleteCommand.CommandText = @"
+DELETE FROM pending_playlist_exports
+WHERE musicbee_url = $url COLLATE NOCASE
+  AND phone_backing_name = $name COLLATE NOCASE;";
+                deleteCommand.Parameters.AddWithValue("$url", musicBeeUrl);
+                deleteCommand.Parameters.AddWithValue("$name", backingName);
+                deleteCommand.ExecuteNonQuery();
             }
         }
 
@@ -358,6 +548,9 @@ WHERE musicbee_url = $url COLLATE NOCASE
                         .ReadObject(stream) as PendingPlaylistExport;
                     if (pending == null
                         || pending.OperationId == Guid.Empty
+                        || string.IsNullOrWhiteSpace(pending.Name)
+                        || string.IsNullOrWhiteSpace(pending.MusicBeeUrl)
+                        || string.IsNullOrWhiteSpace(pending.PhoneBackingName)
                         || string.IsNullOrWhiteSpace(pending.MusicBeeChecksum)
                         || string.IsNullOrWhiteSpace(pending.PhoneChecksum))
                     {

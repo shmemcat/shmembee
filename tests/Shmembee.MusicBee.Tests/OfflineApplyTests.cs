@@ -8,6 +8,7 @@ using Shmembee.Core.Resolution;
 using Shmembee.Infrastructure.Persistence;
 using Shmembee.Infrastructure.Playlists;
 using Shmembee.Infrastructure.Settings;
+using Shmembee.Windows;
 
 namespace Shmembee.MusicBee.Tests;
 
@@ -529,7 +530,17 @@ public sealed class OfflineApplyTests : IDisposable
             Playlist_QueryPlaylists = () => { iterator = playlists.Keys.ToList().GetEnumerator(); return true; },
             Playlist_QueryGetNextPlaylist = () => iterator.MoveNext() ? iterator.Current : string.Empty,
             Playlist_GetName = url => url,
-            Playlist_QueryFilesEx = (string url, out string[] files) => { files = playlists[url].ToArray(); return true; },
+            Playlist_QueryFilesEx = (string url, out string[] files) =>
+            {
+                if (playlists.TryGetValue(url, out string[]? existing))
+                {
+                    files = existing.ToArray();
+                    return true;
+                }
+
+                files = Array.Empty<string>();
+                return false;
+            },
             Playlist_SetFiles = (url, files) =>
             {
                 writes++;
@@ -768,6 +779,193 @@ public sealed class OfflineApplyTests : IDisposable
         reloaded.Action = PlaylistLandingAction.Custom;
         PersistedPlaylistReviewDraft persistedCustom = reloaded.ToPersisted();
         Assert.NotEmpty(persistedCustom.IncludedOccurrenceKeys);
+    }
+
+    [Fact]
+    public void OneSidedCreateAndDeleteRecordHistoryAndBaselines()
+    {
+        PlaylistSyncController controller = Controller();
+        playlists["DesktopOnly"] = [First, Second];
+        var rows = controller.RefreshPlaylistRows();
+        HarnessPlaylistRow mbOnly = Assert.Single(rows);
+        Assert.False(mbOnly.IsPaired);
+
+        var createdPhone = controller.ApplyAll([Draft(mbOnly, PlaylistLandingAction.TakeMusicBee)], default);
+        Assert.Equal(1, createdPhone.SucceededCount);
+        Assert.NotEmpty(controller.ReadHistory());
+        string expectedPairId = "mb:DesktopOnly|phone:" + mbOnly.PhoneBackingName!;
+        Assert.NotNull(new AcceptedBaselineStore(Path.Combine(root, "shmembee.db")).Load(expectedPairId));
+
+        // Now test one-sided MusicBee deletion + history + baseline cleanup.
+        playlists["ToDelete"] = [First];
+        var refreshed = controller.RefreshPlaylistRows();
+        HarnessPlaylistRow toDelete = Assert.Single(refreshed, r => r.DisplayName == "ToDelete");
+        var deleted = controller.ApplyAll([Draft(toDelete, PlaylistLandingAction.TakePhone)], default);
+        Assert.Equal(1, deleted.SucceededCount);
+        Assert.False(playlists.ContainsKey("ToDelete"));
+        Assert.Contains(controller.ReadHistory(), item =>
+            string.Equals(item.Status, "completed", StringComparison.OrdinalIgnoreCase)
+            && item.Details != null
+            && item.Details.Contains("delete_musicbee", StringComparison.OrdinalIgnoreCase));
+    }
+
+    [Fact]
+    public void SingleCorruptPhonePlaylistBecomesAttentionRowWithoutAbortingRefresh()
+    {
+        PlaylistSyncController controller = Controller("Road");
+        phone.Files.Add(new PhonePlaylistContent("corrupt", "Corrupt.m3u", [0xFF, 0xFE, 0xFD]));
+        var rows = controller.RefreshPlaylistRows();
+        Assert.Equal(2, rows.Count);
+        HarnessPlaylistRow road = Assert.Single(rows, r => r.DisplayName == "Road");
+        HarnessPlaylistRow corrupt = Assert.Single(rows, r => r.DisplayName == "Corrupt");
+        Assert.NotNull(road.Diff);
+        Assert.Null(corrupt.Diff);
+        Assert.Equal(HarnessPlaylistVisualState.Attention, corrupt.VisualState);
+        Assert.Contains("Corrupt.m3u", corrupt.StatusText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PhoneOnlyImportReturnsStaleWhenLivePhonePlaylistChanged()
+    {
+        PlaylistSyncController controller = Controller("Road");
+        playlists.Clear();
+        var row = Assert.Single(controller.RefreshPlaylistRows());
+
+        // Modify the live phone file between Refresh and Apply while phone stays connected.
+        phone.Files.Clear();
+        phone.Files.Add(new PhonePlaylistContent("Road", "Road.m3u", Encoding.UTF8.GetBytes(PhoneFirst + "\n")));
+
+        var result = controller.ApplyAll([Draft(row, PlaylistLandingAction.TakePhone)], default);
+        Assert.Equal(0, result.SucceededCount);
+        Assert.Equal(1, result.FailedCount);
+        Assert.False(playlists.ContainsKey("Road"));
+        Assert.Contains("changed after review", result.Summary, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void AutoPlaylistXautopfBlockedFromWriteAndDeleteEvenWithoutGetType()
+    {
+        var api = new Plugin.MusicBeeApiInterface
+        {
+            Playlist_SetFiles = (_, _) => true,
+            Playlist_DeletePlaylist = _ => true
+        };
+        var writer = new MusicBeePlaylistWriter(api);
+        const string xautopf = @"D:\MusicBee\Playlists\Favorites.xautopf";
+        Assert.True(writer.IsAutoPlaylist(xautopf));
+        Assert.Throws<InvalidOperationException>(() => writer.Replace(xautopf, [First]));
+        Assert.Throws<InvalidOperationException>(() => writer.Delete(xautopf));
+    }
+
+    [Fact]
+    public void CancelledMutationPopulatesResultItemForSyncResultsDialog()
+    {
+        PlaylistSyncController controller = Controller("A", "B");
+        var rows = controller.RefreshPlaylistRows();
+        using var cancellation = new CancellationTokenSource();
+        afterWrite = cancellation.Cancel;
+        var result = controller.ApplyAll(
+            rows.Select(row => Draft(row, PlaylistLandingAction.TakePhone)).ToList(),
+            cancellation.Token);
+        Assert.True(result.WasCancelled);
+        Assert.Equal(1, result.RolledBackCount);
+        HarnessPlaylistApplyItem cancelledItem = Assert.Single(result.Items);
+        Assert.Equal("A", cancelledItem.DisplayName);
+        Assert.Contains("CANCELLED", cancelledItem.Outcome, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void AdbMediaStoreMultilineTagsAndAndroid10AlbumArtistFallback()
+    {
+        // Multiline title in MediaStore output must not drop the track.
+        var multilineRunner = new DelegateAdbRunner(
+            (_, args, _) => new AdbProcessResult(0, Encoding.UTF8.GetBytes("List of devices attached\nDEV1\tdevice\n"), string.Empty),
+            (_, args, onLine, _) =>
+            {
+                onLine("Row: 0 duration=200000, _size=4000000, track=1, artist=Artist, album_artist=Artist, album=Album, title=Line One");
+                onLine("Line Two, _data=/STORAGE/EMULATED/0/Music/Artist/Album/01 - Song.mp3");
+                onLine("SHMEMBEE_END");
+                return new AdbProcessResult(0, Array.Empty<byte>(), string.Empty);
+            });
+        var transport = new AdbPhoneTransport(
+            "adb",
+            "gmmp/playlists",
+            mediaFolder: "Music",
+            processRunner: multilineRunner);
+        IReadOnlyList<PhoneMediaTrack> multilineTracks = transport.ReadMediaTracks();
+        PhoneMediaTrack track = Assert.Single(multilineTracks);
+        Assert.Equal("Music/Artist/Album/01 - Song.mp3", track.Path);
+        Assert.Equal("Line One Line Two", track.Title);
+
+        // Android < 11: content query exits 0 after printing SQLiteException to stderr for missing album_artist.
+        int calls = 0;
+        var android10Runner = new DelegateAdbRunner(
+            (_, _, _) => new AdbProcessResult(0, Encoding.UTF8.GetBytes("List of devices attached\nDEV1\tdevice\n"), string.Empty),
+            (_, args, onLine, _) =>
+            {
+                calls++;
+                if (args[3].Contains("album_artist", StringComparison.Ordinal))
+                {
+                    onLine("SHMEMBEE_END");
+                    return new AdbProcessResult(0, Array.Empty<byte>(), "Error while accessing provider:media\nSQLiteException: no such column: album_artist");
+                }
+
+                onLine("Row: 0 _data=/storage/emulated/0/Music/Legacy/Track.mp3");
+                onLine("SHMEMBEE_END");
+                return new AdbProcessResult(0, Array.Empty<byte>(), string.Empty);
+            });
+        var legacyTransport = new AdbPhoneTransport(
+            "adb",
+            "gmmp/playlists",
+            mediaFolder: "Music",
+            processRunner: android10Runner);
+        PhoneMediaTrack legacyTrack = Assert.Single(legacyTransport.ReadMediaTracks());
+        Assert.Equal(2, calls);
+        Assert.Equal("Music/Legacy/Track.mp3", legacyTrack.Path);
+    }
+
+    [Fact]
+    public void AdbSnapshotErrNoDirFailsFastWithoutFallbackRoundTrip()
+    {
+        int execOutCalls = 0;
+        var errRunner = new DelegateAdbRunner(
+            (_, args, _) =>
+            {
+                if (args[0] == "devices")
+                {
+                    return new AdbProcessResult(0, Encoding.UTF8.GetBytes("List of devices attached\nDEV1\tdevice\n"), string.Empty);
+                }
+
+                execOutCalls++;
+                return new AdbProcessResult(2, Encoding.UTF8.GetBytes("ERR:NO_DIR\n"), string.Empty);
+            });
+        var transport = new AdbPhoneTransport("adb", "gmmp/playlists", processRunner: errRunner);
+        IOException error = Assert.Throws<IOException>(() => transport.ReadPlaylistSnapshot());
+        Assert.Contains("ERR:NO_DIR", error.Message, StringComparison.Ordinal);
+        Assert.Equal(1, execOutCalls);
+    }
+
+    private sealed class DelegateAdbRunner(
+        Func<string, IReadOnlyList<string>, CancellationToken, AdbProcessResult> run,
+        Func<string, IReadOnlyList<string>, Action<string>, CancellationToken, AdbProcessResult>? stream = null)
+        : IAdbProcessRunner
+    {
+        public AdbProcessResult Run(
+            string executablePath,
+            IReadOnlyList<string> arguments,
+            TimeSpan timeout,
+            CancellationToken cancellationToken) =>
+            run(executablePath, arguments, cancellationToken);
+
+        public AdbProcessResult RunStreamingLines(
+            string executablePath,
+            IReadOnlyList<string> arguments,
+            TimeSpan timeout,
+            Action<string> onLine,
+            CancellationToken cancellationToken) =>
+            stream != null
+                ? stream(executablePath, arguments, onLine, cancellationToken)
+                : run(executablePath, arguments, cancellationToken);
     }
 
     private sealed class FakeMediaTrackReader(IReadOnlyList<PhoneMediaTrack> tracks) : IPhoneMediaTrackReader

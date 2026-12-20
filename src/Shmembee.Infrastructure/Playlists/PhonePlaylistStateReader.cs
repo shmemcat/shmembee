@@ -3,12 +3,13 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using Shmembee.Application.Ports;
 using Shmembee.Application.Synchronization;
 
 namespace Shmembee.Infrastructure.Playlists
 {
-    public sealed class PhonePlaylistStateReader : IPhonePlaylistReader
+    public sealed class PhonePlaylistStateReader : ICancellablePhonePlaylistReader
     {
         private readonly IPlaylistFileReader reader;
         private readonly M3uPlaylistParser parser;
@@ -21,9 +22,14 @@ namespace Shmembee.Infrastructure.Playlists
             this.parser = parser ?? new M3uPlaylistParser();
         }
 
-        public PlaylistState Read(string backingName)
+        public PlaylistState Read(string backingName) =>
+            Read(backingName, CancellationToken.None);
+
+        public PlaylistState Read(string backingName, CancellationToken cancellationToken)
         {
-            byte[]? content = reader.Read(backingName);
+            byte[]? content = reader is ICancellablePlaylistFileReader cancellable
+                ? cancellable.Read(backingName, cancellationToken)
+                : reader.Read(backingName);
             if (content == null)
             {
                 return State(exists: false, Array.Empty<string>());

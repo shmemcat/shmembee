@@ -141,13 +141,10 @@ CREATE INDEX IF NOT EXISTS ix_accepted_sync_baselines_operation_id
         public DatabaseMigrator(string databasePath)
         {
             this.databasePath = SqliteDatabase.ValidateDatabasePath(databasePath);
-            if (!SqliteDatabase.IsInMemory(this.databasePath))
+            string? directory = Path.GetDirectoryName(this.databasePath);
+            if (!string.IsNullOrEmpty(directory))
             {
-                string? directory = Path.GetDirectoryName(this.databasePath);
-                if (!string.IsNullOrEmpty(directory))
-                {
-                    Directory.CreateDirectory(directory);
-                }
+                Directory.CreateDirectory(directory);
             }
 
             connectionString = SqliteDatabase.BuildConnectionString(this.databasePath);
@@ -158,9 +155,7 @@ CREATE INDEX IF NOT EXISTS ix_accepted_sync_baselines_operation_id
             using (var connection = new SqliteConnection(connectionString))
             {
                 connection.Open();
-                SqliteDatabase.ConfigureConnection(
-                    connection,
-                    enableWal: !SqliteDatabase.IsInMemory(databasePath));
+                SqliteDatabase.ConfigureConnection(connection, enableWal: true);
                 using (SqliteTransaction transaction =
                     SqliteDatabase.BeginImmediateTransaction(connection))
                 {
@@ -185,9 +180,24 @@ CREATE INDEX IF NOT EXISTS ix_accepted_sync_baselines_operation_id
                         currentVersion = migration.Version;
                     }
 
+                    SetUserVersion(connection, transaction, currentVersion);
                     transaction.Commit();
                     return currentVersion;
                 }
+            }
+        }
+
+        private static void SetUserVersion(
+            SqliteConnection connection,
+            SqliteTransaction transaction,
+            int version)
+        {
+            using (SqliteCommand command = connection.CreateCommand())
+            {
+                command.Transaction = transaction;
+                command.CommandText = "PRAGMA user_version = "
+                    + version.ToString(CultureInfo.InvariantCulture) + ";";
+                command.ExecuteNonQuery();
             }
         }
 

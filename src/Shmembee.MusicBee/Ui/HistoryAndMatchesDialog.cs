@@ -368,9 +368,15 @@ namespace MusicBeePlugin
             {
                 items = controller.ReadHistory(150);
             }
-            catch (Exception)
+            catch (Exception exception)
             {
-                items = Array.Empty<SynchronizationHistoryListItem>();
+                historyGrid.Rows.Add(
+                    DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm", CultureInfo.CurrentCulture),
+                    "(history error)",
+                    "failed",
+                    "Could not read sync history database: " + exception.Message);
+                historyTabButton.Text = "Sync History (Error)";
+                return;
             }
 
             foreach (SynchronizationHistoryListItem item in items)

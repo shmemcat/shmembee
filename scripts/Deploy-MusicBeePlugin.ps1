@@ -69,7 +69,7 @@ if ((Test-Path $legacySidecarDirectory -PathType Container) -and
     Remove-Item $legacySidecarDirectory -Recurse -Force
 }
 
-if (-not $isStaging -and $PSCmdlet.ShouldProcess($manifestPath, "Write deployment manifest")) {
+if ($PSCmdlet.ShouldProcess($manifestPath, "Write deployment manifest")) {
     Set-Content -LiteralPath $manifestPath -Value ($deployedNames | Sort-Object -Unique) -Encoding UTF8
 }
 

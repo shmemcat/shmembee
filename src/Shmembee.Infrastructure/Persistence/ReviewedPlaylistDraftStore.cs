@@ -90,6 +90,7 @@ namespace Shmembee.Infrastructure.Persistence
 
     public sealed class ReviewedPlaylistDraftStore
     {
+        private readonly object gate = new object();
         private readonly string path;
 
         public ReviewedPlaylistDraftStore(string path)
@@ -103,6 +104,41 @@ namespace Shmembee.Infrastructure.Persistence
         }
 
         public IReadOnlyList<PersistedPlaylistReviewDraft> Load()
+        {
+            lock (gate)
+            {
+                return LoadCore();
+            }
+        }
+
+        public void Save(IEnumerable<PersistedPlaylistReviewDraft> drafts)
+        {
+            if (drafts == null)
+            {
+                throw new ArgumentNullException(nameof(drafts));
+            }
+
+            lock (gate)
+            {
+                SaveCore(drafts);
+            }
+        }
+
+        public void Delete(string rowId)
+        {
+            if (string.IsNullOrWhiteSpace(rowId))
+            {
+                return;
+            }
+
+            lock (gate)
+            {
+                SaveCore(LoadCore().Where(item =>
+                    !string.Equals(item.RowId, rowId, StringComparison.Ordinal)));
+            }
+        }
+
+        private IReadOnlyList<PersistedPlaylistReviewDraft> LoadCore()
         {
             if (!File.Exists(path))
             {
@@ -134,13 +170,8 @@ namespace Shmembee.Infrastructure.Persistence
             }
         }
 
-        public void Save(IEnumerable<PersistedPlaylistReviewDraft> drafts)
+        private void SaveCore(IEnumerable<PersistedPlaylistReviewDraft> drafts)
         {
-            if (drafts == null)
-            {
-                throw new ArgumentNullException(nameof(drafts));
-            }
-
             var document = new PersistedPlaylistReviewDraftDocument
             {
                 Drafts = Validate(drafts)
@@ -153,17 +184,6 @@ namespace Shmembee.Infrastructure.Persistence
                         typeof(PersistedPlaylistReviewDraftDocument));
                     serializer.WriteObject(stream, document);
                 });
-        }
-
-        public void Delete(string rowId)
-        {
-            if (string.IsNullOrWhiteSpace(rowId))
-            {
-                return;
-            }
-
-            Save(Load().Where(item =>
-                !string.Equals(item.RowId, rowId, StringComparison.Ordinal)));
         }
 
         private static List<PersistedPlaylistReviewDraft> Validate(

@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Shmembee.Application.Synchronization;
@@ -15,11 +17,11 @@ public sealed class CrossRepositoryCompatibilityTests
         Path.Combine(AppContext.BaseDirectory, "Fixtures", "contract-fixtures");
 
     [Fact]
-    public void FixtureSetIsCompleteAndInternallyVersioned()
+    public void FixtureSetIsCompleteInternallyVersionedAndSha256Verified()
     {
         FixtureManifest manifest = ReadJson<FixtureManifest>("manifest.json");
 
-        Assert.Equal(1, manifest.FixtureManifestVersion);
+        Assert.Equal(2, manifest.FixtureManifestVersion);
         Assert.Equal(
             new[]
             {
@@ -35,7 +37,10 @@ public sealed class CrossRepositoryCompatibilityTests
         foreach (ContractReference contract in manifest.Contracts)
         {
             Assert.False(string.IsNullOrWhiteSpace(contract.Rationale));
-            Assert.True(File.Exists(FixturePath(contract.Manifest)), contract.Manifest);
+            Assert.False(string.IsNullOrWhiteSpace(contract.Sha256));
+            string fullPath = FixturePath(contract.Manifest);
+            Assert.True(File.Exists(fullPath), contract.Manifest);
+            Assert.Equal(contract.Sha256, ComputeFileSha256(fullPath));
             using JsonDocument document = ReadDocument(contract.Manifest);
             Assert.Equal(contract.Id, document.RootElement.GetProperty("contract").GetString());
         }
@@ -70,35 +75,44 @@ public sealed class CrossRepositoryCompatibilityTests
     }
 
     [Fact]
-    public void ParserRejectsMalformedEncoding()
+    public void ParserRejectsAllMalformedEncodingsStrictly()
     {
-        ParserCase testCase = ReadJson<ParserManifest>("parser/m3u-parser-v1.json")
-            .Cases.Single(testCase => testCase.ErrorCode == "malformed-encoding");
+        List<ParserCase> malformedCases = ReadJson<ParserManifest>("parser/m3u-parser-v1.json")
+            .Cases.Where(testCase => testCase.ErrorCode == "malformed-encoding")
+            .ToList();
 
-        using FileStream stream = File.OpenRead(FixturePath(testCase.Input));
+        Assert.True(malformedCases.Count >= 3);
+        foreach (ParserCase testCase in malformedCases)
+        {
+            using FileStream stream = File.OpenRead(FixturePath(testCase.Input));
+            Assert.Throws<DecoderFallbackException>(
+                () => new M3uPlaylistParser().Parse(stream, testCase.Name, testCase.Input));
+        }
+
+        // Also verify the GoneMAD malformed fixture (FF FE FD) fails strict UTF-16LE decoding.
+        using FileStream goneMadMalformed = File.OpenRead(FixturePath("gonemad/bytes/malformed-utf8.m3u"));
         Assert.Throws<DecoderFallbackException>(
-            () => new M3uPlaylistParser().Parse(stream, testCase.Name, testCase.Input));
+            () => new M3uPlaylistParser().Parse(goneMadMalformed, "gonemad-malformed", "malformed-utf8.m3u"));
     }
 
     [Fact]
-    public void DesktopParserDocumentsNormalizedEmptyDivergence()
+    public void ParserRejectsNormalizedEmptyRecordWithLineNumber()
     {
         ParserCase testCase = ReadJson<ParserManifest>("parser/m3u-parser-v1.json")
             .Cases.Single(testCase => testCase.ErrorCode == "normalized-path-empty");
 
         using FileStream stream = File.OpenRead(FixturePath(testCase.Input));
-        ParsedPlaylist playlist = new M3uPlaylistParser().Parse(
-            stream,
-            testCase.Name,
-            testCase.Input);
+        InvalidDataException exception = Assert.Throws<InvalidDataException>(
+            () => new M3uPlaylistParser().Parse(stream, testCase.Name, testCase.Input));
 
-        ParsedPlaylistEntry entry = Assert.Single(playlist.Entries);
-        Assert.Equal(testCase.ErrorLine, entry.LineNumber);
-        Assert.Equal(string.Empty, entry.NormalizedPhonePath);
+        Assert.Contains(
+            testCase.ErrorLine!.Value.ToString(CultureInfo.InvariantCulture),
+            exception.Message,
+            StringComparison.Ordinal);
     }
 
     [Fact]
-    public void PhonePathNormalizerMatchesSharedCases()
+    public void PhonePathNormalizerMatchesSharedCasesAndComparisonVectors()
     {
         NormalizationManifest manifest =
             ReadJson<NormalizationManifest>("normalization/phone-path-v1.json");
@@ -117,10 +131,28 @@ public sealed class CrossRepositoryCompatibilityTests
                     TrackPathNormalizer.NormalizePhonePath(testCase.Input!));
             }
         }
+
+        Assert.NotEmpty(manifest.Comparison);
+        foreach (ComparisonCase comparison in manifest.Comparison)
+        {
+            StringComparison policy = comparison.Policy == "SENSITIVE"
+                ? StringComparison.Ordinal
+                : StringComparison.OrdinalIgnoreCase;
+            bool sameVolume = string.Equals(
+                comparison.LeftVolume,
+                comparison.RightVolume,
+                StringComparison.OrdinalIgnoreCase);
+            bool matches = sameVolume
+                && string.Equals(
+                    TrackPathNormalizer.NormalizePhonePath(comparison.Left),
+                    TrackPathNormalizer.NormalizePhonePath(comparison.Right),
+                    policy);
+            Assert.Equal(comparison.Matches, matches);
+        }
     }
 
     [Fact]
-    public void SemanticChecksumMatchesSharedVectors()
+    public void SemanticChecksumMatchesSharedVectorsAndRejectsInvalidEntries()
     {
         ChecksumManifest manifest =
             ReadJson<ChecksumManifest>("checksums/semantic-checksum-v1.json");
@@ -129,10 +161,13 @@ public sealed class CrossRepositoryCompatibilityTests
         {
             Assert.Equal(testCase.Sha256, PlaylistChecksum.Compute(testCase.Paths));
         }
+
+        Assert.Throws<ArgumentException>(() => PlaylistChecksum.Compute(new[] { string.Empty }));
+        Assert.Throws<ArgumentException>(() => PlaylistChecksum.Compute(new[] { "Music/A.mp3\nMusic/B.mp3" }));
     }
 
     [Fact]
-    public void WriterMatchesSharedBytesExactly()
+    public void WriterMatchesSharedBytesExactlyAndPreservesNonPrimaryStoragePaths()
     {
         WriterManifest manifest = ReadJson<WriterManifest>("writer/m3u-writer-v1.json");
 
@@ -145,18 +180,44 @@ public sealed class CrossRepositoryCompatibilityTests
 
             Assert.Equal(expected, actual);
         }
+
+        var primaryWriter = new DeterministicM3uWriter(pathPrefix: "/storage/emulated/0/");
+        string nonPrimary = Encoding.UTF8.GetString(primaryWriter.Write(new[]
+        {
+            "/storage/0123-4567/Music/Track.mp3",
+            "storage/0123-4567/Music/Second.mp3",
+            "storage/Albums/Song.mp3"
+        }));
+        Assert.Equal(
+            "/storage/0123-4567/Music/Track.mp3\n"
+                + "/storage/0123-4567/Music/Second.mp3\n"
+                + "/storage/emulated/0/storage/Albums/Song.mp3\n",
+            nonPrimary);
     }
 
     [Fact]
-    public void WriterMatchesSharedRejections()
+    public void WriterMatchesSharedEntryAndPrefixRejections()
     {
         WriterManifest manifest = ReadJson<WriterManifest>("writer/m3u-writer-v1.json");
 
         foreach (WriterRejection rejection in manifest.Rejections)
         {
-            Assert.Contains(rejection.ErrorCode, new[] { "blank-path", "line-break" });
+            Assert.Contains(
+                rejection.ErrorCode,
+                new[] { "blank-path", "line-break", "nul-byte", "slash-only" });
             Assert.Throws<ArgumentException>(
                 () => new DeterministicM3uWriter().Write(new[] { rejection.Path }));
+        }
+
+        Assert.NotNull(manifest.PrefixRejections);
+        Assert.NotEmpty(manifest.PrefixRejections);
+        foreach (WriterPrefixRejection rejection in manifest.PrefixRejections!)
+        {
+            Assert.Contains(
+                rejection.ErrorCode,
+                new[] { "line-break", "nul-byte" });
+            Assert.Throws<ArgumentException>(
+                () => new DeterministicM3uWriter(pathPrefix: rejection.Prefix));
         }
     }
 
@@ -192,6 +253,12 @@ public sealed class CrossRepositoryCompatibilityTests
         }
     }
 
+    private static string ComputeFileSha256(string path)
+    {
+        byte[] hash = SHA256.HashData(File.ReadAllBytes(path));
+        return Convert.ToHexString(hash).ToLowerInvariant();
+    }
+
     private static T ReadJson<T>(string relativePath)
     {
         using FileStream stream = File.OpenRead(FixturePath(relativePath));
@@ -209,7 +276,11 @@ public sealed class CrossRepositoryCompatibilityTests
         int FixtureManifestVersion,
         IReadOnlyList<ContractReference> Contracts);
 
-    private sealed record ContractReference(string Id, string Manifest, string Rationale);
+    private sealed record ContractReference(
+        string Id,
+        string Manifest,
+        string Sha256,
+        string Rationale);
 
     private sealed record ParserManifest(string Contract, IReadOnlyList<ParserCase> Cases);
 
@@ -230,9 +301,18 @@ public sealed class CrossRepositoryCompatibilityTests
 
     private sealed record NormalizationManifest(
         string Contract,
-        IReadOnlyList<NormalizationCase> Cases);
+        IReadOnlyList<NormalizationCase> Cases,
+        IReadOnlyList<ComparisonCase> Comparison);
 
     private sealed record NormalizationCase(string Name, string? Input, string? Expected);
+
+    private sealed record ComparisonCase(
+        string LeftVolume,
+        string Left,
+        string RightVolume,
+        string Right,
+        string Policy,
+        bool Matches);
 
     private sealed record ChecksumManifest(string Contract, IReadOnlyList<ChecksumCase> Cases);
 
@@ -244,7 +324,8 @@ public sealed class CrossRepositoryCompatibilityTests
     private sealed record WriterManifest(
         string Contract,
         IReadOnlyList<WriterCase> Cases,
-        IReadOnlyList<WriterRejection> Rejections);
+        IReadOnlyList<WriterRejection> Rejections,
+        IReadOnlyList<WriterPrefixRejection>? PrefixRejections);
 
     private sealed record WriterCase(
         string Name,
@@ -254,6 +335,8 @@ public sealed class CrossRepositoryCompatibilityTests
         string Output);
 
     private sealed record WriterRejection(string Name, string Path, string ErrorCode);
+
+    private sealed record WriterPrefixRejection(string Name, string Prefix, string ErrorCode);
 
     private sealed record CanonicalProfileManifest(
         string Contract,

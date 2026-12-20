@@ -25,6 +25,7 @@ namespace Shmembee.Infrastructure.Persistence
             using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
             using (SqliteTransaction transaction = connection.BeginTransaction(deferred: true))
             {
+                string? matchedPlaylistId = null;
                 string? musicBeeChecksum = null;
                 string? phoneChecksum = null;
                 DateTimeOffset? acceptedUtc = null;
@@ -32,9 +33,16 @@ namespace Shmembee.Infrastructure.Persistence
                 {
                     command.Transaction = transaction;
                     command.CommandText = @"
-SELECT musicbee_checksum, phone_checksum, accepted_utc
+SELECT playlist_id, musicbee_checksum, phone_checksum, accepted_utc
 FROM accepted_sync_baselines
-WHERE playlist_id = $playlistId;";
+WHERE playlist_id = $playlistId
+UNION ALL
+SELECT playlist_id, musicbee_checksum, phone_checksum, accepted_utc
+FROM accepted_sync_baselines
+WHERE playlist_id = $playlistId COLLATE NOCASE
+  AND playlist_id <> $playlistId
+ORDER BY accepted_utc DESC
+LIMIT 1;";
                     command.Parameters.AddWithValue("$playlistId", playlistId);
                     using (SqliteDataReader reader = command.ExecuteReader())
                     {
@@ -43,10 +51,11 @@ WHERE playlist_id = $playlistId;";
                             return null;
                         }
 
-                        musicBeeChecksum = reader.GetString(0);
-                        phoneChecksum = reader.GetString(1);
+                        matchedPlaylistId = reader.GetString(0);
+                        musicBeeChecksum = reader.GetString(1);
+                        phoneChecksum = reader.GetString(2);
                         acceptedUtc = DateTimeOffset.TryParse(
-                            reader.GetString(2),
+                            reader.GetString(3),
                             CultureInfo.InvariantCulture,
                             DateTimeStyles.RoundtripKind,
                             out DateTimeOffset parsed)
@@ -64,7 +73,7 @@ SELECT track_id, musicbee_url, phone_path
 FROM accepted_sync_baseline_entries
 WHERE playlist_id = $playlistId
 ORDER BY position;";
-                    command.Parameters.AddWithValue("$playlistId", playlistId);
+                    command.Parameters.AddWithValue("$playlistId", matchedPlaylistId);
                     using (SqliteDataReader reader = command.ExecuteReader())
                     {
                         while (reader.Read())
@@ -87,22 +96,24 @@ ORDER BY position;";
 
         public IReadOnlyDictionary<string, AcceptedBaseline> LoadAll()
         {
-            var baselines = new Dictionary<string, AcceptedBaseline>(StringComparer.Ordinal);
+            var baselines = new Dictionary<string, AcceptedBaseline>(StringComparer.OrdinalIgnoreCase);
             using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
             using (SqliteTransaction transaction = connection.BeginTransaction(deferred: true))
             {
-                var headers = new Dictionary<string, (string MusicBeeChecksum, string PhoneChecksum, DateTimeOffset? AcceptedUtc)>(
-                    StringComparer.Ordinal);
+                var headers = new Dictionary<string, (string RawPlaylistId, string MusicBeeChecksum, string PhoneChecksum, DateTimeOffset? AcceptedUtc)>(
+                    StringComparer.OrdinalIgnoreCase);
                 using (SqliteCommand command = connection.CreateCommand())
                 {
                     command.Transaction = transaction;
                     command.CommandText = @"
 SELECT playlist_id, musicbee_checksum, phone_checksum, accepted_utc
-FROM accepted_sync_baselines;";
+FROM accepted_sync_baselines
+ORDER BY accepted_utc ASC;";
                     using (SqliteDataReader reader = command.ExecuteReader())
                     {
                         while (reader.Read())
                         {
+                            string rawId = reader.GetString(0);
                             DateTimeOffset? acceptedUtc = DateTimeOffset.TryParse(
                                 reader.GetString(3),
                                 CultureInfo.InvariantCulture,
@@ -110,7 +121,8 @@ FROM accepted_sync_baselines;";
                                 out DateTimeOffset parsed)
                                 ? parsed
                                 : (DateTimeOffset?)null;
-                            headers[reader.GetString(0)] = (
+                            headers[rawId] = (
+                                rawId,
                                 reader.GetString(1),
                                 reader.GetString(2),
                                 acceptedUtc);
@@ -152,18 +164,18 @@ ORDER BY playlist_id, position;";
                     }
                 }
 
-                foreach (KeyValuePair<string, (string MusicBeeChecksum, string PhoneChecksum, DateTimeOffset? AcceptedUtc)> header in headers)
+                foreach (var header in headers.Values)
                 {
                     IReadOnlyList<SynchronizationTrack> tracks = tracksByPlaylist.TryGetValue(
-                        header.Key,
+                        header.RawPlaylistId,
                         out List<SynchronizationTrack>? list)
                         ? (IReadOnlyList<SynchronizationTrack>)list
                         : Array.Empty<SynchronizationTrack>();
-                    baselines[header.Key] = new AcceptedBaseline(
-                        header.Value.MusicBeeChecksum,
-                        header.Value.PhoneChecksum,
+                    baselines[header.RawPlaylistId] = new AcceptedBaseline(
+                        header.MusicBeeChecksum,
+                        header.PhoneChecksum,
                         tracks,
-                        header.Value.AcceptedUtc);
+                        header.AcceptedUtc);
                 }
 
                 return baselines;

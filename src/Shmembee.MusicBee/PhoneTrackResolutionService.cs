@@ -31,7 +31,8 @@ namespace MusicBeePlugin
             IEnumerable<string>? preferredUrls,
             CancellationToken cancellationToken,
             IProgress<PhoneMediaTraversalProgress>? progress,
-            out HashSet<string> observedMediaPaths) =>
+            out HashSet<string> observedMediaPaths,
+            string? androidStorageRoot = null) =>
             ResolvePhoneMediaPaths(
                 phoneMediaPathReader,
                 resolver,
@@ -41,7 +42,8 @@ namespace MusicBeePlugin
                 cancellationToken,
                 progress,
                 out observedMediaPaths,
-                out _);
+                out _,
+                androidStorageRoot);
 
         public static IReadOnlyDictionary<string, string> ResolvePhoneMediaPaths(
             IPhoneMediaPathReader? phoneMediaPathReader,
@@ -52,7 +54,8 @@ namespace MusicBeePlugin
             CancellationToken cancellationToken,
             IProgress<PhoneMediaTraversalProgress>? progress,
             out HashSet<string> observedMediaPaths,
-            out IReadOnlyDictionary<string, PhoneMediaTrack> observedMediaTracks)
+            out IReadOnlyDictionary<string, PhoneMediaTrack> observedMediaTracks,
+            string? androidStorageRoot = null)
         {
             observedMediaPaths = new HashSet<string>(
                 StringComparer.OrdinalIgnoreCase);
@@ -66,6 +69,8 @@ namespace MusicBeePlugin
 
             HashSet<string>? preferredUrlKeys =
                 TrackResolverIndex.CreatePreferredUrlKeys(preferredUrls);
+            IReadOnlyDictionary<string, string>? normalizedManualMatches =
+                TrackResolverIndex.CreateApprovedMappings(manualMatches);
             IReadOnlyList<PhoneMediaTrack> mediaTracks = ReadMediaTracks(
                 phoneMediaPathReader,
                 cancellationToken,
@@ -90,7 +95,9 @@ namespace MusicBeePlugin
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         PhoneMediaTrack mediaTrack = mediaTracks[index];
-                        string normalizedPath = TrackPathNormalizer.NormalizePhonePath(mediaTrack.Path);
+                        string normalizedPath = TrackPathNormalizer.NormalizePhonePath(
+                            mediaTrack.Path,
+                            androidStorageRoot);
                         if (!local.Observed.ContainsKey(normalizedPath) || mediaTrack.HasAudioMetadata)
                         {
                             local.Observed[normalizedPath] = mediaTrack;
@@ -100,7 +107,7 @@ namespace MusicBeePlugin
                             resolver,
                             mediaTrack,
                             phoneMediaFolder,
-                            manualMatches,
+                            normalizedManualMatches,
                             preferredUrlKeys,
                             out _);
                         if (result.Status != ResolutionStatus.Matched || result.Match == null)
@@ -183,6 +190,44 @@ namespace MusicBeePlugin
             return resolved;
         }
 
+        public static IReadOnlyDictionary<string, string> BuildUniqueMediaPathLookup(
+            IReadOnlyDictionary<string, string>? mediaPaths,
+            string? androidStorageRoot = null)
+        {
+            var lookup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (mediaPaths == null || mediaPaths.Count == 0)
+            {
+                return lookup;
+            }
+
+            var ambiguous = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, string> item in mediaPaths)
+            {
+                string normalizedPhone = TrackPathNormalizer.NormalizePhonePath(
+                    item.Value,
+                    androidStorageRoot);
+                if (ambiguous.Contains(normalizedPhone))
+                {
+                    continue;
+                }
+
+                if (lookup.TryGetValue(normalizedPhone, out string? existingUrl))
+                {
+                    if (!string.Equals(existingUrl, item.Key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        lookup.Remove(normalizedPhone);
+                        ambiguous.Add(normalizedPhone);
+                    }
+                }
+                else
+                {
+                    lookup[normalizedPhone] = item.Key;
+                }
+            }
+
+            return lookup;
+        }
+
         public static IReadOnlyList<ResolvedHarnessTrack> ResolvePhoneTracks(
             PlaylistState phoneState,
             TrackResolverIndex resolver,
@@ -192,73 +237,66 @@ namespace MusicBeePlugin
             string mediaFolder = DesktopSettings.DefaultPhoneMediaFolder,
             IReadOnlyDictionary<string, string>? mediaPaths = null,
             ISet<string>? observedMediaPaths = null,
-            IReadOnlyDictionary<string, PhoneMediaTrack>? observedMediaTracks = null)
+            IReadOnlyDictionary<string, PhoneMediaTrack>? observedMediaTracks = null,
+            IReadOnlyDictionary<string, string>? uniqueMediaPathLookup = null,
+            string? androidStorageRoot = null)
         {
-            var knownMappings = new Dictionary<string, string>(
-                StringComparer.OrdinalIgnoreCase);
-            if (mediaPaths != null)
+            IReadOnlyDictionary<string, string> reverseMedia = uniqueMediaPathLookup
+                ?? BuildUniqueMediaPathLookup(mediaPaths, androidStorageRoot);
+            Dictionary<string, string>? baselineLookup = null;
+            if (baseline != null && baseline.Tracks.Count > 0)
             {
-                foreach (IGrouping<string, KeyValuePair<string, string>> group
-                    in mediaPaths.GroupBy(
-                        item => TrackPathNormalizer.NormalizePhonePath(item.Value),
-                        StringComparer.OrdinalIgnoreCase))
+                baselineLookup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var ambiguousBaseline = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (SynchronizationTrack track in baseline.Tracks)
                 {
-                    List<string> urls = group
-                        .Select(item => item.Key)
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .ToList();
-                    if (urls.Count == 1)
+                    string normalizedPhone = TrackPathNormalizer.NormalizePhonePath(
+                        track.PhonePath,
+                        androidStorageRoot);
+                    if (ambiguousBaseline.Contains(normalizedPhone))
                     {
-                        knownMappings[group.Key] = urls[0];
+                        continue;
                     }
-                }
-            }
 
-            if (baseline != null)
-            {
-                foreach (KeyValuePair<string, string> item in baseline.Tracks
-                    .GroupBy(
-                        track => TrackPathNormalizer.NormalizePhonePath(track.PhonePath),
-                        StringComparer.OrdinalIgnoreCase)
-                    .Where(group => group
-                        .Select(track => track.MusicBeeUrl)
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .Count() == 1)
-                    .ToDictionary(
-                        group => group.Key,
-                        group => group.First().MusicBeeUrl,
-                        StringComparer.OrdinalIgnoreCase))
-                {
-                    if (!knownMappings.ContainsKey(item.Key))
+                    if (baselineLookup.TryGetValue(normalizedPhone, out string? existingUrl))
                     {
-                        knownMappings[item.Key] = item.Value;
+                        if (!string.Equals(existingUrl, track.MusicBeeUrl, StringComparison.OrdinalIgnoreCase))
+                        {
+                            baselineLookup.Remove(normalizedPhone);
+                            ambiguousBaseline.Add(normalizedPhone);
+                        }
+                    }
+                    else
+                    {
+                        baselineLookup[normalizedPhone] = track.MusicBeeUrl;
                     }
                 }
             }
 
             HashSet<string>? preferredUrlKeys =
                 TrackResolverIndex.CreatePreferredUrlKeys(preferredUrls);
-            foreach (KeyValuePair<string, string> match in manualMatches)
-            {
-                knownMappings[match.Key] = match.Value;
-            }
-
-            IReadOnlyDictionary<string, string>? approvedMappings =
-                knownMappings.Count == 0 ? null : knownMappings;
+            IReadOnlyDictionary<string, string>? normalizedManual =
+                TrackResolverIndex.CreateApprovedMappings(manualMatches);
+            IReadOnlyDictionary<string, string>? approvedMappings = CreateApprovedMappingsView(
+                normalizedManual ?? manualMatches,
+                reverseMedia,
+                baselineLookup);
             var baselineTombstones = new BaselineTombstoneMatcher(
                 baseline?.Tracks ?? Array.Empty<SynchronizationTrack>());
             var resolved = new List<ResolvedHarnessTrack>(phoneState.Entries.Count);
             for (int index = 0; index < phoneState.Entries.Count; index++)
             {
                 string path = phoneState.Entries[index];
-                string normalizedPath = TrackPathNormalizer.NormalizePhonePath(path);
+                string normalizedPath = TrackPathNormalizer.NormalizePhonePath(
+                    path,
+                    androidStorageRoot);
                 PlaylistEntryMetadata? metadata =
                     index < phoneState.EntryMetadata.Count
                         ? phoneState.EntryMetadata[index]
                         : null;
                 if (metadata != null
                     && !string.Equals(
-                        TrackPathNormalizer.NormalizePhonePath(metadata.Path),
+                        TrackPathNormalizer.NormalizePhonePath(metadata.Path, androidStorageRoot),
                         normalizedPath,
                         StringComparison.OrdinalIgnoreCase))
                 {
@@ -800,6 +838,128 @@ namespace MusicBeePlugin
             public PhoneFileNameMetadata FileMetadata { get; }
 
             public int? DiscNumber => FileMetadata.DiscNumber ?? FolderDiscNumber;
+        }
+
+        private static IReadOnlyDictionary<string, string>? CreateApprovedMappingsView(
+            IReadOnlyDictionary<string, string> manualMatches,
+            IReadOnlyDictionary<string, string> reverseMedia,
+            Dictionary<string, string>? baselineLookup)
+        {
+            bool hasManual = manualMatches.Count > 0;
+            bool hasMedia = reverseMedia.Count > 0;
+            bool hasBaseline = baselineLookup != null && baselineLookup.Count > 0;
+            if (!hasManual && !hasMedia && !hasBaseline)
+            {
+                return null;
+            }
+
+            if (!hasManual && !hasBaseline)
+            {
+                return reverseMedia;
+            }
+
+            if (!hasMedia && !hasBaseline)
+            {
+                return manualMatches;
+            }
+
+            return new LayeredMappingDictionary(manualMatches, reverseMedia, baselineLookup);
+        }
+
+        private sealed class LayeredMappingDictionary : IReadOnlyDictionary<string, string>
+        {
+            private readonly IReadOnlyDictionary<string, string> manualMatches;
+            private readonly IReadOnlyDictionary<string, string> reverseMedia;
+            private readonly Dictionary<string, string>? baselineLookup;
+            private Dictionary<string, string>? materialized;
+
+            public LayeredMappingDictionary(
+                IReadOnlyDictionary<string, string> manualMatches,
+                IReadOnlyDictionary<string, string> reverseMedia,
+                Dictionary<string, string>? baselineLookup)
+            {
+                this.manualMatches = manualMatches;
+                this.reverseMedia = reverseMedia;
+                this.baselineLookup = baselineLookup;
+            }
+
+            public string this[string key] =>
+                TryGetValue(key, out string? value)
+                    ? value
+                    : throw new KeyNotFoundException("Key not found: " + key);
+
+            public IEnumerable<string> Keys => Materialize().Keys;
+
+            public IEnumerable<string> Values => Materialize().Values;
+
+            public int Count => Materialize().Count;
+
+            public bool ContainsKey(string key) =>
+                manualMatches.ContainsKey(key)
+                || reverseMedia.ContainsKey(key)
+                || (baselineLookup != null && baselineLookup.ContainsKey(key));
+
+            public bool TryGetValue(string key, out string value)
+            {
+                if (manualMatches.TryGetValue(key, out value!))
+                {
+                    return true;
+                }
+
+                if (reverseMedia.TryGetValue(key, out value!))
+                {
+                    return true;
+                }
+
+                if (baselineLookup != null && baselineLookup.TryGetValue(key, out value!))
+                {
+                    return true;
+                }
+
+                value = string.Empty;
+                return false;
+            }
+
+            public IEnumerator<KeyValuePair<string, string>> GetEnumerator() =>
+                Materialize().GetEnumerator();
+
+            System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() =>
+                GetEnumerator();
+
+            private Dictionary<string, string> Materialize()
+            {
+                if (materialized != null)
+                {
+                    return materialized;
+                }
+
+                var combined = new Dictionary<string, string>(
+                    reverseMedia.Count + manualMatches.Count + (baselineLookup?.Count ?? 0),
+                    StringComparer.OrdinalIgnoreCase);
+                foreach (KeyValuePair<string, string> item in reverseMedia)
+                {
+                    combined[item.Key] = item.Value;
+                }
+
+                if (baselineLookup != null)
+                {
+                    foreach (KeyValuePair<string, string> item in baselineLookup)
+                    {
+                        if (!combined.ContainsKey(item.Key))
+                        {
+                            combined[item.Key] = item.Value;
+                        }
+                    }
+                }
+
+                foreach (KeyValuePair<string, string> item in manualMatches)
+                {
+                    combined[item.Key] = item.Value;
+                }
+
+                materialized = combined;
+                return combined;
+            }
         }
 
         private static int FindSegmentSequence(

@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using Shmembee.Application.Synchronization;
+using Shmembee.Core.Paths;
 using Shmembee.Infrastructure.Persistence;
 
 namespace Shmembee.Infrastructure.Playlists
@@ -25,7 +26,7 @@ namespace Shmembee.Infrastructure.Playlists
             this.playlistDirectory = Path.GetFullPath(playlistDirectory);
             this.backupDirectory = Path.GetFullPath(backupDirectory);
             this.writer = writer ?? new DeterministicM3uWriter();
-            this.parser = parser ?? new M3uPlaylistParser();
+            this.parser = parser ?? new M3uPlaylistParser(androidStorageRoot: this.writer.PathPrefix);
         }
 
         public PlaylistState Read(string backingName)
@@ -109,19 +110,9 @@ namespace Shmembee.Infrastructure.Playlists
             AtomicFileWriter.WriteAllBytes(destination, File.ReadAllBytes(backup.BackupLocation));
         }
 
-        private static readonly char[] DirectorySeparators = { '/', '\\' };
-
         private string GetPlaylistPath(string backingName)
         {
-            if (string.IsNullOrWhiteSpace(backingName)
-                || backingName == "."
-                || backingName == ".."
-                || backingName.IndexOfAny(DirectorySeparators) >= 0)
-            {
-                throw new ArgumentException(
-                    "The backing name must be a single playlist filename.",
-                    nameof(backingName));
-            }
+            PlaylistFileNameRules.ValidateBackingName(backingName);
 
             string path = Path.GetFullPath(Path.Combine(playlistDirectory, backingName));
             string expectedPrefix = playlistDirectory.TrimEnd(

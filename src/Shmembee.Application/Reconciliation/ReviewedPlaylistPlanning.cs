@@ -27,8 +27,8 @@ namespace Shmembee.Application.Reconciliation
 
         public bool Equals(PlaylistPairKey? other) =>
             other != null
-            && string.Equals(MusicBeePlaylistId, other.MusicBeePlaylistId, StringComparison.Ordinal)
-            && string.Equals(PhonePlaylistId, other.PhonePlaylistId, StringComparison.Ordinal);
+            && string.Equals(MusicBeePlaylistId, other.MusicBeePlaylistId, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(PhonePlaylistId, other.PhonePlaylistId, StringComparison.OrdinalIgnoreCase);
 
         public override bool Equals(object? obj) => Equals(obj as PlaylistPairKey);
 
@@ -36,8 +36,8 @@ namespace Shmembee.Application.Reconciliation
         {
             unchecked
             {
-                return (StringComparer.Ordinal.GetHashCode(MusicBeePlaylistId) * 397)
-                    ^ StringComparer.Ordinal.GetHashCode(PhonePlaylistId);
+                return (StringComparer.OrdinalIgnoreCase.GetHashCode(MusicBeePlaylistId) * 397)
+                    ^ StringComparer.OrdinalIgnoreCase.GetHashCode(PhonePlaylistId);
             }
         }
 

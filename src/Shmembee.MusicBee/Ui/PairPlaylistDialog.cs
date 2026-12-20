@@ -48,6 +48,7 @@ namespace MusicBeePlugin
                     + (sourceIsMusicBee ? "Phone" : "MusicBee") + " playlist:",
                 Font = theme.BoldFont,
                 AutoSize = true,
+                UseMnemonic = false,
                 Padding = new Padding(0, 0, 0, 10)
             };
             root.Controls.Add(heading, 0, 0);

@@ -1,7 +1,6 @@
 using Microsoft.Data.Sqlite;
 using Shmembee.Application.Ports;
 using Shmembee.Application.Synchronization;
-using Shmembee.Infrastructure.Diagnostics;
 using Shmembee.Infrastructure.Persistence;
 using Shmembee.Infrastructure.Playlists;
 using Shmembee.Infrastructure.Settings;
@@ -21,7 +20,6 @@ public sealed class Phase4BackendTests : IDisposable
             Path.Combine(temporaryDirectory, "settings.json")).Load();
 
         Assert.Equal("MLE S24U", settings.DeviceName);
-        Assert.Equal("Internal storage", settings.StorageName);
         Assert.Equal("gmmp/playlists", settings.PlaylistFolder);
         Assert.Equal("Music", settings.PhoneMediaFolder);
         Assert.Equal(
@@ -31,29 +29,29 @@ public sealed class Phase4BackendTests : IDisposable
     }
 
     [Fact]
-    public void SettingsRoundTripAndRejectUnsafeAssociations()
+    public void SettingsRoundTripAndRejectUnsafeAndCaseDuplicateAssociations()
     {
         string path = Path.Combine(temporaryDirectory, "settings.json");
         var store = new DesktopSettingsStore(path);
         store.Save(new DesktopSettings
         {
             DeviceName = " Phone ",
-            StorageName = " Storage ",
             PlaylistFolder = @"custom\playlists",
             PhoneMediaFolder = @"Audio\Synced",
             PostSyncBackupPath = @" D:\Playlist Archives ",
             PlaylistAssociations =
             [
                 new("playlist-1", "Road.m3u8"),
-                new("playlist-1", "Duplicate.m3u"),
+                new("PLAYLIST-1", "Duplicate.m3u"),
                 new("playlist-2", "../unsafe.m3u"),
-                new("playlist-3", "not-a-playlist.txt")
+                new("playlist-3", "not-a-playlist.txt"),
+                new("playlist-4", "CON.m3u"),
+                new("playlist-5", ".m3u")
             ]
         });
 
         DesktopSettings loaded = store.Load();
         Assert.Equal("Phone", loaded.DeviceName);
-        Assert.Equal("Storage", loaded.StorageName);
         Assert.Equal("custom/playlists", loaded.PlaylistFolder);
         Assert.Equal("Audio/Synced", loaded.PhoneMediaFolder);
         Assert.Equal(@"D:\Playlist Archives", loaded.PostSyncBackupPath);
@@ -63,15 +61,37 @@ public sealed class Phase4BackendTests : IDisposable
     }
 
     [Fact]
-    public void InvalidSettingsJsonFallsBackToDefaults()
+    public void LegacySettingsJsonWithRemovedStorageNameStillLoadsCleanly()
+    {
+        Directory.CreateDirectory(temporaryDirectory);
+        string path = Path.Combine(temporaryDirectory, "settings.json");
+        File.WriteAllText(
+            path,
+            "{\"DeviceName\":\"Legacy Phone\",\"StorageName\":\"Internal storage\",\"PlaylistFolder\":\"gmmp/playlists\",\"TimeoutSeconds\":120}");
+
+        DesktopSettings settings = new DesktopSettingsStore(path).Load(out string? quarantined);
+
+        Assert.Null(quarantined);
+        Assert.Equal("Legacy Phone", settings.DeviceName);
+        Assert.Equal(120, settings.TimeoutSeconds);
+    }
+
+    [Fact]
+    public void InvalidSettingsJsonQuarantinesCorruptFileAndFallsBackToDefaults()
     {
         Directory.CreateDirectory(temporaryDirectory);
         string path = Path.Combine(temporaryDirectory, "settings.json");
         File.WriteAllText(path, "{ invalid");
 
-        DesktopSettings settings = new DesktopSettingsStore(path).Load();
+        var store = new DesktopSettingsStore(path);
+        DesktopSettings settings = store.Load(out string? quarantined);
 
         Assert.Equal(DesktopSettings.DefaultDeviceName, settings.DeviceName);
+        Assert.NotNull(quarantined);
+        Assert.Equal(quarantined, store.LastQuarantinedCorruptPath);
+        Assert.True(File.Exists(quarantined));
+        Assert.False(File.Exists(path));
+        Assert.Single(Directory.GetFiles(temporaryDirectory, "settings.json.corrupt-*"));
     }
 
     [Theory]
@@ -151,76 +171,6 @@ public sealed class Phase4BackendTests : IDisposable
         Assert.Equal(
             "E:\\Audio\\Third.flac\n",
             File.ReadAllText(Path.Combine(first, "Road_ Mix-02.m3u")));
-    }
-
-    [Fact]
-    public void MobileExportSessionWritesPlaylistsAndLogIntoTimestampedDirectory()
-    {
-        DateTimeOffset timestamp = new(2026, 8, 3, 1, 47, 0, TimeSpan.FromHours(-7));
-        string root = Path.Combine(temporaryDirectory, "mobile-playlists");
-        string backups = Path.Combine(temporaryDirectory, "generated-backups");
-        var session = new MobilePlaylistExportSession(root, backups, () => timestamp);
-
-        session.Writer.Replace(
-            "Driving.m3u",
-            ["Music/Artist/Track.mp3"],
-            CancellationToken.None);
-        session.Write("Playlist", "Driving exported and verified.");
-
-        string expectedDirectory = Path.Combine(root, "2026-08-03 01-47-00");
-        Assert.Equal(expectedDirectory, session.OutputDirectory);
-        Assert.False(File.Exists(Path.Combine(root, "Driving.m3u")));
-        Assert.Equal(
-            "/storage/emulated/0/Music/Artist/Track.mp3\n",
-            File.ReadAllText(Path.Combine(expectedDirectory, "Driving.m3u")));
-        Assert.Equal(
-            Path.Combine(expectedDirectory, "log", "log.txt"),
-            session.LogPath);
-        string log = File.ReadAllText(session.LogPath);
-        Assert.Contains("Mobile playlist export started.", log);
-        Assert.Contains("Driving exported and verified.", log);
-        Assert.Contains(session.RunId.ToString("D"), log);
-    }
-
-    [Fact]
-    public void MobileExportSessionUsesCollisionSuffix()
-    {
-        DateTimeOffset timestamp = new(2026, 8, 3, 1, 47, 0, TimeSpan.FromHours(-7));
-        string root = Path.Combine(temporaryDirectory, "mobile-playlists");
-        string backups = Path.Combine(temporaryDirectory, "generated-backups");
-
-        var first = new MobilePlaylistExportSession(root, backups, () => timestamp);
-        var second = new MobilePlaylistExportSession(root, backups, () => timestamp);
-
-        Assert.EndsWith("2026-08-03 01-47-00", first.OutputDirectory);
-        Assert.EndsWith("2026-08-03 01-47-00-02", second.OutputDirectory);
-    }
-
-    [Fact]
-    public void DiagnosticsAggregateInjectedChecksAndPhoneProbe()
-    {
-        var service = new SetupDiagnosticService(
-            "storage",
-            Path.Combine("database", "shmembee.db"),
-            "backups",
-            "sidecar.exe",
-            () => new SetupDiagnosticCheckResult(
-                "phone",
-                SetupDiagnosticStatus.Passed,
-                "connected"),
-            path => !string.Equals(path, "backups", StringComparison.Ordinal),
-            _ => true);
-
-        SetupDiagnosticResult result = service.Run();
-
-        Assert.False(result.IsReady);
-        Assert.Equal(5, result.Checks.Count);
-        Assert.Equal(
-            SetupDiagnosticStatus.Failed,
-            Assert.Single(result.Checks, check => check.Name == "backup").Status);
-        Assert.Equal(
-            SetupDiagnosticStatus.Passed,
-            Assert.Single(result.Checks, check => check.Name == "phone").Status);
     }
 
     [Fact]

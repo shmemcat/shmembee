@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading;
 using Shmembee.Application.Ports;
 using Shmembee.Application.Synchronization;
+using Shmembee.Core.Paths;
 using Shmembee.Infrastructure.Persistence;
 
 namespace Shmembee.Infrastructure.Playlists
@@ -14,17 +15,8 @@ namespace Shmembee.Infrastructure.Playlists
     /// Reads, writes, backs up locally, and restores phone playlists through an
     /// <see cref="IPlaylistFileTransport"/> (such as ADB).
     /// </summary>
-    public sealed class TransportPhonePlaylistWriter : IPhonePlaylistRawBackupWriter
+    public sealed class TransportPhonePlaylistWriter : ICancellablePhonePlaylistRawBackupWriter
     {
-        private static readonly char[] DirectorySeparators = { '/', '\\' };
-        private static readonly HashSet<string> ReservedDeviceNames = new HashSet<string>(
-            new[]
-            {
-                "CON", "PRN", "AUX", "NUL",
-                "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
-            },
-            StringComparer.OrdinalIgnoreCase);
         private readonly IPlaylistFileTransport transport;
         private readonly string backupDirectory;
         private readonly DeterministicM3uWriter writer;
@@ -46,22 +38,58 @@ namespace Shmembee.Infrastructure.Playlists
 
             this.backupDirectory = Path.GetFullPath(backupDirectory);
             this.writer = writer ?? new DeterministicM3uWriter(pathPrefix: "/storage/emulated/0/");
-            this.parser = parser ?? new M3uPlaylistParser();
+            this.parser = parser ?? new M3uPlaylistParser(androidStorageRoot: this.writer.PathPrefix);
         }
 
         public PlaylistState Read(string backingName) =>
-            ReadWithRawBytes(backingName, out _);
+            ReadWithRawBytes(backingName, out _, CancellationToken.None);
 
-        public PlaylistState ReadWithRawBytes(string backingName, out byte[]? rawBytes)
+        public PlaylistState Read(string backingName, CancellationToken cancellationToken) =>
+            ReadWithRawBytes(backingName, out _, cancellationToken);
+
+        public PlaylistState ReadWithRawBytes(string backingName, out byte[]? rawBytes) =>
+            ReadWithRawBytes(backingName, out rawBytes, CancellationToken.None);
+
+        public PlaylistState ReadWithRawBytes(
+            string backingName,
+            out byte[]? rawBytes,
+            CancellationToken cancellationToken)
         {
-            ValidateBackingName(backingName);
-            rawBytes = transport.Read(backingName);
+            PlaylistFileNameRules.ValidateBackingName(backingName);
+            cancellationToken.ThrowIfCancellationRequested();
+            rawBytes = transport is ICancellablePlaylistFileReader cancellable
+                ? cancellable.Read(backingName, cancellationToken)
+                : transport.Read(backingName);
             if (rawBytes == null)
             {
                 return State(exists: false, Array.Empty<string>());
             }
 
             return Parse(backingName, rawBytes);
+        }
+
+        public bool RawBytesMatch(IReadOnlyList<string> phonePaths, byte[]? rawBytes)
+        {
+            if (rawBytes == null || phonePaths == null)
+            {
+                return false;
+            }
+
+            byte[] expected = writer.Write(phonePaths);
+            if (expected.Length != rawBytes.Length)
+            {
+                return false;
+            }
+
+            for (int index = 0; index < expected.Length; index++)
+            {
+                if (expected[index] != rawBytes[index])
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         public PlaylistBackup Backup(string backingName, Guid operationId)
@@ -80,7 +108,7 @@ namespace Shmembee.Infrastructure.Playlists
             byte[]? rawBytes,
             string? checksum)
         {
-            ValidateBackingName(backingName);
+            PlaylistFileNameRules.ValidateBackingName(backingName);
             string backupPath = GetBackupPath(backingName, operationId);
             if (rawBytes == null)
             {
@@ -101,7 +129,7 @@ namespace Shmembee.Infrastructure.Playlists
             IReadOnlyList<string> phonePaths,
             CancellationToken cancellationToken)
         {
-            ValidateBackingName(backingName);
+            PlaylistFileNameRules.ValidateBackingName(backingName);
             if (phonePaths == null)
             {
                 throw new ArgumentNullException(nameof(phonePaths));
@@ -115,7 +143,7 @@ namespace Shmembee.Infrastructure.Playlists
 
         public void Delete(string backingName, CancellationToken cancellationToken)
         {
-            ValidateBackingName(backingName);
+            PlaylistFileNameRules.ValidateBackingName(backingName);
             cancellationToken.ThrowIfCancellationRequested();
             transport.Delete(backingName, cancellationToken);
         }
@@ -127,7 +155,7 @@ namespace Shmembee.Infrastructure.Playlists
                 throw new ArgumentNullException(nameof(backup));
             }
 
-            ValidateBackingName(backup.BackingName);
+            PlaylistFileNameRules.ValidateBackingName(backup.BackingName);
             if (!backup.Existed)
             {
                 transport.Delete(backup.BackingName, CancellationToken.None);
@@ -177,33 +205,6 @@ namespace Shmembee.Infrastructure.Playlists
             }
 
             return backupPath;
-        }
-
-        private static void ValidateBackingName(string backingName)
-        {
-            if (string.IsNullOrWhiteSpace(backingName)
-                || backingName == "."
-                || backingName == ".."
-                || backingName.IndexOfAny(DirectorySeparators) >= 0
-                || backingName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-            {
-                throw new ArgumentException(
-                    "The backing name must be a single playlist filename.",
-                    nameof(backingName));
-            }
-
-            string extension = Path.GetExtension(backingName);
-            string baseName = Path.GetFileNameWithoutExtension(backingName);
-            string deviceStem = backingName.Split('.')[0].TrimEnd(' ');
-            if (string.IsNullOrWhiteSpace(baseName)
-                || ReservedDeviceNames.Contains(deviceStem)
-                || (!string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase)))
-            {
-                throw new ArgumentException(
-                    "The backing name must be a valid .m3u or .m3u8 filename.",
-                    nameof(backingName));
-            }
         }
 
         private static PlaylistState State(

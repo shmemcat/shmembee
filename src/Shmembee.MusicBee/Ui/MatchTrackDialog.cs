@@ -13,8 +13,9 @@ namespace MusicBeePlugin
         private static readonly string[] DashSeparator = { " - " };
         private readonly MusicBeeTheme theme;
         private readonly string phonePath;
-        private readonly IReadOnlyList<TrackDisplayInfo> playlistCandidates;
-        private readonly IReadOnlyList<TrackDisplayInfo> libraryCandidates;
+        private readonly List<ScoredCandidate> scoredPlaylistCandidates;
+        private readonly List<ScoredCandidate> scoredLibraryCandidates;
+        private readonly System.Windows.Forms.Timer searchDebounceTimer = new System.Windows.Forms.Timer { Interval = 120 };
         private readonly TextBox searchBox = new TextBox();
         private readonly RadioButton playlistScopeRadio = new RadioButton();
         private readonly RadioButton libraryScopeRadio = new RadioButton();
@@ -32,8 +33,18 @@ namespace MusicBeePlugin
         {
             this.theme = theme ?? throw new ArgumentNullException(nameof(theme));
             this.phonePath = phonePath ?? throw new ArgumentNullException(nameof(phonePath));
-            this.playlistCandidates = playlistCandidates ?? Array.Empty<TrackDisplayInfo>();
-            this.libraryCandidates = libraryCandidates ?? Array.Empty<TrackDisplayInfo>();
+            IReadOnlyList<TrackDisplayInfo> playlistList = playlistCandidates ?? Array.Empty<TrackDisplayInfo>();
+            IReadOnlyList<TrackDisplayInfo> libraryList = libraryCandidates ?? Array.Empty<TrackDisplayInfo>();
+            scoredPlaylistCandidates = PreScoreCandidates(this.phonePath, playlistList);
+            scoredLibraryCandidates = PreScoreCandidates(this.phonePath, libraryList);
+            searchDebounceTimer.Tick += (_, _) =>
+            {
+                searchDebounceTimer.Stop();
+                if (!IsDisposed)
+                {
+                    RenderCandidates();
+                }
+            };
 
             Text = "Match Unmatched Track";
             StartPosition = FormStartPosition.CenterParent;
@@ -48,9 +59,9 @@ namespace MusicBeePlugin
             ApplyCustomStyling();
             this.theme.ApplyDarkTitleBar(this);
 
-            bool defaultLibrary = this.playlistCandidates.Count == 0;
+            bool defaultLibrary = scoredPlaylistCandidates.Count == 0;
             playlistScopeRadio.Checked = !defaultLibrary;
-            playlistScopeRadio.Enabled = this.playlistCandidates.Count > 0;
+            playlistScopeRadio.Enabled = scoredPlaylistCandidates.Count > 0;
             libraryScopeRadio.Checked = defaultLibrary;
 
             string initialSeed = ExtractSearchSeed(phonePath);
@@ -58,6 +69,7 @@ namespace MusicBeePlugin
             {
                 searchBox.Text = initialSeed;
                 searchBox.SelectionStart = searchBox.Text.Length;
+                searchDebounceTimer.Stop();
             }
 
             RenderCandidates();
@@ -142,6 +154,7 @@ namespace MusicBeePlugin
                 Text = Path.GetFileName(phonePath),
                 Font = theme.BoldFont,
                 AutoSize = true,
+                UseMnemonic = false,
                 Dock = DockStyle.Top,
                 Padding = new Padding(0, 3, 0, 2)
             };
@@ -151,6 +164,7 @@ namespace MusicBeePlugin
                 Text = phonePath,
                 Font = theme.MonoFont,
                 AutoSize = true,
+                UseMnemonic = false,
                 Dock = DockStyle.Top
             };
             sourceCard.Controls.Add(srcFull);
@@ -164,11 +178,12 @@ namespace MusicBeePlugin
                 AutoSize = true,
                 Margin = new Padding(0, 0, 0, 6)
             };
-            playlistScopeRadio.Text = "MusicBee-only in \"" + playlistName + "\" (" + playlistCandidates.Count + ")";
+            playlistScopeRadio.Text = "MusicBee-only in \"" + playlistName + "\" (" + scoredPlaylistCandidates.Count + ")";
             playlistScopeRadio.AutoSize = true;
+            playlistScopeRadio.UseMnemonic = false;
             playlistScopeRadio.Margin = new Padding(0, 2, 16, 2);
             playlistScopeRadio.CheckedChanged += (_, _) => RenderCandidates();
-            libraryScopeRadio.Text = "All MusicBee library tracks (" + libraryCandidates.Count + ")";
+            libraryScopeRadio.Text = "All MusicBee library tracks (" + scoredLibraryCandidates.Count + ")";
             libraryScopeRadio.AutoSize = true;
             libraryScopeRadio.Margin = new Padding(0, 2, 0, 2);
             libraryScopeRadio.CheckedChanged += (_, _) => RenderCandidates();
@@ -187,7 +202,11 @@ namespace MusicBeePlugin
             searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             searchBox.Dock = DockStyle.Fill;
             searchBox.AccessibleName = "Filter MusicBee tracks";
-            searchBox.TextChanged += (_, _) => RenderCandidates();
+            searchBox.TextChanged += (_, _) =>
+            {
+                searchDebounceTimer.Stop();
+                searchDebounceTimer.Start();
+            };
             countLabel.AutoSize = true;
             countLabel.Font = theme.SmallFont;
             countLabel.Margin = new Padding(10, 5, 0, 0);
@@ -322,48 +341,80 @@ namespace MusicBeePlugin
 
         private void RenderCandidates()
         {
-            IReadOnlyList<TrackDisplayInfo> source = libraryScopeRadio.Checked
-                ? libraryCandidates
-                : playlistCandidates;
+            List<ScoredCandidate> source = libraryScopeRadio.Checked
+                ? scoredLibraryCandidates
+                : scoredPlaylistCandidates;
             string filter = searchBox.Text.Trim();
-            IEnumerable<TrackDisplayInfo> filtered = source;
+            IEnumerable<ScoredCandidate> filtered = source;
             if (filter.Length > 0)
             {
                 string[] terms = filter.Split(SpaceSeparator, StringSplitOptions.RemoveEmptyEntries);
-                filtered = source.Where(track => terms.All(term =>
-                    track.DisplayTitle.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0
-                    || track.Album.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0
-                    || track.Url.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0));
+                filtered = source.Where(item => terms.All(term =>
+                    item.Track.DisplayTitle.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0
+                    || item.Track.Album.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0
+                    || item.Track.Url.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0));
             }
 
             visibleCandidates = filtered
-                .Select(track => new ScoredCandidate(
-                    track,
-                    ShmembeeDrawing.ComputeMatchScore(phonePath, track)))
-                .OrderByDescending(item => item.Score)
-                .ThenBy(item => item.Track.DisplayTitle, StringComparer.OrdinalIgnoreCase)
                 .Take(250)
                 .ToList();
 
-            grid.Rows.Clear();
-            foreach (ScoredCandidate item in visibleCandidates)
+            grid.SuspendLayout();
+            try
             {
-                int rowIndex = grid.Rows.Add(
-                    item.Track.DisplayTitle,
-                    item.Track.Album,
-                    item.Score > 0 ? item.Score + "%" : string.Empty);
-                grid.Rows[rowIndex].Tag = item;
-                grid.Rows[rowIndex].Cells["Track"].ToolTipText = item.Track.Url;
-            }
+                grid.Rows.Clear();
+                foreach (ScoredCandidate item in visibleCandidates)
+                {
+                    int rowIndex = grid.Rows.Add(
+                        item.Track.DisplayTitle,
+                        item.Track.Album,
+                        item.Score > 0 ? item.Score + "%" : string.Empty);
+                    grid.Rows[rowIndex].Tag = item;
+                    grid.Rows[rowIndex].Cells["Track"].ToolTipText = item.Track.Url;
+                }
 
-            if (grid.Rows.Count > 0)
+                if (grid.Rows.Count > 0)
+                {
+                    grid.Rows[0].Selected = true;
+                    grid.CurrentCell = grid.Rows[0].Cells[0];
+                }
+            }
+            finally
             {
-                grid.Rows[0].Selected = true;
-                grid.CurrentCell = grid.Rows[0].Cells[0];
+                grid.ResumeLayout();
             }
 
             countLabel.Text = visibleCandidates.Count + " shown";
             saveButton.Enabled = grid.CurrentRow?.Tag is ScoredCandidate;
+        }
+
+        private static List<ScoredCandidate> PreScoreCandidates(
+            string sourcePath,
+            IReadOnlyList<TrackDisplayInfo> tracks)
+        {
+            string sourceFileName = Path.GetFileNameWithoutExtension(sourcePath ?? string.Empty);
+            HashSet<string> sourceTokens = ShmembeeDrawing.Tokenize(sourceFileName);
+            return tracks
+                .Select(track => new ScoredCandidate(
+                    track,
+                    ShmembeeDrawing.ComputeMatchScore(
+                        sourcePath ?? string.Empty,
+                        sourceFileName,
+                        sourceTokens,
+                        track)))
+                .OrderByDescending(item => item.Score)
+                .ThenBy(item => item.Track.DisplayTitle, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                searchDebounceTimer.Stop();
+                searchDebounceTimer.Dispose();
+            }
         }
 
         private void OnGridCellPainting(object? sender, DataGridViewCellPaintingEventArgs e)

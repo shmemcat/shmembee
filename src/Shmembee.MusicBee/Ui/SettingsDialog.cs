@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Shmembee.Infrastructure.Settings;
+using Shmembee.Windows;
 
 namespace MusicBeePlugin
 {
@@ -23,6 +24,7 @@ namespace MusicBeePlugin
         private readonly Label testStatusLabel = new Label();
         private readonly Button testButton = new Button();
         private readonly Button saveButton = new Button();
+        private CancellationTokenSource? probeCts;
 
         public SettingsDialog(PlaylistSyncController controller, MusicBeeTheme theme)
         {
@@ -166,7 +168,7 @@ namespace MusicBeePlugin
             table.SetColumnSpan(editor, 2);
         }
 
-        private static void AddBrowseField(
+        private void AddBrowseField(
             TableLayoutPanel table,
             int row,
             string labelText,
@@ -196,7 +198,7 @@ namespace MusicBeePlugin
                 {
                     using (var dialog = new FolderBrowserDialog { SelectedPath = textBox.Text })
                     {
-                        if (dialog.ShowDialog() == DialogResult.OK)
+                        if (dialog.ShowDialog(this) == DialogResult.OK)
                         {
                             textBox.Text = dialog.SelectedPath;
                         }
@@ -210,7 +212,7 @@ namespace MusicBeePlugin
                         FileName = textBox.Text
                     })
                     {
-                        if (dialog.ShowDialog() == DialogResult.OK)
+                        if (dialog.ShowDialog(this) == DialogResult.OK)
                         {
                             textBox.Text = dialog.FileName;
                         }
@@ -246,22 +248,86 @@ namespace MusicBeePlugin
             current.TimeoutSeconds = Convert.ToInt32(timeoutBox.Value, CultureInfo.InvariantCulture);
         }
 
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            CancelActiveProbe();
+            base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                CancelActiveProbe();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        private void CancelActiveProbe()
+        {
+            CancellationTokenSource? active = probeCts;
+            if (active != null)
+            {
+                try
+                {
+                    active.Cancel();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            }
+        }
+
         private async Task TestConnectionAsync()
         {
             testButton.Enabled = false;
             saveButton.Enabled = false;
             testStatusLabel.ForeColor = theme.Muted;
             testStatusLabel.Text = "Probing ADB connection…";
+            var cts = new CancellationTokenSource();
+            probeCts = cts;
+            string deviceName = string.IsNullOrWhiteSpace(deviceNameBox.Text)
+                ? controller.Settings.DeviceName
+                : deviceNameBox.Text.Trim();
+            string deviceSerial = deviceSerialBox.Text.Trim();
+            string adbPath = adbPathBox.Text.Trim();
+            string playlistFolder = string.IsNullOrWhiteSpace(playlistFolderBox.Text)
+                ? controller.Settings.PlaylistFolder
+                : playlistFolderBox.Text.Trim();
+            string mediaFolder = string.IsNullOrWhiteSpace(mediaFolderBox.Text)
+                ? controller.Settings.PhoneMediaFolder
+                : mediaFolderBox.Text.Trim();
+            string storageRoot = string.IsNullOrWhiteSpace(storageRootBox.Text)
+                ? controller.Settings.AndroidStorageRoot
+                : storageRootBox.Text.Trim();
+            int timeoutSeconds = Convert.ToInt32(timeoutBox.Value, CultureInfo.InvariantCulture);
+
             try
             {
-                controller.UpdateSettings(ApplyToSettings);
-                SettingsSaved = true;
-                string message = await Task.Run(() => controller.TestAdbConnection(CancellationToken.None));
+                string message = await Task.Run(() =>
+                {
+                    var probeTransport = new AdbPhoneTransport(
+                        adbPath,
+                        playlistFolder,
+                        mediaFolder: mediaFolder,
+                        deviceSerial: deviceSerial,
+                        androidStorageRoot: storageRoot,
+                        timeout: TimeSpan.FromSeconds(timeoutSeconds));
+                    probeTransport.Probe(cts.Token);
+                    string serialText = string.IsNullOrWhiteSpace(deviceSerial)
+                        ? deviceName
+                        : deviceName + " (" + deviceSerial + ")";
+                    return "Connected to " + serialText + " over ADB.";
+                }, cts.Token);
                 if (!IsDisposed)
                 {
                     testStatusLabel.ForeColor = theme.SuccessColor;
                     testStatusLabel.Text = "✓ " + message;
                 }
+            }
+            catch (OperationCanceledException)
+            {
             }
             catch (Exception ex)
             {
@@ -273,6 +339,12 @@ namespace MusicBeePlugin
             }
             finally
             {
+                if (ReferenceEquals(probeCts, cts))
+                {
+                    probeCts = null;
+                }
+
+                cts.Dispose();
                 if (!IsDisposed)
                 {
                     testButton.Enabled = true;
@@ -283,10 +355,22 @@ namespace MusicBeePlugin
 
         private void SaveAndClose()
         {
-            controller.UpdateSettings(ApplyToSettings);
-            SettingsSaved = true;
-            DialogResult = DialogResult.OK;
-            Close();
+            try
+            {
+                controller.UpdateSettings(ApplyToSettings);
+                SettingsSaved = true;
+                DialogResult = DialogResult.OK;
+                Close();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(
+                    this,
+                    ex.Message,
+                    "Shmembee Settings",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            }
         }
     }
 }

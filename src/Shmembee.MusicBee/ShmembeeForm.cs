@@ -46,6 +46,9 @@ namespace MusicBeePlugin
         private readonly PlaylistSyncController controller;
         private readonly MusicBeeTheme theme;
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
+        private readonly System.Windows.Forms.Timer playlistSearchTimer = new System.Windows.Forms.Timer { Interval = 120 };
+        private readonly System.Windows.Forms.Timer trackSearchTimer = new System.Windows.Forms.Timer { Interval = 120 };
+        private readonly System.Windows.Forms.Timer orderSearchTimer = new System.Windows.Forms.Timer { Interval = 120 };
         private readonly ToolTip toolTip = new ToolTip
         {
             InitialDelay = 900,
@@ -176,7 +179,9 @@ namespace MusicBeePlugin
         private int lastCheckedTrackRowIndex = -1;
         private CancellationTokenSource? operation;
         private bool suppressPlaylistSelectionEvent;
+        private bool suppressOrderRadioEvent;
         private bool busy;
+        private string busyPillStatus = "Scanning over ADB…";
         private bool closingForHostShutdown;
         private bool restoringLayout;
 
@@ -219,8 +224,49 @@ namespace MusicBeePlugin
             showPathsCheck.Checked = this.controller.Settings.ShowFilePaths;
             restoringLayout = false;
 
+            playlistSearchTimer.Tick += (_, _) =>
+            {
+                playlistSearchTimer.Stop();
+                if (!IsDisposed)
+                {
+                    RenderPlaylistList();
+                }
+            };
+            trackSearchTimer.Tick += (_, _) =>
+            {
+                trackSearchTimer.Stop();
+                if (!IsDisposed)
+                {
+                    lastCheckedTrackRowIndex = -1;
+                    RenderTrackGrid(pruneHiddenChecks: true);
+                }
+            };
+            orderSearchTimer.Tick += (_, _) =>
+            {
+                orderSearchTimer.Stop();
+                if (!IsDisposed)
+                {
+                    RenderOrderGrid();
+                }
+            };
+
             Load += (_, _) => ApplySafeSplitterLayout();
-            Shown += async (_, _) => await RefreshAsync(reloadPhoneSnapshot: true);
+            Shown += (_, _) => SafeRunAsync(async () =>
+            {
+                if (!string.IsNullOrWhiteSpace(controller.QuarantinedSettingsPath) && !IsDisposed)
+                {
+                    MessageBox.Show(
+                        this,
+                        "Your previous settings.json file could not be read and was moved to:\n"
+                            + controller.QuarantinedSettingsPath
+                            + "\n\nDefault settings have been loaded. Review Settings before syncing.",
+                        "Shmembee — Settings Recovered",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Warning);
+                }
+
+                await RefreshAsync(reloadPhoneSnapshot: true);
+            });
             FormClosing += OnFormClosing;
         }
 
@@ -265,12 +311,48 @@ namespace MusicBeePlugin
         internal void CloseForHostShutdown()
         {
             closingForHostShutdown = true;
-            lifetime.Cancel();
-            operation?.Cancel();
+            CancelTokenSourceSafely(lifetime);
+            CancelTokenSourceSafely(operation);
             if (!IsDisposed)
             {
                 Close();
                 Dispose();
+            }
+        }
+
+        private static void CancelTokenSourceSafely(CancellationTokenSource? cts)
+        {
+            if (cts == null)
+            {
+                return;
+            }
+
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        private async void SafeRunAsync(Func<Task> action)
+        {
+            try
+            {
+                await action();
+            }
+            catch (Exception exception)
+            {
+                if (!IsDisposed)
+                {
+                    MessageBox.Show(
+                        this,
+                        exception.Message,
+                        "Shmembee",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                }
             }
         }
 
@@ -304,13 +386,13 @@ namespace MusicBeePlugin
             }
             else if (e.KeyCode == Keys.F5 && !busy)
             {
-                _ = RefreshAsync(reloadPhoneSnapshot: true);
+                SafeRunAsync(() => RefreshAsync(reloadPhoneSnapshot: true));
                 e.Handled = true;
                 return;
             }
             else if (e.Control && e.KeyCode == Keys.R && !busy && controller.HasPhoneSnapshot)
             {
-                _ = RefreshAsync(reloadPhoneSnapshot: false);
+                SafeRunAsync(() => RefreshAsync(reloadPhoneSnapshot: false));
                 e.Handled = true;
                 return;
             }
@@ -378,6 +460,7 @@ namespace MusicBeePlugin
             devicePillLabel.Text = "● " + controller.Settings.DeviceName + " · Not scanned yet";
             devicePillLabel.Font = theme.SmallFont;
             devicePillLabel.AutoSize = true;
+            devicePillLabel.UseMnemonic = false;
             devicePillLabel.Padding = new Padding(10, 4, 10, 4);
             devicePillLabel.Margin = new Padding(0, 3, 8, 0);
 
@@ -405,7 +488,7 @@ namespace MusicBeePlugin
             refreshButton.AutoSize = true;
             refreshButton.MinimumSize = new Size(88, 28);
             refreshButton.Margin = new Padding(0);
-            refreshButton.Click += async (_, _) => await RefreshAsync(reloadPhoneSnapshot: true);
+            refreshButton.Click += (_, _) => SafeRunAsync(() => RefreshAsync(reloadPhoneSnapshot: true));
 
             refreshMenuButton.Text = "▾";
             refreshMenuButton.Width = 26;
@@ -451,7 +534,7 @@ namespace MusicBeePlugin
             cancelButton.AutoSize = true;
             cancelButton.MinimumSize = new Size(76, 24);
             cancelButton.Anchor = AnchorStyles.Right;
-            cancelButton.Click += (_, _) => operation?.Cancel();
+            cancelButton.Click += (_, _) => CancelTokenSourceSafely(operation);
 
             busyBannerRow.Controls.Add(busyLabel, 0, 0);
             busyBannerRow.Controls.Add(cancelButton, 1, 0);
@@ -517,7 +600,11 @@ namespace MusicBeePlugin
             searchAndBulkRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             playlistSearchBox.AccessibleName = "Filter playlists";
-            playlistSearchBox.TextChanged += (_, _) => RenderPlaylistList();
+            playlistSearchBox.TextChanged += (_, _) =>
+            {
+                playlistSearchTimer.Stop();
+                playlistSearchTimer.Start();
+            };
             playlistSearchHost.Dock = DockStyle.Fill;
             playlistSearchHost.Margin = new Padding(0, 0, 6, 0);
 
@@ -595,6 +682,7 @@ namespace MusicBeePlugin
             detailEmptyTitle.Text = "Select a playlist to inspect";
             detailEmptyTitle.Font = theme.TitleFont;
             detailEmptyTitle.AutoSize = true;
+            detailEmptyTitle.UseMnemonic = false;
             detailEmptyBody.Text = "Choose any playlist on the left to review track differences, choose ordering, or stage changes.";
             detailEmptyBody.Font = theme.Font;
             detailEmptyBody.AutoSize = true;
@@ -604,7 +692,7 @@ namespace MusicBeePlugin
             detailEmptyPairButton.AutoSize = true;
             detailEmptyPairButton.MinimumSize = new Size(165, 30);
             detailEmptyPairButton.Visible = false;
-            detailEmptyPairButton.Click += async (_, _) => await PairSelectedPlaylistAsync();
+            detailEmptyPairButton.Click += (_, _) => SafeRunAsync(PairSelectedPlaylistAsync);
             emptyStack.Controls.Add(detailEmptyTitle);
             emptyStack.Controls.Add(detailEmptyBody);
             emptyStack.Controls.Add(detailEmptyPairButton);
@@ -657,6 +745,7 @@ namespace MusicBeePlugin
             var titleStack = new Panel { Dock = DockStyle.Fill, AutoSize = true };
             detailTitleLabel.Font = theme.SectionFont;
             detailTitleLabel.AutoSize = true;
+            detailTitleLabel.UseMnemonic = false;
             detailTitleLabel.Dock = DockStyle.Top;
             detailMetaLabel.Font = theme.SmallFont;
             detailMetaLabel.AutoSize = true;
@@ -693,7 +782,7 @@ namespace MusicBeePlugin
             pairPlaylistButton.AutoSize = true;
             pairPlaylistButton.MinimumSize = new Size(64, 28);
             pairPlaylistButton.Margin = new Padding(0, 0, 5, 0);
-            pairPlaylistButton.Click += async (_, _) => await PairSelectedPlaylistAsync();
+            pairPlaylistButton.Click += (_, _) => SafeRunAsync(PairSelectedPlaylistAsync);
 
             deletePlaylistButton.Text = "Delete";
             deletePlaylistButton.AutoSize = true;
@@ -822,7 +911,11 @@ namespace MusicBeePlugin
             rightFiltersPanel.Margin = new Padding(8, 0, 0, 0);
 
             trackSearchBox.AccessibleName = "Filter tracks";
-            trackSearchBox.TextChanged += (_, _) => RenderTrackGrid();
+            trackSearchBox.TextChanged += (_, _) =>
+            {
+                trackSearchTimer.Stop();
+                trackSearchTimer.Start();
+            };
             trackSearchHost.Margin = new Padding(0, 0, 8, 0);
 
             showPathsCheck.Text = "Paths";
@@ -887,7 +980,7 @@ namespace MusicBeePlugin
             matchSelectedPairButton.MinimumSize = new Size(92, 24);
             matchSelectedPairButton.Margin = new Padding(0, 1, 5, 0);
             matchSelectedPairButton.Visible = false;
-            matchSelectedPairButton.Click += async (_, _) => await MatchCheckedPairAsync();
+            matchSelectedPairButton.Click += (_, _) => SafeRunAsync(MatchCheckedPairAsync);
 
             selectAllVisibleButton.Text = "Select all";
             selectAllVisibleButton.AutoSize = true;
@@ -956,7 +1049,8 @@ namespace MusicBeePlugin
             button.Click += (_, _) =>
             {
                 activeCategoryFilter = filter;
-                RenderTrackGrid();
+                lastCheckedTrackRowIndex = -1;
+                RenderTrackGrid(pruneHiddenChecks: true);
             };
         }
 
@@ -1077,7 +1171,11 @@ namespace MusicBeePlugin
             movedOnlyCheck.CheckedChanged += (_, _) => RenderOrderGrid();
 
             orderSearchBox.AccessibleName = "Filter order preview";
-            orderSearchBox.TextChanged += (_, _) => RenderOrderGrid();
+            orderSearchBox.TextChanged += (_, _) =>
+            {
+                orderSearchTimer.Stop();
+                orderSearchTimer.Start();
+            };
 
             filterRow.Controls.Add(movedOnlyCheck, 0, 0);
             filterRow.Controls.Add(orderSearchHost, 1, 0);
@@ -1150,14 +1248,8 @@ namespace MusicBeePlugin
             radio.Text = title;
             radio.Font = theme.BoldFont;
             radio.AutoSize = true;
+            radio.AutoCheck = false;
             radio.Dock = DockStyle.Top;
-            radio.CheckedChanged += (_, _) =>
-            {
-                if (radio.Checked)
-                {
-                    SetSelectedOrderSide(side);
-                }
-            };
 
             var desc = new Label
             {
@@ -1171,12 +1263,13 @@ namespace MusicBeePlugin
 
             void SelectCard(object? sender, EventArgs e)
             {
-                if (!busy && radio.Enabled)
+                if (!busy && radio.Enabled && !suppressOrderRadioEvent)
                 {
-                    radio.Checked = true;
+                    SelectOrderSideFromUser(side);
                 }
             }
 
+            radio.Click += SelectCard;
             card.Click += SelectCard;
             desc.Click += SelectCard;
             card.Controls.Add(desc);
@@ -1204,7 +1297,7 @@ namespace MusicBeePlugin
             applyAllButton.AutoSize = true;
             applyAllButton.MinimumSize = new Size(148, 32);
             applyAllButton.Enabled = false;
-            applyAllButton.Click += async (_, _) => await ApplyAllAsync();
+            applyAllButton.Click += (_, _) => SafeRunAsync(ApplyAllAsync);
 
             footer.Controls.Add(footerSummaryLabel, 0, 0);
             footer.Controls.Add(applyAllButton, 1, 0);
@@ -1312,7 +1405,9 @@ namespace MusicBeePlugin
             StyleOrderCardVisuals();
         }
 
-        private async Task RefreshAsync(bool reloadPhoneSnapshot)
+        private async Task RefreshAsync(
+            bool reloadPhoneSnapshot,
+            bool reloadMusicBeeLibrary = true)
         {
             if (busy)
             {
@@ -1339,6 +1434,7 @@ namespace MusicBeePlugin
                     return controller.RefreshPlaylistRows(
                         progress,
                         reloadPhoneSnapshot: reloadPhoneSnapshot,
+                        reloadMusicBeeLibrary: reloadMusicBeeLibrary,
                         cancellationToken: token);
                 }, token),
                 result =>
@@ -1359,7 +1455,8 @@ namespace MusicBeePlugin
                     RestoreSelectedPlaylist(previousSelectedId);
                     RenderPlaylistList();
                     RenderDetailPane();
-                });
+                },
+                pillStatus: reloadPhoneSnapshot ? "Scanning over ADB…" : "Refreshing MusicBee…");
         }
 
         private void UpdateDevicePill()
@@ -1367,7 +1464,7 @@ namespace MusicBeePlugin
             string device = controller.Settings.DeviceName;
             if (busy)
             {
-                devicePillLabel.Text = "● " + device + " · Scanning over ADB…";
+                devicePillLabel.Text = "● " + device + " · " + busyPillStatus;
                 devicePillLabel.ForeColor = theme.Accent;
                 return;
             }
@@ -1398,14 +1495,14 @@ namespace MusicBeePlugin
 
         private void ShowRefreshMenu()
         {
-            refreshMenu.Items.Clear();
+            ShmembeeDrawing.ClearAndDisposeMenuItems(refreshMenu);
             var fullItem = new ToolStripMenuItem("Full Refresh (MusicBee + Phone ADB)   F5");
-            fullItem.Click += async (_, _) => await RefreshAsync(reloadPhoneSnapshot: true);
+            fullItem.Click += (_, _) => SafeRunAsync(() => RefreshAsync(reloadPhoneSnapshot: true));
             var localItem = new ToolStripMenuItem("Re-read MusicBee Only (Instant)   Ctrl+R")
             {
                 Enabled = controller.HasPhoneSnapshot
             };
-            localItem.Click += async (_, _) => await RefreshAsync(reloadPhoneSnapshot: false);
+            localItem.Click += (_, _) => SafeRunAsync(() => RefreshAsync(reloadPhoneSnapshot: false));
             refreshMenu.Items.Add(fullItem);
             refreshMenu.Items.Add(localItem);
             refreshMenu.Show(refreshButton, new Point(0, refreshButton.Height + 2));
@@ -1413,7 +1510,7 @@ namespace MusicBeePlugin
 
         private void ShowBulkPlaylistsMenu()
         {
-            bulkPlaylistsMenu.Items.Clear();
+            ShmembeeDrawing.ClearAndDisposeMenuItems(bulkPlaylistsMenu);
 
             int autoCount = playlistRows.Count(row =>
                 !controller.IsPlaylistIgnored(row.RowId)
@@ -1507,7 +1604,9 @@ namespace MusicBeePlugin
                 dialog.ShowDialog(this);
                 if (dialog.ModifiedSavedState && controller.HasPhoneSnapshot && !busy)
                 {
-                    _ = RefreshAsync(reloadPhoneSnapshot: false);
+                    SafeRunAsync(() => RefreshAsync(
+                        reloadPhoneSnapshot: false,
+                        reloadMusicBeeLibrary: false));
                 }
             }
         }
@@ -1569,7 +1668,7 @@ namespace MusicBeePlugin
 
             if (controller.HasPhoneSnapshot)
             {
-                await RefreshAsync(reloadPhoneSnapshot: false);
+                await RefreshAsync(reloadPhoneSnapshot: false, reloadMusicBeeLibrary: false);
             }
         }
 
@@ -1650,6 +1749,7 @@ namespace MusicBeePlugin
                 }
             });
 
+            HarnessBatchApplyResult? applyResult = null;
             await RunOperationAsync(
                 "0% — Applying reviewed playlist changes…",
                 token => Task.Run(
@@ -1657,6 +1757,7 @@ namespace MusicBeePlugin
                     CancellationToken.None),
                 result =>
                 {
+                    applyResult = result;
                     foreach (string rowId in result.SucceededRowIds)
                     {
                         reviewDrafts.Remove(rowId);
@@ -1670,13 +1771,17 @@ namespace MusicBeePlugin
                     RenderPlaylistList();
                     RenderDetailPane();
                     ApplyCompleted?.Invoke(this, EventArgs.Empty);
-
-                    using (var resultsDialog = new SyncResultsDialog(theme, result))
-                    {
-                        resultsDialog.ShowDialog(this);
-                    }
                 },
-                completeWhenCancelled: true);
+                completeWhenCancelled: true,
+                pillStatus: "Syncing over ADB…");
+
+            if (applyResult != null && !IsDisposed)
+            {
+                using (var resultsDialog = new SyncResultsDialog(theme, applyResult))
+                {
+                    resultsDialog.ShowDialog(this);
+                }
+            }
         }
 
         private async Task RunOperationAsync<T>(
@@ -1684,11 +1789,13 @@ namespace MusicBeePlugin
             Func<CancellationToken, Task<T>> work,
             Action<T> completed,
             bool completeWhenCancelled = false,
-            Action? onFailureOrCancel = null)
+            Action? onFailureOrCancel = null,
+            string pillStatus = "Scanning over ADB…")
         {
-            operation?.Dispose();
-            operation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-            CancellationToken token = operation.Token;
+            var currentOperation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            operation = currentOperation;
+            CancellationToken token = currentOperation.Token;
+            busyPillStatus = pillStatus;
             SetBusy(true, activity);
             try
             {
@@ -1724,7 +1831,23 @@ namespace MusicBeePlugin
             }
             finally
             {
-                if (!IsDisposed)
+                if (ReferenceEquals(operation, currentOperation))
+                {
+                    operation = null;
+                }
+
+                currentOperation.Dispose();
+                if (IsDisposed)
+                {
+                    try
+                    {
+                        lifetime.Dispose();
+                    }
+                    catch (ObjectDisposedException)
+                    {
+                    }
+                }
+                else
                 {
                     SetBusy(false, "Ready");
                 }
@@ -1771,7 +1894,7 @@ namespace MusicBeePlugin
                     MessageBoxIcon.Warning);
                 if (answer == DialogResult.Yes)
                 {
-                    operation?.Cancel();
+                    CancelTokenSourceSafely(operation);
                 }
 
                 e.Cancel = true;
@@ -1782,13 +1905,11 @@ namespace MusicBeePlugin
             {
                 if (WindowState == FormWindowState.Normal)
                 {
-                    controller.UpdateSettings(s =>
-                    {
-                        s.WindowWidth = Width;
-                        s.WindowHeight = Height;
-                        s.SplitterDistance = splitContainer.SplitterDistance;
-                        s.ShowFilePaths = showPathsCheck.Checked;
-                    });
+                    controller.SaveLayoutSettings(
+                        Width,
+                        Height,
+                        splitContainer.SplitterDistance,
+                        showPathsCheck.Checked);
                 }
             }
             catch (Exception)
@@ -1796,17 +1917,39 @@ namespace MusicBeePlugin
             }
 
             SaveReviewDrafts();
-            lifetime.Cancel();
-            operation?.Cancel();
+            CancelTokenSourceSafely(lifetime);
+            CancelTokenSourceSafely(operation);
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                operation?.Dispose();
-                lifetime.Dispose();
+                playlistSearchTimer.Stop();
+                trackSearchTimer.Stop();
+                orderSearchTimer.Stop();
+                CancelTokenSourceSafely(lifetime);
+                CancelTokenSourceSafely(operation);
+            }
+
+            base.Dispose(disposing);
+
+            if (disposing)
+            {
+                playlistSearchTimer.Dispose();
+                trackSearchTimer.Dispose();
+                orderSearchTimer.Dispose();
+                if (!busy)
+                {
+                    lifetime.Dispose();
+                }
+
                 toolTip.Dispose();
+                ShmembeeDrawing.ClearAndDisposeMenuItems(refreshMenu);
+                ShmembeeDrawing.ClearAndDisposeMenuItems(bulkPlaylistsMenu);
+                ShmembeeDrawing.ClearAndDisposeMenuItems(playlistContextMenu);
+                ShmembeeDrawing.ClearAndDisposeMenuItems(massToggleMenu);
+                ShmembeeDrawing.ClearAndDisposeMenuItems(trackContextMenu);
                 refreshMenu.Dispose();
                 bulkPlaylistsMenu.Dispose();
                 playlistContextMenu.Dispose();
@@ -1814,8 +1957,6 @@ namespace MusicBeePlugin
                 trackContextMenu.Dispose();
                 theme.Dispose();
             }
-
-            base.Dispose(disposing);
         }
     }
 }

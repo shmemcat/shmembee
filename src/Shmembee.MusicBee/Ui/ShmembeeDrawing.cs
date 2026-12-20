@@ -4,7 +4,6 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Globalization;
 using System.IO;
-using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -14,6 +13,26 @@ namespace MusicBeePlugin
     internal static class ShmembeeDrawing
     {
         private const int EmSetCueBanner = 0x1501;
+        private static readonly char[] TokenSeparators =
+        {
+            ' ', '-', '_', '.', '(', ')', '[', ']', '/', '\\', '&', ',', '\'', '"'
+        };
+
+        public static void ClearAndDisposeMenuItems(ContextMenuStrip menu)
+        {
+            if (menu == null || menu.Items.Count == 0)
+            {
+                return;
+            }
+
+            var removed = new ToolStripItem[menu.Items.Count];
+            menu.Items.CopyTo(removed, 0);
+            menu.Items.Clear();
+            foreach (ToolStripItem item in removed)
+            {
+                item.Dispose();
+            }
+        }
 
         public static void EnableDoubleBuffering(Control control)
         {
@@ -240,6 +259,15 @@ namespace MusicBeePlugin
         {
             string fileName = Path.GetFileNameWithoutExtension(sourcePath ?? string.Empty);
             HashSet<string> sourceTokens = Tokenize(fileName);
+            return ComputeMatchScore(sourcePath ?? string.Empty, fileName, sourceTokens, candidate);
+        }
+
+        public static int ComputeMatchScore(
+            string sourcePath,
+            string sourceFileName,
+            HashSet<string> sourceTokens,
+            TrackDisplayInfo candidate)
+        {
             if (sourceTokens.Count == 0)
             {
                 return 0;
@@ -258,16 +286,24 @@ namespace MusicBeePlugin
                 return 0;
             }
 
-            int overlap = sourceTokens.Count(candidateTokens.Contains);
+            int overlap = 0;
+            foreach (string token in sourceTokens)
+            {
+                if (candidateTokens.Contains(token))
+                {
+                    overlap++;
+                }
+            }
+
             int score = (overlap * 100) / Math.Max(1, sourceTokens.Count);
             if (!string.IsNullOrWhiteSpace(candidate.Title)
-                && fileName.IndexOf(candidate.Title, StringComparison.OrdinalIgnoreCase) >= 0)
+                && sourceFileName.IndexOf(candidate.Title, StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 score += 35;
             }
 
             if (!string.IsNullOrWhiteSpace(candidate.Artist)
-                && (sourcePath ?? string.Empty).IndexOf(candidate.Artist, StringComparison.OrdinalIgnoreCase) >= 0)
+                && sourcePath.IndexOf(candidate.Artist, StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 score += 20;
             }
@@ -275,7 +311,7 @@ namespace MusicBeePlugin
             return score;
         }
 
-        private static HashSet<string> Tokenize(string value)
+        public static HashSet<string> Tokenize(string value)
         {
             var tokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (string.IsNullOrWhiteSpace(value))
@@ -283,11 +319,7 @@ namespace MusicBeePlugin
                 return tokens;
             }
 
-            char[] separators =
-            {
-                ' ', '-', '_', '.', '(', ')', '[', ']', '/', '\\', '&', ',', '\'', '"'
-            };
-            foreach (string raw in value.Split(separators, StringSplitOptions.RemoveEmptyEntries))
+            foreach (string raw in value.Split(TokenSeparators, StringSplitOptions.RemoveEmptyEntries))
             {
                 if (raw.Length >= 2 && !int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out _))
                 {

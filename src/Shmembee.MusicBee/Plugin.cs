@@ -36,11 +36,14 @@ namespace MusicBeePlugin
             about.ReceiveNotifications = ReceiveNotificationFlags.StartupOnly;
             about.ConfigurationPanelHeight = 0;
 
-            string storagePath = mbApiInterface.Setting_GetPersistentStoragePath == null
+            string? hostStoragePath = mbApiInterface.Setting_GetPersistentStoragePath == null
+                ? null
+                : mbApiInterface.Setting_GetPersistentStoragePath();
+            string storagePath = string.IsNullOrWhiteSpace(hostStoragePath)
                 ? Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                     "MusicBee")
-                : mbApiInterface.Setting_GetPersistentStoragePath();
+                : hostStoragePath!.Trim();
             pluginStoragePath = Path.Combine(storagePath, "Shmembee");
             Directory.CreateDirectory(pluginStoragePath);
             logPath = Path.Combine(pluginStoragePath, "lifecycle.log");
@@ -115,27 +118,39 @@ namespace MusicBeePlugin
                 string storagePath = pluginStoragePath
                     ?? throw new InvalidOperationException(
                         "MusicBee did not provide a persistent storage path.");
-                shmembeeForm = new ShmembeeForm(
-                    new PlaylistSyncController(
-                        mbApiInterface,
-                        storagePath),
-                    MusicBeeTheme.FromApi(mbApiInterface),
-                    storagePath);
-                shmembeeForm.FormClosed += (_, _) =>
+                ShmembeeForm? createdForm = null;
+                try
                 {
-                    shmembeeForm?.Dispose();
-                    shmembeeForm = null;
-                };
-                IntPtr ownerHandle = mbApiInterface.MB_GetWindowHandle == null
-                    ? IntPtr.Zero
-                    : mbApiInterface.MB_GetWindowHandle();
-                if (ownerHandle == IntPtr.Zero)
-                {
-                    shmembeeForm.Show();
+                    createdForm = new ShmembeeForm(
+                        new PlaylistSyncController(
+                            mbApiInterface,
+                            storagePath),
+                        MusicBeeTheme.FromApi(mbApiInterface),
+                        storagePath);
+                    createdForm.FormClosed += (_, _) =>
+                    {
+                        ShmembeeForm? closed = shmembeeForm;
+                        shmembeeForm = null;
+                        closed?.Dispose();
+                    };
+                    IntPtr ownerHandle = mbApiInterface.MB_GetWindowHandle == null
+                        ? IntPtr.Zero
+                        : mbApiInterface.MB_GetWindowHandle();
+                    if (ownerHandle == IntPtr.Zero)
+                    {
+                        createdForm.Show();
+                    }
+                    else
+                    {
+                        createdForm.Show(new NativeWindowOwner(ownerHandle));
+                    }
+
+                    shmembeeForm = createdForm;
+                    createdForm = null;
                 }
-                else
+                finally
                 {
-                    shmembeeForm.Show(new NativeWindowOwner(ownerHandle));
+                    createdForm?.Dispose();
                 }
             }
             catch (Exception exception)

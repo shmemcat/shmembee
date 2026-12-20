@@ -5,6 +5,7 @@ using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Xml;
 using Shmembee.Application.Desktop;
+using Shmembee.Core.Paths;
 using Shmembee.Infrastructure.Persistence;
 
 namespace Shmembee.Infrastructure.Settings
@@ -13,7 +14,6 @@ namespace Shmembee.Infrastructure.Settings
     public sealed class DesktopSettings
     {
         public const string DefaultDeviceName = "MLE S24U";
-        public const string DefaultStorageName = "Internal storage";
         public const string DefaultPlaylistFolder = "gmmp/playlists";
         public const string DefaultPhoneMediaFolder = "Music";
         public const string DefaultPostSyncBackupPath =
@@ -27,7 +27,6 @@ namespace Shmembee.Infrastructure.Settings
         public DesktopSettings()
         {
             DeviceName = DefaultDeviceName;
-            StorageName = DefaultStorageName;
             PlaylistFolder = DefaultPlaylistFolder;
             PhoneMediaFolder = DefaultPhoneMediaFolder;
             TimeoutSeconds = 300;
@@ -44,9 +43,6 @@ namespace Shmembee.Infrastructure.Settings
 
         [DataMember(Order = 1)]
         public string DeviceName { get; set; }
-
-        [DataMember(Order = 2)]
-        public string StorageName { get; set; }
 
         [DataMember(Order = 3)]
         public string PlaylistFolder { get; set; }
@@ -168,6 +164,7 @@ namespace Shmembee.Infrastructure.Settings
 
     public sealed class DesktopSettingsStore
     {
+        private readonly object gate = new object();
         private readonly string settingsPath;
 
         public DesktopSettingsStore(string settingsPath)
@@ -180,28 +177,39 @@ namespace Shmembee.Infrastructure.Settings
             this.settingsPath = Path.GetFullPath(settingsPath);
         }
 
-        public DesktopSettings Load()
-        {
-            if (!File.Exists(settingsPath))
-            {
-                return new DesktopSettings();
-            }
+        public string? LastQuarantinedCorruptPath { get; private set; }
 
-            try
+        public DesktopSettings Load() => Load(out _);
+
+        public DesktopSettings Load(out string? quarantinedCorruptPath)
+        {
+            lock (gate)
             {
-                using (MemoryStream stream = AtomicFileWriter.OpenJsonReadStream(settingsPath))
+                quarantinedCorruptPath = null;
+                LastQuarantinedCorruptPath = null;
+                if (!File.Exists(settingsPath))
                 {
-                    var serializer = new DataContractJsonSerializer(typeof(DesktopSettings));
-                    var settings = serializer.ReadObject(stream) as DesktopSettings;
-                    return settings == null ? new DesktopSettings() : Validate(settings);
+                    return new DesktopSettings();
                 }
-            }
-            catch (Exception exception) when (
-                exception is SerializationException
-                || exception is XmlException
-                || exception is InvalidDataContractException)
-            {
-                return new DesktopSettings();
+
+                try
+                {
+                    using (MemoryStream stream = AtomicFileWriter.OpenJsonReadStream(settingsPath))
+                    {
+                        var serializer = new DataContractJsonSerializer(typeof(DesktopSettings));
+                        var settings = serializer.ReadObject(stream) as DesktopSettings;
+                        return settings == null ? new DesktopSettings() : Validate(settings);
+                    }
+                }
+                catch (Exception exception) when (
+                    exception is SerializationException
+                    || exception is XmlException
+                    || exception is InvalidDataContractException)
+                {
+                    quarantinedCorruptPath = AtomicFileWriter.QuarantineCorruptFile(settingsPath);
+                    LastQuarantinedCorruptPath = quarantinedCorruptPath;
+                    return new DesktopSettings();
+                }
             }
         }
 
@@ -213,13 +221,17 @@ namespace Shmembee.Infrastructure.Settings
             }
 
             DesktopSettings validated = Validate(settings);
-            AtomicFileWriter.Write(
-                settingsPath,
-                stream =>
-                {
-                    var serializer = new DataContractJsonSerializer(typeof(DesktopSettings));
-                    serializer.WriteObject(stream, validated);
-                });
+            lock (gate)
+            {
+                AtomicFileWriter.Write(
+                    settingsPath,
+                    stream =>
+                    {
+                        var serializer = new DataContractJsonSerializer(typeof(DesktopSettings));
+                        serializer.WriteObject(stream, validated);
+                    });
+            }
+
             return validated;
         }
 
@@ -230,9 +242,6 @@ namespace Shmembee.Infrastructure.Settings
                 DeviceName = OptionalOrDefault(
                     settings.DeviceName,
                     DesktopSettings.DefaultDeviceName),
-                StorageName = OptionalOrDefault(
-                    settings.StorageName,
-                    DesktopSettings.DefaultStorageName),
                 PlaylistFolder = ValidFolderOrDefault(
                     settings.PlaylistFolder,
                     DesktopSettings.DefaultPlaylistFolder),
@@ -305,7 +314,7 @@ namespace Shmembee.Infrastructure.Settings
             IEnumerable<PlaylistAssociation>? associations)
         {
             var result = new List<PlaylistAssociation>();
-            var playlistIds = new HashSet<string>(StringComparer.Ordinal);
+            var playlistIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (associations == null)
             {
                 return result;
@@ -420,19 +429,7 @@ namespace Shmembee.Infrastructure.Settings
             return folder;
         }
 
-        private static bool IsSafeBackingName(string? value)
-        {
-            if (string.IsNullOrWhiteSpace(value))
-            {
-                return false;
-            }
-
-            string name = value!.Trim();
-            string extension = Path.GetExtension(name);
-            return string.Equals(Path.GetFileName(name), name, StringComparison.Ordinal)
-                && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0
-                && (string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase));
-        }
+        private static bool IsSafeBackingName(string? value) =>
+            PlaylistFileNameRules.IsValidBackingName(value?.Trim());
     }
 }

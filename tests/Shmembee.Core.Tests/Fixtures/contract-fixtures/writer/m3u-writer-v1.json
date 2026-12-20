@@ -6,11 +6,20 @@
     { "name": "canonical", "rationale": "Order and duplicates are retained with LF and trailing LF.", "paths": ["/storage/emulated/0/Music/A.mp3", "/storage/emulated/0/Music/B.mp3"], "includeTrailingNewline": true, "output": "writer/bytes/canonical.m3u" },
     { "name": "trim-and-slashes", "rationale": "Records are trimmed and backslashes become forward slashes.", "paths": [" Music\\A.mp3 "], "includeTrailingNewline": true, "output": "writer/bytes/trim-and-slashes.m3u" },
     { "name": "no-trailing-newline", "rationale": "The optional trailing newline can be disabled.", "paths": ["Music/A.mp3"], "includeTrailingNewline": false, "output": "writer/bytes/no-trailing-newline.m3u" },
-    { "name": "prefix-and-already-prefixed", "rationale": "Prefix is normalized once and detected case-insensitively.", "paths": ["Music/A.mp3", "/STORAGE/EMULATED/0/Music/B.mp3"], "prefix": " /storage/emulated/0/ ", "includeTrailingNewline": true, "output": "writer/bytes/prefixed.m3u" }
+    { "name": "prefix-and-already-prefixed", "rationale": "Prefix is normalized once and detected case-insensitively.", "paths": ["Music/A.mp3", "/STORAGE/EMULATED/0/Music/B.mp3"], "prefix": " /storage/emulated/0/ ", "includeTrailingNewline": true, "output": "writer/bytes/prefixed.m3u" },
+    { "name": "nfc-normalization", "rationale": "Entries and prefix are NFC-normalized before UTF-8 emission.", "paths": ["Music/Cafe\u0301.mp3"], "prefix": "/storage/emulated/0", "includeTrailingNewline": true, "output": "writer/bytes/nfc.m3u" },
+    { "name": "root-slash-prefix", "rationale": "A slash-only prefix '/' prepends a single leading slash without duplicating it.", "paths": ["Music/A.mp3", "/Music/B.mp3"], "prefix": "/", "includeTrailingNewline": true, "output": "writer/bytes/root-slash-prefix.m3u" }
   ],
   "rejections": [
     { "name": "blank", "rationale": "Blank paths are unsafe records.", "path": " ", "errorCode": "blank-path" },
     { "name": "cr", "rationale": "CR injection is rejected.", "path": "Music/A\rB.mp3", "errorCode": "line-break" },
-    { "name": "lf", "rationale": "LF injection is rejected.", "path": "Music/A\nB.mp3", "errorCode": "line-break" }
+    { "name": "lf", "rationale": "LF injection is rejected.", "path": "Music/A\nB.mp3", "errorCode": "line-break" },
+    { "name": "nul", "rationale": "NUL byte injection is rejected.", "path": "Music/A\u0000B.mp3", "errorCode": "nul-byte" },
+    { "name": "slash-only", "rationale": "Slash-only paths collapse to empty and are rejected.", "path": "////", "errorCode": "slash-only" }
+  ],
+  "prefixRejections": [
+    { "name": "prefix-cr", "rationale": "CR injection in prefix is rejected.", "prefix": "/storage\r/0", "errorCode": "line-break" },
+    { "name": "prefix-lf", "rationale": "LF injection in prefix is rejected.", "prefix": "/storage\n/0", "errorCode": "line-break" },
+    { "name": "prefix-nul", "rationale": "NUL byte in prefix is rejected.", "prefix": "/storage\u0000/0", "errorCode": "nul-byte" }
   ]
 }

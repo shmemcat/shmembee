@@ -5,20 +5,13 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using Shmembee.Application.Ports;
+using Shmembee.Core.Paths;
 
 namespace Shmembee.Infrastructure.Playlists
 {
     public sealed class MusicBeePlaylistBackup
     {
         private const int MaximumBaseFileNameLength = 80;
-        private static readonly HashSet<string> ReservedDeviceNames = new HashSet<string>(
-            new[]
-            {
-                "CON", "PRN", "AUX", "NUL",
-                "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
-            },
-            StringComparer.OrdinalIgnoreCase);
         private static readonly UTF8Encoding Utf8WithoutBom = new UTF8Encoding(false);
         private static readonly char[] LineBreaks = { '\r', '\n' };
         private readonly Func<IReadOnlyList<MusicPlaylist>> readPlaylists;
@@ -156,8 +149,7 @@ namespace Shmembee.Infrastructure.Playlists
                 }
             }
 
-            string deviceStem = value.Split('.')[0].TrimEnd(' ');
-            if (ReservedDeviceNames.Contains(deviceStem))
+            if (PlaylistFileNameRules.IsReservedDeviceName(value))
             {
                 value = "_" + value;
             }

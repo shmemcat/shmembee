@@ -102,6 +102,16 @@ namespace MusicBeePlugin
             Color background = Color.FromArgb(24, 26, 28);
             Color foreground = Color.FromArgb(232, 234, 236);
             Color surface = Color.FromArgb(34, 37, 40);
+            Font font;
+            using (Font fallbackFont = SystemFonts.MessageBoxFont)
+            {
+                font = new Font(
+                    fallbackFont.FontFamily,
+                    Math.Max(fallbackFont.Size, 9F),
+                    FontStyle.Regular,
+                    GraphicsUnit.Point);
+            }
+
             return new MusicBeeTheme(
                 background,
                 surface,
@@ -114,11 +124,7 @@ namespace MusicBeePlugin
                 Color.FromArgb(112, 117, 121),
                 Color.FromArgb(91, 118, 133),
                 false,
-                new Font(
-                    SystemFonts.MessageBoxFont.FontFamily,
-                    Math.Max(SystemFonts.MessageBoxFont.Size, 9F),
-                    FontStyle.Regular,
-                    GraphicsUnit.Point));
+                font);
         }
 
         public static MusicBeeTheme FromApi(Plugin.MusicBeeApiInterface api)
@@ -173,14 +179,27 @@ namespace MusicBeePlugin
                 Blend(surface, accent, 0.2F));
             bool windowBordersSkinned = api.Setting_IsWindowBordersSkinned != null
                 && api.Setting_IsWindowBordersSkinned();
-            Font sourceFont = api.Setting_GetDefaultFont == null
-                ? SystemFonts.MessageBoxFont
-                : api.Setting_GetDefaultFont();
-            Font font = new Font(
-                sourceFont.FontFamily,
-                Math.Max(sourceFont.Size, 9F),
-                sourceFont.Style,
-                GraphicsUnit.Point);
+            Font? hostFont = api.Setting_GetDefaultFont?.Invoke();
+            Font font;
+            if (hostFont != null)
+            {
+                font = new Font(
+                    hostFont.FontFamily,
+                    Math.Max(hostFont.Size, 9F),
+                    hostFont.Style,
+                    GraphicsUnit.Point);
+            }
+            else
+            {
+                using (Font fallbackFont = SystemFonts.MessageBoxFont)
+                {
+                    font = new Font(
+                        fallbackFont.FontFamily,
+                        Math.Max(fallbackFont.Size, 9F),
+                        fallbackFont.Style,
+                        GraphicsUnit.Point);
+                }
+            }
             return new MusicBeeTheme(
                 background,
                 surface,

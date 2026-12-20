@@ -5,6 +5,7 @@ using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Xml;
 using Shmembee.Core.Paths;
+using Shmembee.Core.Resolution;
 
 namespace Shmembee.Infrastructure.Persistence
 {
@@ -23,11 +24,11 @@ namespace Shmembee.Infrastructure.Persistence
             this.path = Path.GetFullPath(path);
         }
 
-        public IReadOnlyDictionary<string, string> Load()
+        public ApprovedTrackMappings Load()
         {
             lock (gate)
             {
-                return LoadCore();
+                return new ApprovedTrackMappings(LoadCore());
             }
         }
 
@@ -112,7 +113,7 @@ namespace Shmembee.Infrastructure.Persistence
                 || exception is InvalidDataContractException
                 || exception is ArgumentException)
             {
-                QuarantineCorruptFile();
+                AtomicFileWriter.QuarantineCorruptFile(path);
             }
 
             return matches;
@@ -124,27 +125,6 @@ namespace Shmembee.Infrastructure.Persistence
                 path,
                 stream => new DataContractJsonSerializer(typeof(Dictionary<string, string>))
                     .WriteObject(stream, matches));
-        }
-
-        private void QuarantineCorruptFile()
-        {
-            try
-            {
-                string backup = path + ".corrupt-" + DateTime.UtcNow.ToString(
-                    "yyyyMMdd-HHmmss",
-                    System.Globalization.CultureInfo.InvariantCulture)
-                    + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
-                if (File.Exists(path) && !File.Exists(backup))
-                {
-                    File.Move(path, backup);
-                }
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
         }
     }
 }

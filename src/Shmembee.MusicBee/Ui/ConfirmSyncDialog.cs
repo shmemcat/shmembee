@@ -92,6 +92,7 @@ namespace MusicBeePlugin
                 Text = "Review the exact changes before writing to MusicBee and " + deviceName + ".",
                 Font = theme.SmallFont,
                 AutoSize = true,
+                UseMnemonic = false,
                 Dock = DockStyle.Top,
                 Padding = new Padding(0, 4, 0, 12)
             };
@@ -226,6 +227,7 @@ namespace MusicBeePlugin
                     Text = item.DisplayName + (item.IsAutoPlaylist ? "  [AUTO]" : string.Empty),
                     Font = theme.BoldFont,
                     AutoSize = true,
+                    UseMnemonic = false,
                     Margin = new Padding(0, 4, 8, 4)
                 };
                 var detailLabel = new Label

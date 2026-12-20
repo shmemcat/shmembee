@@ -64,6 +64,9 @@
       ]
     },
     { "name": "malformed-utf8", "rationale": "Malformed input fails strict decoding.", "input": "parser/bytes/malformed-utf8.m3u", "errorCode": "malformed-encoding" },
+    { "name": "malformed-utf16le", "rationale": "Malformed UTF-16LE with BOM fails strict decoding.", "input": "parser/bytes/malformed-utf16le.m3u", "errorCode": "malformed-encoding" },
+    { "name": "malformed-utf32le", "rationale": "Malformed UTF-32LE with BOM fails strict decoding.", "input": "parser/bytes/malformed-utf32le.m3u", "errorCode": "malformed-encoding" },
+    { "name": "extinf-whitespace-duration", "rationale": "ASCII whitespace around EXTINF duration is trimmed before integer parsing.", "input": "parser/bytes/extinf-whitespace-duration.m3u", "records": [{ "line": 2, "source": "Music/spaced.mp3", "normalized": "Music/spaced.mp3", "duration": 123, "title": "Title" }] },
     { "name": "normalized-empty", "rationale": "A production record that normalizes empty is a typed parser failure.", "input": "parser/bytes/normalized-empty.m3u", "errorCode": "normalized-path-empty", "errorLine": 1 }
   ]
 }

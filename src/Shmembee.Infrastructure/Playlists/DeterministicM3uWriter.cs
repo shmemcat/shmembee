@@ -1,15 +1,15 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Text;
+using Shmembee.Core.Paths;
 
 namespace Shmembee.Infrastructure.Playlists
 {
     public sealed class DeterministicM3uWriter
     {
         private static readonly UTF8Encoding Utf8WithoutBom = new UTF8Encoding(false);
-        private static readonly char[] LineBreaks = { '\r', '\n' };
+        private static readonly char[] ForbiddenChars = { '\r', '\n', '\0' };
         private readonly bool includeTrailingNewline;
         private readonly string pathPrefix;
 
@@ -18,10 +18,28 @@ namespace Shmembee.Infrastructure.Playlists
             string? pathPrefix = null)
         {
             this.includeTrailingNewline = includeTrailingNewline;
-            this.pathPrefix = string.IsNullOrWhiteSpace(pathPrefix)
-                ? string.Empty
-                : pathPrefix!.Trim().Replace('\\', '/').TrimEnd('/') + "/";
+            if (TrackPathNormalizer.IsNullOrAsciiWhiteSpace(pathPrefix))
+            {
+                this.pathPrefix = string.Empty;
+            }
+            else
+            {
+                if (pathPrefix!.IndexOfAny(ForbiddenChars) >= 0)
+                {
+                    throw new ArgumentException(
+                        "Playlist path prefix cannot contain line breaks or NUL characters.",
+                        nameof(pathPrefix));
+                }
+
+                string normalizedPrefix = TrackPathNormalizer.TrimAsciiWhitespace(pathPrefix)
+                    .Replace('\\', '/')
+                    .Normalize(NormalizationForm.FormC);
+                string trimmedEnd = normalizedPrefix.TrimEnd('/');
+                this.pathPrefix = trimmedEnd.Length == 0 ? "/" : trimmedEnd + "/";
+            }
         }
+
+        public string PathPrefix => pathPrefix;
 
         public byte[] Write(IEnumerable<string> orderedPhonePaths)
         {
@@ -43,24 +61,38 @@ namespace Shmembee.Infrastructure.Playlists
 
         private string NormalizeLine(string value)
         {
-            if (string.IsNullOrWhiteSpace(value))
+            if (TrackPathNormalizer.IsNullOrAsciiWhiteSpace(value))
             {
                 throw new ArgumentException(
                     "Playlist paths cannot be empty.",
                     nameof(value));
             }
 
-            if (value.IndexOfAny(LineBreaks) >= 0)
+            if (value.IndexOfAny(ForbiddenChars) >= 0)
             {
                 throw new ArgumentException(
-                    "Playlist paths cannot contain line breaks.",
+                    "Playlist paths cannot contain line breaks or NUL characters.",
                     nameof(value));
             }
 
-            string normalized = value.Trim().Replace('\\', '/').Normalize(NormalizationForm.FormC);
+            string normalized = TrackPathNormalizer.TrimAsciiWhitespace(value)
+                .Replace('\\', '/')
+                .Normalize(NormalizationForm.FormC);
+            if (normalized.Trim('/').Length == 0)
+            {
+                throw new ArgumentException(
+                    "Playlist paths cannot contain only path separators.",
+                    nameof(value));
+            }
+
             if (pathPrefix.Length == 0)
             {
                 return normalized;
+            }
+
+            if (pathPrefix == "/")
+            {
+                return normalized[0] == '/' ? normalized : "/" + normalized;
             }
 
             string prefixWithoutSlash = pathPrefix.TrimEnd('/');
@@ -70,7 +102,76 @@ namespace Shmembee.Infrastructure.Playlists
                 return normalized;
             }
 
+            // Preserve non-primary Android /storage/<volume>/... paths without double-prefixing.
+            if (pathPrefix.StartsWith("/storage/", StringComparison.OrdinalIgnoreCase))
+            {
+                if (IsAbsoluteAndroidStoragePath(normalized))
+                {
+                    return normalized;
+                }
+
+                if (IsRelativeAndroidStoragePath(normalized))
+                {
+                    return "/" + normalized;
+                }
+            }
+
             return pathPrefix + normalized.TrimStart('/');
+        }
+
+        private static bool IsAbsoluteAndroidStoragePath(string value)
+        {
+            if (!value.StartsWith("/storage/", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            int nextSlash = value.IndexOf('/', "/storage/".Length);
+            return nextSlash > "/storage/".Length && nextSlash < value.Length - 1;
+        }
+
+        private static bool IsRelativeAndroidStoragePath(string value)
+        {
+            if (!value.StartsWith("storage/", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            int nextSlash = value.IndexOf('/', "storage/".Length);
+            if (nextSlash <= "storage/".Length || nextSlash >= value.Length - 1)
+            {
+                return false;
+            }
+
+            string volumeSegment = value.Substring("storage/".Length, nextSlash - "storage/".Length);
+            return IsRemovableVolumeId(volumeSegment);
+        }
+
+        private static bool IsRemovableVolumeId(string segment)
+        {
+            if (segment.Length != 9 || segment[4] != '-')
+            {
+                return false;
+            }
+
+            for (int index = 0; index < segment.Length; index++)
+            {
+                if (index == 4)
+                {
+                    continue;
+                }
+
+                char ch = segment[index];
+                bool isHex = (ch >= '0' && ch <= '9')
+                    || (ch >= 'a' && ch <= 'f')
+                    || (ch >= 'A' && ch <= 'F');
+                if (!isHex)
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
     }
 }

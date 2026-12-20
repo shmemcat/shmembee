@@ -11,7 +11,15 @@
     { "name": "sdcard-not-alias", "rationale": "The /sdcard alias has no special meaning.", "input": "/sdcard/Music/A.mp3", "expected": "sdcard/Music/A.mp3" },
     { "name": "uri-not-decoded", "rationale": "URI syntax and percent escapes are not interpreted.", "input": "content://media/Music%20A.mp3", "expected": "content:/media/Music%20A.mp3" },
     { "name": "arbitrary-absolute-root", "rationale": "A remaining leading slash is removed by empty-segment collapse.", "input": "/other/root/A.mp3", "expected": "other/root/A.mp3" },
-    { "name": "case-preserved", "rationale": "Normalization does not fold case.", "input": "MUSIC/A.MP3", "expected": "MUSIC/A.MP3" }
+    { "name": "case-preserved", "rationale": "Normalization does not fold case.", "input": "MUSIC/A.MP3", "expected": "MUSIC/A.MP3" },
+    { "name": "primary-root-without-leading-slash", "rationale": "Collapse-then-strip strips storage/emulated/0/ even without a leading slash.", "input": "storage/emulated/0/Music/A.mp3", "expected": "Music/A.mp3" },
+    { "name": "primary-root-after-leading-dot", "rationale": "Collapse-then-strip removes ./ before stripping the primary root.", "input": "./storage/emulated/0/Music/A.mp3", "expected": "Music/A.mp3" },
+    { "name": "primary-root-double-leading-slash", "rationale": "Collapse-then-strip collapses leading slashes before stripping the primary root.", "input": "//storage/emulated/0/Music/A.mp3", "expected": "Music/A.mp3" },
+    { "name": "primary-root-internal-double-slash", "rationale": "Collapse-then-strip collapses repeated internal slashes before stripping the primary root.", "input": "/storage//emulated/0/Music/A.mp3", "expected": "Music/A.mp3" },
+    { "name": "primary-root-internal-dot", "rationale": "Collapse-then-strip drops . segments before stripping the primary root.", "input": "/storage/./emulated/0/Music/A.mp3", "expected": "Music/A.mp3" },
+    { "name": "primary-root-parent-escape", "rationale": "Collapse-then-strip resolves .. before stripping, so escaping primary root does not strip it.", "input": "/storage/emulated/0/../other/A.mp3", "expected": "storage/emulated/other/A.mp3" },
+    { "name": "primary-root-only", "rationale": "Exact primary root collapses to empty.", "input": "/storage/emulated/0/", "expected": "" },
+    { "name": "nbsp-preserved", "rationale": "Only ASCII whitespace (SP, HT, LF, VT, FF, CR) is trimmed; Unicode NBSP (U+00A0) is preserved consistently.", "input": "\u00A0Music/A.mp3\u00A0", "expected": "\u00A0Music/A.mp3\u00A0" }
   ],
   "comparison": [
     { "rationale": "Case folding is an explicit policy.", "leftVolume": "primary", "left": "Music/A.mp3", "rightVolume": "primary", "right": "music/a.mp3", "policy": "INSENSITIVE", "matches": true },

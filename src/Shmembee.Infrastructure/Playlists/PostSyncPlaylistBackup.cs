@@ -4,19 +4,12 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using Shmembee.Application.Ports;
+using Shmembee.Core.Paths;
 
 namespace Shmembee.Infrastructure.Playlists
 {
     public sealed class PostSyncPlaylistBackup
     {
-        private static readonly HashSet<string> ReservedDeviceNames = new HashSet<string>(
-            new[]
-            {
-                "CON", "PRN", "AUX", "NUL",
-                "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-                "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
-            },
-            StringComparer.OrdinalIgnoreCase);
         private readonly IPhonePlaylistSnapshotReader snapshotReader;
         private readonly string rootDirectory;
         private readonly Func<DateTimeOffset> now;
@@ -128,15 +121,7 @@ namespace Shmembee.Infrastructure.Playlists
                     "The phone returned an empty playlist name.");
             }
 
-            string extension = Path.GetExtension(backingName);
-            string baseName = Path.GetFileNameWithoutExtension(backingName);
-            string deviceStem = backingName.Split('.')[0].TrimEnd(' ');
-            if (!string.Equals(Path.GetFileName(backingName), backingName, StringComparison.Ordinal)
-                || string.IsNullOrWhiteSpace(baseName)
-                || backingName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0
-                || ReservedDeviceNames.Contains(deviceStem)
-                || (!string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
-                    && !string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase))
+            if (!PlaylistFileNameRules.IsValidBackingName(backingName)
                 || !names.Add(backingName))
             {
                 throw new InvalidDataException(

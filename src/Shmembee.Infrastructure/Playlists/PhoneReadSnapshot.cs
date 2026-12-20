@@ -47,8 +47,10 @@ namespace Shmembee.Infrastructure.Playlists
                     .ToList()
                     .AsReadOnly();
                 cancellationToken.ThrowIfCancellationRequested();
-                IReadOnlyList<PhonePlaylistContent> files = playlistReader
-                    .ReadPlaylistSnapshot()
+                IReadOnlyList<PhonePlaylistContent> files = (
+                    playlistReader is ICancellablePhonePlaylistSnapshotReader cancellablePlaylists
+                        ? cancellablePlaylists.ReadPlaylistSnapshot(cancellationToken)
+                        : playlistReader.ReadPlaylistSnapshot())
                     .Select(Clone)
                     .ToList()
                     .AsReadOnly();
@@ -84,12 +86,13 @@ namespace Shmembee.Infrastructure.Playlists
                     return;
                 }
 
+                // Existing entries are already private immutable buffers (Read/ReadPlaylistSnapshot
+                // defensively clone on output), so avoid O(K^2) copying of unmodified playlists.
                 List<PhonePlaylistContent> updated = existing.Playlists
                     .Where(item => !string.Equals(
                         item.BackingName,
                         backingName,
                         StringComparison.OrdinalIgnoreCase))
-                    .Select(Clone)
                     .ToList();
                 if (content != null)
                 {

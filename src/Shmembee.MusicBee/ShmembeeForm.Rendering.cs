@@ -188,6 +188,7 @@ namespace MusicBeePlugin
 
             string? targetRowId = selectedPlaylistRow?.RowId;
             suppressPlaylistSelectionEvent = true;
+            playlistGrid.SuspendLayout();
             try
             {
                 playlistGrid.Rows.Clear();
@@ -222,6 +223,7 @@ namespace MusicBeePlugin
             }
             finally
             {
+                playlistGrid.ResumeLayout();
                 suppressPlaylistSelectionEvent = false;
             }
 
@@ -263,34 +265,52 @@ namespace MusicBeePlugin
                 return;
             }
 
-            playlistGrid.ClearSelection();
-            playlistGrid.Rows[e.RowIndex].Selected = true;
-            playlistGrid.CurrentCell = playlistGrid.Rows[e.RowIndex].Cells[0];
             if (!(playlistGrid.Rows[e.RowIndex].Tag is HarnessPlaylistRow row))
             {
                 return;
             }
 
-            selectedPlaylistRow = row;
-            RenderDetailPane();
+            bool selectionChanged = !string.Equals(
+                selectedPlaylistRow?.RowId,
+                row.RowId,
+                StringComparison.Ordinal);
+            playlistGrid.ClearSelection();
+            playlistGrid.Rows[e.RowIndex].Selected = true;
+            playlistGrid.CurrentCell = playlistGrid.Rows[e.RowIndex].Cells[0];
+            if (selectionChanged && !string.Equals(selectedPlaylistRow?.RowId, row.RowId, StringComparison.Ordinal))
+            {
+                selectedPlaylistRow = row;
+                RenderDetailPane();
+            }
+
             ShowPlaylistContextMenu(row, Cursor.Position);
         }
 
         private void ShowPlaylistContextMenu(HarnessPlaylistRow row, Point screenLocation)
         {
-            playlistContextMenu.Items.Clear();
+            ShmembeeDrawing.ClearAndDisposeMenuItems(playlistContextMenu);
             bool hasDiff = row.Diff != null;
             bool ignored = controller.IsPlaylistIgnored(row.RowId);
 
             if (hasDiff && row.IsPaired)
             {
                 var push = new ToolStripMenuItem("Stage MB → Phone");
-                push.Click += (_, _) => StageSelectedAction(PlaylistLandingAction.TakeMusicBee);
+                push.Click += (_, _) =>
+                {
+                    if (row.IsAutoPlaylist)
+                    {
+                        StageSelectedAction(PlaylistLandingAction.TakeMusicBee);
+                    }
+                    else
+                    {
+                        ApplyMirrorPreset(PlaylistSide.MusicBee);
+                    }
+                };
                 var pull = new ToolStripMenuItem("Stage MB ← Phone")
                 {
                     Enabled = !row.IsAutoPlaylist
                 };
-                pull.Click += (_, _) => StageSelectedAction(PlaylistLandingAction.TakePhone);
+                pull.Click += (_, _) => ApplyMirrorPreset(PlaylistSide.Phone);
                 playlistContextMenu.Items.Add(push);
                 playlistContextMenu.Items.Add(pull);
             }
@@ -319,7 +339,7 @@ namespace MusicBeePlugin
                 }
 
                 var pair = new ToolStripMenuItem("Pair with another playlist…");
-                pair.Click += async (_, _) => await PairSelectedPlaylistAsync();
+                pair.Click += (_, _) => SafeRunAsync(PairSelectedPlaylistAsync);
                 playlistContextMenu.Items.Add(new ToolStripSeparator());
                 playlistContextMenu.Items.Add(pair);
             }
@@ -817,12 +837,13 @@ namespace MusicBeePlugin
 
         private void StageCustomDraft()
         {
-            if (selectedPlaylistRow == null || !selectedPlaylistRow.IsPaired || selectedPlaylistRow.IsAutoPlaylist)
+            if (selectedPlaylistRow?.Diff == null || !selectedPlaylistRow.IsPaired || selectedPlaylistRow.IsAutoPlaylist)
             {
                 return;
             }
 
             PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
+            MaterializeMirroredChoicesIfNeeded(selectedPlaylistRow, draft);
             draft.Action = PlaylistLandingAction.Custom;
             draft.IsConfirmed = true;
             draft.IsDeletion = false;
@@ -835,6 +856,84 @@ namespace MusicBeePlugin
             RenderPlaylistList();
             RenderDetailPane();
         }
+
+        private static void MaterializeMirroredChoicesIfNeeded(
+            HarnessPlaylistRow row,
+            PlaylistReviewDraft draft)
+        {
+            if (row.Diff == null
+                || !row.IsPaired
+                || (draft.Action != PlaylistLandingAction.TakeMusicBee
+                    && draft.Action != PlaylistLandingAction.TakePhone))
+            {
+                return;
+            }
+
+            PlaylistSide side = draft.Action == PlaylistLandingAction.TakeMusicBee
+                ? PlaylistSide.MusicBee
+                : PlaylistSide.Phone;
+            foreach (PlaylistOccurrence occ in row.Diff.Occurrences)
+            {
+                bool onSide = side == PlaylistSide.MusicBee
+                    ? occ.MusicBeeEntry != null
+                    : occ.PhoneEntry != null;
+                TryApplyKeepChoice(draft, occ, keep: onSide);
+            }
+
+            if (!draft.OrderSide.HasValue)
+            {
+                draft.OrderSide = side;
+            }
+        }
+
+        private static OccurrenceChoice EffectiveChoiceFor(
+            PlaylistOccurrence occ,
+            PlaylistReviewDraft draft,
+            bool isPaired)
+        {
+            if (isPaired && draft.IsConfirmed)
+            {
+                if (draft.Action == PlaylistLandingAction.TakeMusicBee)
+                {
+                    if (occ.MusicBeeEntry == null)
+                    {
+                        return OccurrenceChoice.Exclude;
+                    }
+
+                    return !occ.IsChoiceBlocked(OccurrenceChoice.MusicBee, out _)
+                        ? OccurrenceChoice.MusicBee
+                        : occ.Membership == OccurrenceMembership.Both
+                            && !occ.IsChoiceBlocked(OccurrenceChoice.Phone, out _)
+                            ? OccurrenceChoice.Phone
+                            : OccurrenceChoice.Exclude;
+                }
+
+                if (draft.Action == PlaylistLandingAction.TakePhone)
+                {
+                    if (occ.PhoneEntry == null)
+                    {
+                        return OccurrenceChoice.Exclude;
+                    }
+
+                    return !occ.IsChoiceBlocked(OccurrenceChoice.Phone, out _)
+                        ? OccurrenceChoice.Phone
+                        : occ.Membership == OccurrenceMembership.Both
+                            && !occ.IsChoiceBlocked(OccurrenceChoice.MusicBee, out _)
+                            ? OccurrenceChoice.MusicBee
+                            : OccurrenceChoice.Exclude;
+                }
+            }
+
+            return draft.ChoiceFor(occ);
+        }
+
+        private static IEnumerable<PlaylistOccurrenceDecision> EffectiveDecisionsFor(
+            IEnumerable<PlaylistOccurrence> occurrences,
+            PlaylistReviewDraft draft,
+            bool isPaired) =>
+            occurrences.Select(occ => new PlaylistOccurrenceDecision(
+                occ.Key,
+                EffectiveChoiceFor(occ, draft, isPaired)));
 
         private void UnstageSelectedPlaylist()
         {
@@ -905,7 +1004,7 @@ namespace MusicBeePlugin
 
         // ---------------- TRACKS TAB: FILTER, SORT, MASS-SELECT, PAINT ----------------
 
-        private void RenderTrackGrid()
+        private void RenderTrackGrid(bool pruneHiddenChecks = false)
         {
             HarnessPlaylistRow? row = selectedPlaylistRow;
             if (row?.Diff == null)
@@ -965,7 +1064,17 @@ namespace MusicBeePlugin
                     unmatched++;
                 }
 
-                items.Add(BuildTrackRowItem(occ, draft, isUnmatched));
+                items.Add(BuildTrackRowItem(occ, draft, isUnmatched, paired));
+            }
+
+            if ((activeCategoryFilter == TrackCategoryFilter.AddedMusicBee && (!paired || addedMb == 0))
+                || (activeCategoryFilter == TrackCategoryFilter.AddedPhone && (!paired || addedPhone == 0))
+                || (activeCategoryFilter == TrackCategoryFilter.Removed && (!paired || removed == 0))
+                || (activeCategoryFilter == TrackCategoryFilter.PathUpdated && (!paired || pathFix == 0))
+                || (activeCategoryFilter == TrackCategoryFilter.Unmatched && unmatched == 0)
+                || (activeCategoryFilter == TrackCategoryFilter.AllTracks && !paired))
+            {
+                activeCategoryFilter = TrackCategoryFilter.All;
             }
 
             UpdateCategoryChips(paired, allOccurrences.Count, diffCount, addedMb, addedPhone, removed, pathFix, unmatched);
@@ -1018,29 +1127,39 @@ namespace MusicBeePlugin
             query = ApplyTrackSort(query, paired);
             visibleTrackItems = query.ToList();
 
-            // Prune checked keys that no longer exist on this playlist
-            var validKeys = new HashSet<string>(allOccurrences.Select(o => o.Key), StringComparer.Ordinal);
+            // Prune checked keys that no longer exist on this playlist (and hidden rows when filtering).
+            var validKeys = pruneHiddenChecks
+                ? new HashSet<string>(visibleTrackItems.Select(i => i.Occurrence.Key), StringComparer.Ordinal)
+                : new HashSet<string>(allOccurrences.Select(o => o.Key), StringComparer.Ordinal);
             checkedOccurrenceKeys.RemoveWhere(k => !validKeys.Contains(k));
 
             int firstVisible = trackGrid.FirstDisplayedScrollingRowIndex;
-            trackGrid.Rows.Clear();
-            foreach (TrackRowItem item in visibleTrackItems)
+            trackGrid.SuspendLayout();
+            try
             {
-                int idx = trackGrid.Rows.Add(
-                    string.Empty,
-                    item.PrimaryText,
-                    item.SecondaryText,
-                    item.ChangeLabel,
-                    item.DecisionLabel);
-                trackGrid.Rows[idx].Tag = item;
-                trackGrid.Rows[idx].Cells["Track"].ToolTipText = item.RawPath;
-                trackGrid.Rows[idx].Cells["Change"].ToolTipText = item.Tooltip;
-                trackGrid.Rows[idx].Cells["Decision"].ToolTipText = item.BlockedReason ?? string.Empty;
-            }
+                trackGrid.Rows.Clear();
+                foreach (TrackRowItem item in visibleTrackItems)
+                {
+                    int idx = trackGrid.Rows.Add(
+                        string.Empty,
+                        item.PrimaryText,
+                        item.SecondaryText,
+                        item.ChangeLabel,
+                        item.DecisionLabel);
+                    trackGrid.Rows[idx].Tag = item;
+                    trackGrid.Rows[idx].Cells["Track"].ToolTipText = item.RawPath;
+                    trackGrid.Rows[idx].Cells["Change"].ToolTipText = item.Tooltip;
+                    trackGrid.Rows[idx].Cells["Decision"].ToolTipText = item.BlockedReason ?? string.Empty;
+                }
 
-            if (firstVisible >= 0 && firstVisible < trackGrid.Rows.Count)
+                if (firstVisible >= 0 && firstVisible < trackGrid.Rows.Count)
+                {
+                    trackGrid.FirstDisplayedScrollingRowIndex = firstVisible;
+                }
+            }
+            finally
             {
-                trackGrid.FirstDisplayedScrollingRowIndex = firstVisible;
+                trackGrid.ResumeLayout();
             }
 
             UpdateTrackSortGlyphs();
@@ -1051,7 +1170,8 @@ namespace MusicBeePlugin
         private TrackRowItem BuildTrackRowItem(
             PlaylistOccurrence occ,
             PlaylistReviewDraft draft,
-            bool isUnmatched)
+            bool isUnmatched,
+            bool isPaired)
         {
             string? mbUrl = occ.MusicBeeEntry?.MusicBeeValue
                 ?? occ.MusicBeeEntry?.SourceValue
@@ -1085,7 +1205,7 @@ namespace MusicBeePlugin
                 }
             }
 
-            OccurrenceChoice choice = draft.ChoiceFor(occ);
+            OccurrenceChoice choice = EffectiveChoiceFor(occ, draft, isPaired);
             bool isKept = choice != OccurrenceChoice.Exclude;
             string? blockedReason = null;
             if (occ.Membership == OccurrenceMembership.MusicBeeOnly)
@@ -1269,7 +1389,7 @@ namespace MusicBeePlugin
 
             if (row.IsPaired && row.Diff != null)
             {
-                int kept = row.Diff.Occurrences.Count(o => draft.ChoiceFor(o) != OccurrenceChoice.Exclude);
+                int kept = row.Diff.Occurrences.Count(o => EffectiveChoiceFor(o, draft, row.IsPaired) != OccurrenceChoice.Exclude);
                 string orderName = draft.OrderSide == PlaylistSide.Phone ? "Phone" : "MusicBee";
                 trackFooterRightLabel.Text = "Final result: " + kept + " tracks · Order: " + orderName;
             }
@@ -1321,6 +1441,7 @@ namespace MusicBeePlugin
                 trackSortDescending = false;
             }
 
+            lastCheckedTrackRowIndex = -1;
             RenderTrackGrid();
         }
 
@@ -1355,7 +1476,7 @@ namespace MusicBeePlugin
             }
         }
 
-        private async void TrackGridCellMouseDown(object? sender, DataGridViewCellMouseEventArgs e)
+        private void TrackGridCellMouseDown(object? sender, DataGridViewCellMouseEventArgs e)
         {
             if (e.RowIndex < 0 || e.ColumnIndex < 0 || busy)
             {
@@ -1395,7 +1516,7 @@ namespace MusicBeePlugin
                     int colWidth = trackGrid.Columns[e.ColumnIndex].Width;
                     if (e.X < colWidth - 34)
                     {
-                        await OpenMatchTrackDialogAsync(item.Occurrence);
+                        SafeRunAsync(() => OpenMatchTrackDialogAsync(item.Occurrence));
                     }
                     else
                     {
@@ -1470,20 +1591,49 @@ namespace MusicBeePlugin
 
         private void SetSingleTrackDecision(TrackRowItem item, bool keep)
         {
-            if (selectedPlaylistRow == null || !selectedPlaylistRow.IsPaired || selectedPlaylistRow.IsAutoPlaylist)
+            HarnessPlaylistRow? row = selectedPlaylistRow;
+            if (row?.Diff == null || !row.IsPaired || row.IsAutoPlaylist)
             {
                 return;
             }
 
-            PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
+            PlaylistReviewDraft draft = GetOrCreateDraft(row);
+            bool wasActivelyStagedCustom = IsDraftActivelyStaged(row, draft)
+                && draft.Action == PlaylistLandingAction.Custom;
+            MaterializeMirroredChoicesIfNeeded(row, draft);
             if (!TryApplyKeepChoice(draft, item.Occurrence, keep))
             {
                 return;
             }
 
             MarkDraftCustomAndSave(draft);
+
+            if (wasActivelyStagedCustom && trackSortColumn != TrackSortColumn.Decision)
+            {
+                int rowIndex = visibleTrackItems.FindIndex(
+                    candidate => string.Equals(candidate.Occurrence.Key, item.Occurrence.Key, StringComparison.Ordinal));
+                if (rowIndex >= 0 && rowIndex < trackGrid.Rows.Count)
+                {
+                    TrackRowItem updated = BuildTrackRowItem(
+                        item.Occurrence,
+                        draft,
+                        item.IsUnmatched,
+                        row.IsPaired);
+                    visibleTrackItems[rowIndex] = updated;
+                    DataGridViewRow gridRow = trackGrid.Rows[rowIndex];
+                    gridRow.Tag = updated;
+                    gridRow.Cells["Decision"].Value = updated.DecisionLabel;
+                    gridRow.Cells["Decision"].ToolTipText = updated.BlockedReason ?? string.Empty;
+                    trackGrid.InvalidateRow(rowIndex);
+                    UpdateTrackFooter(row, draft, row.Diff.Occurrences.Count, visibleTrackItems.Count);
+                    UpdateFooterSummary();
+                    playlistGrid.Invalidate();
+                    return;
+                }
+            }
+
             RenderPlaylistList();
-            RenderTrackGrid();
+            RenderDetailPane();
         }
 
         private void BulkSetCheckedDecision(bool keep)
@@ -1494,10 +1644,12 @@ namespace MusicBeePlugin
             }
 
             PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
+            MaterializeMirroredChoicesIfNeeded(selectedPlaylistRow, draft);
             bool anyChanged = false;
-            foreach (PlaylistOccurrence occ in selectedPlaylistRow.Diff.Occurrences)
+            foreach (TrackRowItem item in visibleTrackItems)
             {
-                if (checkedOccurrenceKeys.Contains(occ.Key) && TryApplyKeepChoice(draft, occ, keep))
+                if (checkedOccurrenceKeys.Contains(item.Occurrence.Key)
+                    && TryApplyKeepChoice(draft, item.Occurrence, keep))
                 {
                     anyChanged = true;
                 }
@@ -1507,7 +1659,7 @@ namespace MusicBeePlugin
             {
                 MarkDraftCustomAndSave(draft);
                 RenderPlaylistList();
-                RenderTrackGrid();
+                RenderDetailPane();
             }
         }
 
@@ -1621,12 +1773,12 @@ namespace MusicBeePlugin
 
         private void ShowMassToggleMenu()
         {
-            if (selectedPlaylistRow?.Diff == null)
+            if (selectedPlaylistRow?.Diff == null || !selectedPlaylistRow.IsPaired || selectedPlaylistRow.IsAutoPlaylist)
             {
                 return;
             }
 
-            massToggleMenu.Items.Clear();
+            ShmembeeDrawing.ClearAndDisposeMenuItems(massToggleMenu);
             IReadOnlyList<PlaylistOccurrence> all = selectedPlaylistRow.Diff.Occurrences;
             int addedMb = all.Count(o => o.Change == PlaylistOccurrenceChange.AddedInMusicBee);
             int addedPhone = all.Count(o => o.Change == PlaylistOccurrenceChange.AddedOnPhone);
@@ -1671,12 +1823,13 @@ namespace MusicBeePlugin
             var item = new ToolStripMenuItem(text) { Enabled = enabled };
             item.Click += (_, _) =>
             {
-                if (selectedPlaylistRow?.Diff == null)
+                if (selectedPlaylistRow?.Diff == null || !selectedPlaylistRow.IsPaired || selectedPlaylistRow.IsAutoPlaylist)
                 {
                     return;
                 }
 
                 PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
+                MaterializeMirroredChoicesIfNeeded(selectedPlaylistRow, draft);
                 foreach (PlaylistOccurrence occ in selectedPlaylistRow.Diff.Occurrences)
                 {
                     if (predicate(occ))
@@ -1687,19 +1840,20 @@ namespace MusicBeePlugin
 
                 MarkDraftCustomAndSave(draft);
                 RenderPlaylistList();
-                RenderTrackGrid();
+                RenderDetailPane();
             };
             massToggleMenu.Items.Add(item);
         }
 
         private void MassSetVisible(bool keep)
         {
-            if (selectedPlaylistRow?.Diff == null)
+            if (selectedPlaylistRow?.Diff == null || !selectedPlaylistRow.IsPaired || selectedPlaylistRow.IsAutoPlaylist)
             {
                 return;
             }
 
             PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
+            MaterializeMirroredChoicesIfNeeded(selectedPlaylistRow, draft);
             foreach (TrackRowItem item in visibleTrackItems)
             {
                 TryApplyKeepChoice(draft, item.Occurrence, keep);
@@ -1707,14 +1861,14 @@ namespace MusicBeePlugin
 
             MarkDraftCustomAndSave(draft);
             RenderPlaylistList();
-            RenderTrackGrid();
+            RenderDetailPane();
         }
 
         // ---------------- TRACK CONTEXT MENU & MANUAL MATCHING ----------------
 
         private void ShowTrackContextMenu(TrackRowItem item, Point screenLocation)
         {
-            trackContextMenu.Items.Clear();
+            ShmembeeDrawing.ClearAndDisposeMenuItems(trackContextMenu);
 
             if (!string.IsNullOrWhiteSpace(item.MusicBeeUrl))
             {
@@ -1756,7 +1910,7 @@ namespace MusicBeePlugin
             {
                 trackContextMenu.Items.Add(new ToolStripSeparator());
                 var matchItem = new ToolStripMenuItem("🔗 Match to MusicBee track…");
-                matchItem.Click += async (_, _) => await OpenMatchTrackDialogAsync(item.Occurrence);
+                matchItem.Click += (_, _) => SafeRunAsync(() => OpenMatchTrackDialogAsync(item.Occurrence));
                 trackContextMenu.Items.Add(matchItem);
             }
 
@@ -1847,6 +2001,7 @@ namespace MusicBeePlugin
                     controller.MatchPhonePathToLibraryTrack(phonePath, musicBeeUrl);
                     return controller.RefreshPlaylistRows(
                         reloadPhoneSnapshot: false,
+                        reloadMusicBeeLibrary: false,
                         cancellationToken: token);
                 }, token),
                 result =>
@@ -1869,7 +2024,16 @@ namespace MusicBeePlugin
                     RenderPlaylistList();
                     RenderDetailPane();
                 },
-                completeWhenCancelled: true);
+                completeWhenCancelled: true,
+                onFailureOrCancel: () =>
+                {
+                    playlistRows = controller.LoadedRows;
+                    UpdateDraftFreshness();
+                    RestoreSelectedPlaylist(currentRowId);
+                    RenderPlaylistList();
+                    RenderDetailPane();
+                },
+                pillStatus: "Updating comparison…");
         }
 
         private void TrackGridCellPainting(object? sender, DataGridViewCellPaintingEventArgs e)
@@ -2072,11 +2236,42 @@ namespace MusicBeePlugin
                 return;
             }
 
-            PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
-            PlaylistSide side = draft.OrderSide ?? PlaylistSide.MusicBee;
-            orderMbRadio.Checked = side == PlaylistSide.MusicBee;
-            orderPhoneRadio.Checked = side == PlaylistSide.Phone;
+            PlaylistReviewDraft? draft = FindDraft(selectedPlaylistRow.RowId);
+            PlaylistSide side = draft?.OrderSide ?? PlaylistSide.MusicBee;
+            suppressOrderRadioEvent = true;
+            try
+            {
+                orderMbRadio.Checked = side == PlaylistSide.MusicBee;
+                orderPhoneRadio.Checked = side == PlaylistSide.Phone;
+            }
+            finally
+            {
+                suppressOrderRadioEvent = false;
+            }
+
             StyleOrderCardVisuals();
+        }
+
+        private void SelectOrderSideFromUser(PlaylistSide side)
+        {
+            if (selectedPlaylistRow == null || !selectedPlaylistRow.IsPaired || selectedPlaylistRow.IsAutoPlaylist)
+            {
+                StyleOrderCardVisuals();
+                return;
+            }
+
+            suppressOrderRadioEvent = true;
+            try
+            {
+                orderMbRadio.Checked = side == PlaylistSide.MusicBee;
+                orderPhoneRadio.Checked = side == PlaylistSide.Phone;
+            }
+            finally
+            {
+                suppressOrderRadioEvent = false;
+            }
+
+            SetSelectedOrderSide(side);
         }
 
         private void SetSelectedOrderSide(PlaylistSide side)
@@ -2088,11 +2283,14 @@ namespace MusicBeePlugin
             }
 
             PlaylistReviewDraft draft = GetOrCreateDraft(selectedPlaylistRow);
-            if (draft.OrderSide != side)
+            MaterializeMirroredChoicesIfNeeded(selectedPlaylistRow, draft);
+            if (draft.OrderSide != side || !IsDraftActivelyStaged(selectedPlaylistRow, draft))
             {
                 draft.OrderSide = side;
                 MarkDraftCustomAndSave(draft);
                 RenderPlaylistList();
+                RenderDetailPane();
+                return;
             }
 
             StyleOrderCardVisuals();
@@ -2140,10 +2338,10 @@ namespace MusicBeePlugin
 
         private void RenderOrderGrid()
         {
-            orderGrid.Rows.Clear();
             HarnessPlaylistRow? row = selectedPlaylistRow;
             if (row?.Diff == null)
             {
+                orderGrid.Rows.Clear();
                 orderFooterLabel.Text = string.Empty;
                 return;
             }
@@ -2152,23 +2350,40 @@ namespace MusicBeePlugin
             PlaylistSide chosenOrder = draft.OrderSide ?? PlaylistSide.MusicBee;
             PlaylistBuildResult built = PlaylistResultBuilder.BuildCustom(
                 row.Diff,
-                draft.DecisionsFor(row.Diff.Occurrences),
+                EffectiveDecisionsFor(row.Diff.Occurrences, draft, row.IsPaired),
                 chosenOrder);
 
-            var occByMbUrl = new Dictionary<string, PlaylistOccurrence>(StringComparer.OrdinalIgnoreCase);
-            var occByPhonePath = new Dictionary<string, PlaylistOccurrence>(StringComparer.OrdinalIgnoreCase);
+            var occByMbUrl = new Dictionary<string, Queue<PlaylistOccurrence>>(StringComparer.OrdinalIgnoreCase);
+            var occByPhonePath = new Dictionary<string, Queue<PlaylistOccurrence>>(StringComparer.OrdinalIgnoreCase);
             foreach (PlaylistOccurrence occ in row.Diff.Occurrences)
             {
-                string? mb = occ.MusicBeeEntry?.MusicBeeValue ?? occ.MusicBeeEntry?.SourceValue;
-                if (mb != null && !occByMbUrl.ContainsKey(mb))
+                if (EffectiveChoiceFor(occ, draft, row.IsPaired) == OccurrenceChoice.Exclude)
                 {
-                    occByMbUrl[mb] = occ;
+                    continue;
+                }
+
+                string? mb = occ.MusicBeeEntry?.MusicBeeValue ?? occ.MusicBeeEntry?.SourceValue;
+                if (mb != null)
+                {
+                    if (!occByMbUrl.TryGetValue(mb, out Queue<PlaylistOccurrence>? mbQueue))
+                    {
+                        mbQueue = new Queue<PlaylistOccurrence>();
+                        occByMbUrl[mb] = mbQueue;
+                    }
+
+                    mbQueue.Enqueue(occ);
                 }
 
                 string? ph = occ.PhoneEntry?.SourceValue;
-                if (ph != null && !occByPhonePath.ContainsKey(ph))
+                if (ph != null)
                 {
-                    occByPhonePath[ph] = occ;
+                    if (!occByPhonePath.TryGetValue(ph, out Queue<PlaylistOccurrence>? phQueue))
+                    {
+                        phQueue = new Queue<PlaylistOccurrence>();
+                        occByPhonePath[ph] = phQueue;
+                    }
+
+                    phQueue.Enqueue(occ);
                 }
             }
 
@@ -2181,86 +2396,88 @@ namespace MusicBeePlugin
             string search = orderSearchBox.Text.Trim();
             int movedCount = 0;
             int shownCount = 0;
+            var consumedOccurrences = new HashSet<string>(StringComparer.Ordinal);
 
-            for (int i = 0; i < built.Entries.Count; i++)
+            orderGrid.SuspendLayout();
+            try
             {
-                PlaylistSideEntry entry = built.Entries[i];
-                int finalPosition = i + 1;
-                string? mbUrl = entry.ValueFor(PlaylistSide.MusicBee);
-                string display = !showPathsCheck.Checked
-                    && mbUrl != null
-                    && controller.TrackMetadata.TryGetValue(mbUrl, out TrackDisplayInfo? info)
-                    ? info.DisplayTitle
-                    : entry.SourceValue;
+                orderGrid.Rows.Clear();
+                for (int i = 0; i < built.Entries.Count; i++)
+                {
+                    PlaylistSideEntry entry = built.Entries[i];
+                    int finalPosition = i + 1;
+                    string? mbUrl = entry.ValueFor(PlaylistSide.MusicBee);
+                    string display = !showPathsCheck.Checked
+                        && mbUrl != null
+                        && controller.TrackMetadata.TryGetValue(mbUrl, out TrackDisplayInfo? info)
+                        ? info.DisplayTitle
+                        : entry.SourceValue;
 
-                PlaylistOccurrence? occ = null;
-                if (mbUrl != null)
-                {
-                    occByMbUrl.TryGetValue(mbUrl, out occ);
-                }
+                    PlaylistOccurrence? occ = DequeueUnconsumed(occByMbUrl, mbUrl, consumedOccurrences)
+                        ?? DequeueUnconsumed(occByPhonePath, entry.SourceValue, consumedOccurrences);
 
-                if (occ == null)
-                {
-                    occByPhonePath.TryGetValue(entry.SourceValue, out occ);
-                }
+                    int? oldPhonePos = occ != null && phonePos.TryGetValue(occ.Key, out int p) ? p : (int?)null;
+                    int delta = oldPhonePos.HasValue ? oldPhonePos.Value - finalPosition : 0;
+                    bool isNew = occ != null && occ.Membership != OccurrenceMembership.Both;
+                    bool isMoved = isNew || (oldPhonePos.HasValue && delta != 0);
+                    if (isMoved)
+                    {
+                        movedCount++;
+                    }
 
-                int? oldPhonePos = occ != null && phonePos.TryGetValue(occ.Key, out int p) ? p : (int?)null;
-                int delta = oldPhonePos.HasValue ? oldPhonePos.Value - finalPosition : 0;
-                bool isNew = occ != null && occ.Membership != OccurrenceMembership.Both;
-                bool isMoved = isNew || (oldPhonePos.HasValue && delta != 0);
-                if (isMoved)
-                {
-                    movedCount++;
-                }
+                    if (movedOnlyCheck.Checked && !isMoved)
+                    {
+                        continue;
+                    }
 
-                if (movedOnlyCheck.Checked && !isMoved)
-                {
-                    continue;
-                }
+                    if (search.Length > 0 && display.IndexOf(search, StringComparison.OrdinalIgnoreCase) < 0)
+                    {
+                        continue;
+                    }
 
-                if (search.Length > 0 && display.IndexOf(search, StringComparison.OrdinalIgnoreCase) < 0)
-                {
-                    continue;
-                }
+                    string posText = oldPhonePos.HasValue
+                        ? "#" + oldPhonePos.Value + " → #" + finalPosition
+                        : "New → #" + finalPosition;
+                    string badgeText;
+                    Color badgeColor;
+                    if (occ?.Membership == OccurrenceMembership.MusicBeeOnly)
+                    {
+                        badgeText = "+ Added MB";
+                        badgeColor = theme.SuccessColor;
+                    }
+                    else if (occ?.Membership == OccurrenceMembership.PhoneOnly)
+                    {
+                        badgeText = "+ Kept Phone";
+                        badgeColor = theme.InfoColor;
+                    }
+                    else if (delta > 0)
+                    {
+                        badgeText = "↑ " + delta + " up";
+                        badgeColor = theme.Accent;
+                    }
+                    else if (delta < 0)
+                    {
+                        badgeText = "↓ " + Math.Abs(delta) + " down";
+                        badgeColor = theme.Accent;
+                    }
+                    else
+                    {
+                        badgeText = "Same";
+                        badgeColor = theme.Muted;
+                    }
 
-                string posText = oldPhonePos.HasValue
-                    ? "#" + oldPhonePos.Value + " → #" + finalPosition
-                    : "New → #" + finalPosition;
-                string badgeText;
-                Color badgeColor;
-                if (occ?.Membership == OccurrenceMembership.MusicBeeOnly)
-                {
-                    badgeText = "+ Added MB";
-                    badgeColor = theme.SuccessColor;
+                    int idx = orderGrid.Rows.Add(
+                        finalPosition.ToString("000", CultureInfo.InvariantCulture),
+                        display,
+                        posText,
+                        badgeText);
+                    orderGrid.Rows[idx].Tag = new OrderPreviewItem(isMoved, badgeText, badgeColor);
+                    shownCount++;
                 }
-                else if (occ?.Membership == OccurrenceMembership.PhoneOnly)
-                {
-                    badgeText = "+ Kept Phone";
-                    badgeColor = theme.InfoColor;
-                }
-                else if (delta > 0)
-                {
-                    badgeText = "↑ " + delta + " up";
-                    badgeColor = theme.Accent;
-                }
-                else if (delta < 0)
-                {
-                    badgeText = "↓ " + Math.Abs(delta) + " down";
-                    badgeColor = theme.Accent;
-                }
-                else
-                {
-                    badgeText = "Same";
-                    badgeColor = theme.Muted;
-                }
-
-                int idx = orderGrid.Rows.Add(
-                    finalPosition.ToString("000", CultureInfo.InvariantCulture),
-                    display,
-                    posText,
-                    badgeText);
-                orderGrid.Rows[idx].Tag = new OrderPreviewItem(isMoved, badgeText, badgeColor);
-                shownCount++;
+            }
+            finally
+            {
+                orderGrid.ResumeLayout();
             }
 
             movedOnlyCheck.Text = "Moved / added tracks only (" + movedCount + " of " + built.Entries.Count + ")";
@@ -2268,6 +2485,28 @@ namespace MusicBeePlugin
                 ? "Resolve unmatched tracks in Track Choices to preview the final merged order."
                 : "Showing " + shownCount + " of " + built.Entries.Count + " final tracks · Order: "
                     + (chosenOrder == PlaylistSide.Phone ? "Phone" : "MusicBee");
+        }
+
+        private static PlaylistOccurrence? DequeueUnconsumed(
+            Dictionary<string, Queue<PlaylistOccurrence>> map,
+            string? key,
+            HashSet<string> consumed)
+        {
+            if (key == null || !map.TryGetValue(key, out Queue<PlaylistOccurrence>? queue))
+            {
+                return null;
+            }
+
+            while (queue.Count > 0)
+            {
+                PlaylistOccurrence candidate = queue.Dequeue();
+                if (consumed.Add(candidate.Key))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
         }
 
         private void OrderGridCellPainting(object? sender, DataGridViewCellPaintingEventArgs e)
@@ -2566,10 +2805,45 @@ namespace MusicBeePlugin
                 return "Custom";
             }
 
-            int kept = row.Diff.Occurrences.Count(o => draft.ChoiceFor(o) != OccurrenceChoice.Exclude);
+            int kept = row.Diff.Occurrences.Count(o => EffectiveChoiceFor(o, draft, row.IsPaired) != OccurrenceChoice.Exclude);
             string order = draft.OrderSide == PlaylistSide.Phone ? "Phone order" : "MB order";
             return kept + " tracks · " + order;
         }
+
+        // Test hooks for net48 UI regression verification.
+        internal void LoadRowsForTesting(IReadOnlyList<HarnessPlaylistRow> rows)
+        {
+            playlistRows = rows;
+            UpdateDraftFreshness();
+            RestoreSelectedPlaylist(rows.Count > 0 ? rows[0].RowId : null);
+            RenderPlaylistList();
+            RenderDetailPane();
+        }
+
+        internal void SwitchToOrderTabForTesting() => SwitchDetailTab(orderTab: true);
+
+        internal void SwitchToTracksTabForTesting() => SwitchDetailTab(orderTab: false);
+
+        internal void ClickOrderSideForTesting(PlaylistSide side) => SelectOrderSideFromUser(side);
+
+        internal bool OrderMbRadioCheckedForTesting => orderMbRadio.Checked;
+
+        internal bool OrderPhoneRadioCheckedForTesting => orderPhoneRadio.Checked;
+
+        internal int StagedCountForTesting => GetConfirmedStagedDrafts().Count;
+
+        internal int OrderGridRowCountForTesting => orderGrid.Rows.Count;
+
+        internal void ApplyMirrorPresetForTesting(PlaylistSide side) => ApplyMirrorPreset(side);
+
+        internal void StageActionForTesting(PlaylistLandingAction action) => StageSelectedAction(action);
+
+        internal void StageCustomDraftForTesting() => StageCustomDraft();
+
+        internal PlaylistReviewDraft? FindDraftForTesting(string rowId) => FindDraft(rowId);
+
+        internal IReadOnlyList<(string Key, bool IsKept)> VisibleTrackChoicesForTesting =>
+            visibleTrackItems.Select(item => (item.Occurrence.Key, item.IsKept)).ToList();
 
         private sealed class TrackRowItem
         {

@@ -57,11 +57,12 @@ namespace MusicBeePlugin
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 5,
+                RowCount = 6,
                 Padding = new Padding(18)
             };
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -74,7 +75,7 @@ namespace MusicBeePlugin
                 Padding = new Padding(14, 12, 14, 12),
                 Margin = new Padding(0, 0, 0, 12)
             };
-            int total = result.SucceededCount + result.FailedCount + result.NotStartedCount;
+            int total = result.SucceededCount + result.FailedCount + result.RolledBackCount + result.NotStartedCount;
             var bannerTitle = new Label
             {
                 Text = result.SucceededCount + " of " + Math.Max(total, result.SucceededCount) + " playlist(s) synced",
@@ -85,6 +86,7 @@ namespace MusicBeePlugin
             string detailLine = "Completed in "
                 + result.Elapsed.TotalSeconds.ToString("F2", CultureInfo.InvariantCulture) + "s"
                 + (result.FailedCount > 0 ? " · " + result.FailedCount + " failed" : string.Empty)
+                + (result.RolledBackCount > 0 ? " · " + result.RolledBackCount + " rolled back" : string.Empty)
                 + (result.WasCancelled ? " · Cancelled" : string.Empty)
                 + (result.NotStartedCount > 0 ? " · " + result.NotStartedCount + " not started" : string.Empty);
             var bannerSub = new Label
@@ -173,6 +175,36 @@ namespace MusicBeePlugin
                 root.Controls.Add(box, 0, 1);
             }
 
+            bool hasRollbackAlert = result.Summary.IndexOf("Rollback error:", StringComparison.OrdinalIgnoreCase) >= 0
+                || result.Items.Any(item =>
+                    item.Outcome.IndexOf("ROLLBACK ERROR", StringComparison.OrdinalIgnoreCase) >= 0
+                    || item.Details.IndexOf("Rollback error:", StringComparison.OrdinalIgnoreCase) >= 0);
+            if (result.Items.Count > 0 && (result.FailedCount > 0 || hasRollbackAlert))
+            {
+                var alertPanel = new Panel
+                {
+                    Name = "AlertPanel",
+                    Dock = DockStyle.Top,
+                    AutoSize = true,
+                    Padding = new Padding(12, 8, 12, 8),
+                    Margin = new Padding(0, 10, 0, 0)
+                };
+                var alertLabel = new Label
+                {
+                    Name = "AlertLabel",
+                    Text = hasRollbackAlert
+                        ? "ATTENTION — RESTORE FROM LOCAL BACKUP: One or more playlists failed rollback. Inspect the sync log and local backup folders before retrying."
+                        : "One or more playlists failed to sync. Earlier completed playlists were preserved and failed items were rolled back.",
+                    Font = theme.SmallBoldFont,
+                    AutoSize = true,
+                    UseMnemonic = false,
+                    MaximumSize = new Size(540, 0),
+                    Dock = DockStyle.Fill
+                };
+                alertPanel.Controls.Add(alertLabel);
+                root.Controls.Add(alertPanel, 0, 2);
+            }
+
             if (result.SyncedAnyPhoneChange)
             {
                 var notePanel = new Panel
@@ -193,7 +225,7 @@ namespace MusicBeePlugin
                     Dock = DockStyle.Fill
                 };
                 notePanel.Controls.Add(note);
-                root.Controls.Add(notePanel, 0, 2);
+                root.Controls.Add(notePanel, 0, 3);
             }
 
             var quickLinks = new FlowLayoutPanel
@@ -241,7 +273,7 @@ namespace MusicBeePlugin
                 quickLinks.Controls.Add(openLog);
             }
 
-            root.Controls.Add(quickLinks, 0, 3);
+            root.Controls.Add(quickLinks, 0, 4);
 
             var footer = new FlowLayoutPanel
             {
@@ -259,7 +291,7 @@ namespace MusicBeePlugin
                 DialogResult = DialogResult.OK
             };
             footer.Controls.Add(doneButton);
-            root.Controls.Add(footer, 0, 4);
+            root.Controls.Add(footer, 0, 5);
 
             AcceptButton = doneButton;
             CancelButton = doneButton;
@@ -290,6 +322,27 @@ namespace MusicBeePlugin
                     using (var pen = new Pen(border, 1F))
                     {
                         e.Graphics.DrawRectangle(pen, 0, 0, banner.Width - 1, banner.Height - 1);
+                    }
+                };
+            }
+
+            Control? alertPanel = Controls.Find("AlertPanel", true).FirstOrDefault();
+            if (alertPanel != null)
+            {
+                Color alertFill = theme.DangerSurface;
+                Color alertBorder = theme.SoftBorder(theme.DangerColor);
+                alertPanel.BackColor = alertFill;
+                foreach (Control child in alertPanel.Controls)
+                {
+                    child.BackColor = alertFill;
+                    child.ForeColor = theme.DangerColor;
+                }
+
+                alertPanel.Paint += (_, e) =>
+                {
+                    using (var pen = new Pen(alertBorder, 1F))
+                    {
+                        e.Graphics.DrawRectangle(pen, 0, 0, alertPanel.Width - 1, alertPanel.Height - 1);
                     }
                 };
             }

@@ -1,10 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
-using System.IO;
 using System.Linq;
 using System.Text;
 using Shmembee.Application.Ports;
+using Shmembee.Core.Paths;
 
 namespace Shmembee.Application.Desktop
 {
@@ -132,7 +132,7 @@ namespace Shmembee.Application.Desktop
             IReadOnlyList<MusicPlaylist> musicBeePlaylists = ReadMusicBee(rows);
             IReadOnlyList<PhonePlaylistFile> phonePlaylists = ReadPhone(rows);
             var remainingMusicBee = musicBeePlaylists
-                .GroupBy(item => item.Url, StringComparer.Ordinal)
+                .GroupBy(item => item.Url, StringComparer.OrdinalIgnoreCase)
                 .Select(group => group.First())
                 .ToList();
             var remainingPhone = phonePlaylists
@@ -228,19 +228,17 @@ namespace Shmembee.Application.Desktop
                     nameof(musicBeePlaylistName));
             }
 
-            string sanitized = SanitizeFileNameSegment(leafName);
-            if (sanitized.Length == 0)
+            try
+            {
+                return PlaylistFileNameRules.CreateSafeBackingName(leafName);
+            }
+            catch (ArgumentException exception)
             {
                 throw new ArgumentException(
                     "A MusicBee playlist leaf name is required.",
-                    nameof(musicBeePlaylistName));
+                    nameof(musicBeePlaylistName),
+                    exception);
             }
-
-            string extension = GetExtensionSafe(sanitized);
-            return string.Equals(extension, ".m3u", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(extension, ".m3u8", StringComparison.OrdinalIgnoreCase)
-                ? sanitized
-                : sanitized + ".m3u";
         }
 
         private static string StripPlaylistExtension(string value)
@@ -261,29 +259,6 @@ namespace Shmembee.Application.Desktop
             return dot <= 0 || dot == value.Length - 1
                 ? string.Empty
                 : value.Substring(dot);
-        }
-
-        private static string SanitizeFileNameSegment(string value)
-        {
-            char[] invalid = Path.GetInvalidFileNameChars();
-            var builder = new StringBuilder(value.Length);
-            foreach (char character in value)
-            {
-                bool isInvalid = character == ':'
-                    || character == '*'
-                    || character == '?'
-                    || character == '"'
-                    || character == '<'
-                    || character == '>'
-                    || character == '|'
-                    || character == '/'
-                    || character == '\\'
-                    || char.IsControl(character)
-                    || Array.IndexOf(invalid, character) >= 0;
-                builder.Append(isInvalid ? '_' : character);
-            }
-
-            return builder.ToString().Trim().TrimEnd('.');
         }
 
         private IReadOnlyList<MusicPlaylist> ReadMusicBee(List<PlaylistCatalogRow> rows)

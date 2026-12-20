@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.IO;
 using Microsoft.Data.Sqlite;
 
@@ -10,8 +11,6 @@ namespace Shmembee.Infrastructure.Persistence
         private const int BusyTimeoutMilliseconds = 5000;
         private static readonly ConcurrentDictionary<string, object> PathLocks =
             new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-        private static readonly ConcurrentDictionary<string, int> MigratedVersions =
-            new ConcurrentDictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
         public static string ValidateDatabasePath(string databasePath, string parameterName = "databasePath")
         {
@@ -21,11 +20,15 @@ namespace Shmembee.Infrastructure.Persistence
             }
 
             string trimmed = databasePath.Trim();
-            return IsInMemory(trimmed) ? trimmed : Path.GetFullPath(trimmed);
-        }
+            if (string.Equals(trimmed, ":memory:", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException(
+                    "In-memory ':memory:' SQLite paths are not supported across per-operation connections.",
+                    parameterName);
+            }
 
-        public static bool IsInMemory(string databasePath) =>
-            string.Equals(databasePath, ":memory:", StringComparison.OrdinalIgnoreCase);
+            return Path.GetFullPath(trimmed);
+        }
 
         public static string BuildConnectionString(string databasePath) =>
             new SqliteConnectionStringBuilder
@@ -38,7 +41,64 @@ namespace Shmembee.Infrastructure.Persistence
         public static SqliteConnection OpenMigrated(string databasePath)
         {
             string normalized = ValidateDatabasePath(databasePath);
+            if (!File.Exists(normalized))
+            {
+                EnsureMigrated(normalized);
+            }
+
+            SqliteConnection connection = OpenConfigured(normalized);
+            try
+            {
+                int userVersion = ReadUserVersion(connection);
+                if (userVersion == DatabaseMigrator.LatestSchemaVersion)
+                {
+                    return connection;
+                }
+
+                if (userVersion > DatabaseMigrator.LatestSchemaVersion)
+                {
+                    throw new InvalidOperationException(
+                        "Database schema version " + userVersion
+                            + " is newer than supported version "
+                            + DatabaseMigrator.LatestSchemaVersion + ".");
+                }
+            }
+            catch
+            {
+                connection.Dispose();
+                throw;
+            }
+
+            connection.Dispose();
             EnsureMigrated(normalized);
+            return OpenConfigured(normalized);
+        }
+
+        public static void EnsureMigrated(string normalizedDatabasePath)
+        {
+            object gate = PathLocks.GetOrAdd(normalizedDatabasePath, _ => new object());
+            lock (gate)
+            {
+                _ = new DatabaseMigrator(normalizedDatabasePath).ApplyPending();
+            }
+        }
+
+        public static void ConfigureConnection(SqliteConnection connection, bool enableWal)
+        {
+            using (SqliteCommand command = connection.CreateCommand())
+            {
+                command.CommandText = enableWal
+                    ? "PRAGMA busy_timeout = " + BusyTimeoutMilliseconds + "; PRAGMA journal_mode = WAL;"
+                    : "PRAGMA busy_timeout = " + BusyTimeoutMilliseconds + ";";
+                command.ExecuteNonQuery();
+            }
+        }
+
+        public static SqliteTransaction BeginImmediateTransaction(SqliteConnection connection) =>
+            connection.BeginTransaction(deferred: false);
+
+        private static SqliteConnection OpenConfigured(string normalized)
+        {
             var connection = new SqliteConnection(BuildConnectionString(normalized));
             try
             {
@@ -55,47 +115,14 @@ namespace Shmembee.Infrastructure.Persistence
             }
         }
 
-        public static void EnsureMigrated(string normalizedDatabasePath)
-        {
-            if (!IsInMemory(normalizedDatabasePath)
-                && MigratedVersions.TryGetValue(normalizedDatabasePath, out int cachedVersion)
-                && cachedVersion >= DatabaseMigrator.LatestSchemaVersion
-                && File.Exists(normalizedDatabasePath))
-            {
-                return;
-            }
-
-            object gate = PathLocks.GetOrAdd(normalizedDatabasePath, _ => new object());
-            lock (gate)
-            {
-                if (!IsInMemory(normalizedDatabasePath)
-                    && MigratedVersions.TryGetValue(normalizedDatabasePath, out int lockedVersion)
-                    && lockedVersion >= DatabaseMigrator.LatestSchemaVersion
-                    && File.Exists(normalizedDatabasePath))
-                {
-                    return;
-                }
-
-                int version = new DatabaseMigrator(normalizedDatabasePath).ApplyPending();
-                if (!IsInMemory(normalizedDatabasePath))
-                {
-                    MigratedVersions[normalizedDatabasePath] = version;
-                }
-            }
-        }
-
-        public static void ConfigureConnection(SqliteConnection connection, bool enableWal)
+        private static int ReadUserVersion(SqliteConnection connection)
         {
             using (SqliteCommand command = connection.CreateCommand())
             {
-                command.CommandText = enableWal
-                    ? "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = " + BusyTimeoutMilliseconds + "; PRAGMA journal_mode = WAL;"
-                    : "PRAGMA foreign_keys = ON; PRAGMA busy_timeout = " + BusyTimeoutMilliseconds + ";";
-                command.ExecuteNonQuery();
+                command.CommandText = "PRAGMA user_version;";
+                object? scalar = command.ExecuteScalar();
+                return scalar == null ? 0 : Convert.ToInt32(scalar, CultureInfo.InvariantCulture);
             }
         }
-
-        public static SqliteTransaction BeginImmediateTransaction(SqliteConnection connection) =>
-            connection.BeginTransaction(deferred: false);
     }
 }

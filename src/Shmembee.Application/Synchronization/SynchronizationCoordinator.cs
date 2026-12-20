@@ -12,12 +12,14 @@ namespace Shmembee.Application.Synchronization
         private readonly IPhonePlaylistReader phone;
         private readonly IPhonePlaylistWriter generatedOutput;
         private readonly ISynchronizationHistory history;
+        private readonly string? androidStorageRoot;
 
         public SynchronizationCoordinator(
             IMusicBeePlaylistWriter musicBee,
             IPhonePlaylistWriter phone,
-            ISynchronizationHistory history)
-            : this(musicBee, phone, phone, history)
+            ISynchronizationHistory history,
+            string? androidStorageRoot = null)
+            : this(musicBee, phone, phone, history, androidStorageRoot)
         {
         }
 
@@ -25,13 +27,17 @@ namespace Shmembee.Application.Synchronization
             IMusicBeePlaylistWriter musicBee,
             IPhonePlaylistReader phone,
             IPhonePlaylistWriter generatedOutput,
-            ISynchronizationHistory history)
+            ISynchronizationHistory history,
+            string? androidStorageRoot = null)
         {
             this.musicBee = musicBee ?? throw new ArgumentNullException(nameof(musicBee));
             this.phone = phone ?? throw new ArgumentNullException(nameof(phone));
             this.generatedOutput = generatedOutput
                 ?? throw new ArgumentNullException(nameof(generatedOutput));
             this.history = history ?? throw new ArgumentNullException(nameof(history));
+            this.androidStorageRoot = string.IsNullOrWhiteSpace(androidStorageRoot)
+                ? null
+                : androidStorageRoot;
         }
 
         public SynchronizationApplyResult Apply(
@@ -47,6 +53,7 @@ namespace Shmembee.Application.Synchronization
             PlaylistState currentMusicBee = musicBee.Read(plan.MusicBeePlaylistUrl);
             PlaylistState currentPhone = ReadPhoneForPreflight(
                 plan.PhoneBackingName,
+                cancellationToken,
                 out byte[]? capturedPhoneBytes,
                 out bool hasCapturedPhoneBytes);
             if (!currentMusicBee.Exists
@@ -96,6 +103,9 @@ namespace Shmembee.Application.Synchronization
                 IReadOnlyList<string> proposedMusicBee = plan.Tracks
                     .Select(track => track.MusicBeeUrl)
                     .ToList();
+                IReadOnlyList<string> proposedPhonePaths = plan.Tracks
+                    .Select(track => track.PhonePath)
+                    .ToList();
                 musicBeeChanged = PlaylistChecksum.Compute(proposedMusicBee)
                     != beforeMusicBeeWrite.Checksum;
                 if (musicBeeChanged && !musicBee.Replace(plan.MusicBeePlaylistUrl, proposedMusicBee))
@@ -105,32 +115,63 @@ namespace Shmembee.Application.Synchronization
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
+                PlaylistState latestPhoneState = currentPhone;
                 if (musicBeeChanged)
                 {
-                    PlaylistState beforePhoneWrite = phone.Read(plan.PhoneBackingName);
+                    latestPhoneState = ReadPhoneForPreflight(
+                        plan.PhoneBackingName,
+                        cancellationToken,
+                        out byte[]? refreshedPhoneBytes,
+                        out bool hasRefreshedPhoneBytes);
                     if (!StateMatches(
-                        beforePhoneWrite,
+                        latestPhoneState,
                         plan.ExpectedPhoneExists,
                         plan.ExpectedPhoneChecksum))
                     {
                         throw new StaleDuringApplyException(
                             beforeMusicBeeWrite.Checksum,
-                            beforePhoneWrite.Checksum);
+                            latestPhoneState.Checksum);
+                    }
+
+                    if (hasRefreshedPhoneBytes)
+                    {
+                        capturedPhoneBytes = refreshedPhoneBytes;
+                        hasCapturedPhoneBytes = true;
                     }
                 }
 
-                phoneChanged = true;
-                generatedOutput.Replace(
-                    plan.PhoneBackingName,
-                    plan.Tracks.Select(track => track.PhonePath).ToList(),
-                    cancellationToken);
+                bool phoneAlreadyCanonical = ReferenceEquals(phone, generatedOutput)
+                    && latestPhoneState.Exists
+                    && hasCapturedPhoneBytes
+                    && generatedOutput is ICancellablePhonePlaylistRawBackupWriter rawWriter
+                    && rawWriter.RawBytesMatch(proposedPhonePaths, capturedPhoneBytes);
+
+                PlaylistState verifiedPhone;
+                if (phoneAlreadyCanonical)
+                {
+                    verifiedPhone = latestPhoneState;
+                }
+                else
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    phoneChanged = true;
+                    generatedOutput.Replace(
+                        plan.PhoneBackingName,
+                        proposedPhonePaths,
+                        cancellationToken);
+                    verifiedPhone = ReadPhone(
+                        generatedOutput,
+                        plan.PhoneBackingName,
+                        cancellationToken);
+                }
 
                 PlaylistState verifiedMusicBee = musicBee.Read(plan.MusicBeePlaylistUrl);
-                PlaylistState verifiedPhone = generatedOutput.Read(plan.PhoneBackingName);
                 string expectedMusicBee = PlaylistChecksum.Compute(proposedMusicBee);
                 string expectedPhone = PlaylistChecksum.Compute(
                     plan.Tracks.Select(track =>
-                        TrackPathNormalizer.NormalizePhonePath(track.PhonePath)));
+                        TrackPathNormalizer.NormalizePhonePath(
+                            track.PhonePath,
+                            androidStorageRoot)));
                 if (!verifiedMusicBee.Exists
                     || !string.Equals(
                         verifiedMusicBee.Checksum,
@@ -199,16 +240,22 @@ namespace Shmembee.Application.Synchronization
             string backingName,
             string expectedMissingChecksum,
             IReadOnlyList<string> phonePaths,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string? playlistId = null)
         {
             if (phonePaths == null)
             {
                 throw new ArgumentNullException(nameof(phonePaths));
             }
 
+            Guid operationId = Guid.NewGuid();
+            string effectivePlaylistId = string.IsNullOrWhiteSpace(playlistId)
+                ? backingName
+                : playlistId!;
             cancellationToken.ThrowIfCancellationRequested();
             PlaylistState current = ReadPhoneForPreflight(
                 backingName,
+                cancellationToken,
                 out byte[]? capturedBytes,
                 out bool hasCapturedBytes);
             if (current.Exists
@@ -217,8 +264,15 @@ namespace Shmembee.Application.Synchronization
                     expectedMissingChecksum,
                     StringComparison.Ordinal))
             {
-                return SynchronizationLifecycleResult.Stale(
-                    "The phone playlist changed before creation.");
+                const string staleDetails = "The phone playlist changed before creation.";
+                TryRecordLifecycle(
+                    operationId,
+                    effectivePlaylistId,
+                    "create_phone",
+                    "stale",
+                    staleDetails,
+                    expectedPhoneChecksum: expectedMissingChecksum);
+                return SynchronizationLifecycleResult.Stale(staleDetails);
             }
 
             PlaylistBackup? backup = null;
@@ -226,14 +280,19 @@ namespace Shmembee.Application.Synchronization
             {
                 backup = BackupPhone(
                     backingName,
-                    Guid.NewGuid(),
+                    operationId,
                     current,
                     capturedBytes,
                     hasCapturedBytes);
+                cancellationToken.ThrowIfCancellationRequested();
                 generatedOutput.Replace(backingName, phonePaths, cancellationToken);
-                PlaylistState verified = generatedOutput.Read(backingName);
+                PlaylistState verified = ReadPhone(
+                    generatedOutput,
+                    backingName,
+                    cancellationToken);
                 string expected = PlaylistChecksum.Compute(
-                    phonePaths.Select(TrackPathNormalizer.NormalizePhonePath));
+                    phonePaths.Select(path =>
+                        TrackPathNormalizer.NormalizePhonePath(path, androidStorageRoot)));
                 if (!verified.Exists
                     || !string.Equals(verified.Checksum, expected, StringComparison.Ordinal))
                 {
@@ -241,36 +300,57 @@ namespace Shmembee.Application.Synchronization
                         "Phone playlist creation verification failed.");
                 }
 
+                string details = ReferenceEquals(phone, generatedOutput)
+                    ? "Phone playlist created and verified."
+                    : "Mobile playlist file generated and verified; the phone was not changed.";
+                TryRecordLifecycle(
+                    operationId,
+                    effectivePlaylistId,
+                    "create_phone",
+                    "completed",
+                    details,
+                    expectedPhoneChecksum: expectedMissingChecksum,
+                    verifiedPhoneChecksum: verified.Checksum);
                 return SynchronizationLifecycleResult.Succeeded(
-                    ReferenceEquals(phone, generatedOutput)
-                        ? "Phone playlist created and verified."
-                        : "Mobile playlist file generated and verified; the phone was not changed.",
+                    details,
                     null,
                     verified);
             }
             catch (Exception exception)
             {
-                if (backup == null)
-                {
-                    return exception is OperationCanceledException
+                SynchronizationLifecycleResult result = backup == null
+                    ? (exception is OperationCanceledException
                         ? SynchronizationLifecycleResult.Cancelled(exception.Message)
-                        : SynchronizationLifecycleResult.Failed(exception.Message);
-                }
-
-                return LifecycleFailure(exception, () => generatedOutput.Restore(backup));
+                        : SynchronizationLifecycleResult.Failed(exception.Message))
+                    : LifecycleFailure(
+                        exception,
+                        () => RestoreAndVerifyPhoneBackup(backup, expectedMissingChecksum));
+                TryRecordLifecycle(
+                    operationId,
+                    effectivePlaylistId,
+                    "create_phone",
+                    result.Status == SynchronizationApplyStatus.Cancelled ? "cancelled" : "failed",
+                    result.Details,
+                    expectedPhoneChecksum: expectedMissingChecksum);
+                return result;
             }
         }
 
         public SynchronizationLifecycleResult CreateMusicBee(
             string playlistName,
             IReadOnlyList<string> musicBeeUrls,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string? playlistId = null)
         {
             if (musicBeeUrls == null)
             {
                 throw new ArgumentNullException(nameof(musicBeeUrls));
             }
 
+            Guid operationId = Guid.NewGuid();
+            string effectivePlaylistId = string.IsNullOrWhiteSpace(playlistId)
+                ? playlistName
+                : playlistId!;
             string? createdUrl = null;
             try
             {
@@ -285,42 +365,79 @@ namespace Shmembee.Application.Synchronization
                         "MusicBee playlist creation verification failed.");
                 }
 
+                const string details = "MusicBee playlist created and verified.";
+                TryRecordLifecycle(
+                    operationId,
+                    effectivePlaylistId,
+                    "create_musicbee",
+                    "completed",
+                    details,
+                    verifiedMusicBeeChecksum: verified.Checksum);
                 return SynchronizationLifecycleResult.Succeeded(
-                    "MusicBee playlist created and verified.",
+                    details,
                     verified,
                     null,
                     createdUrl);
             }
             catch (Exception exception)
             {
-                return LifecycleFailure(
+                SynchronizationLifecycleResult result = LifecycleFailure(
                     exception,
                     () =>
                     {
-                        if (!string.IsNullOrWhiteSpace(createdUrl) && !musicBee.Delete(createdUrl!))
+                        if (!string.IsNullOrWhiteSpace(createdUrl))
                         {
-                            throw new InvalidOperationException(
-                                "MusicBee rejected creation rollback.");
+                            if (!musicBee.Delete(createdUrl!))
+                            {
+                                throw new InvalidOperationException(
+                                    "MusicBee rejected creation rollback.");
+                            }
+
+                            if (musicBee.Read(createdUrl!).Exists)
+                            {
+                                throw new InvalidOperationException(
+                                    "MusicBee creation rollback verification failed.");
+                            }
                         }
                     });
+                TryRecordLifecycle(
+                    operationId,
+                    effectivePlaylistId,
+                    "create_musicbee",
+                    result.Status == SynchronizationApplyStatus.Cancelled ? "cancelled" : "failed",
+                    result.Details);
+                return result;
             }
         }
 
         public SynchronizationLifecycleResult DeletePhone(
             string backingName,
             string expectedChecksum,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string? playlistId = null)
         {
+            Guid operationId = Guid.NewGuid();
+            string effectivePlaylistId = string.IsNullOrWhiteSpace(playlistId)
+                ? backingName
+                : playlistId!;
             cancellationToken.ThrowIfCancellationRequested();
             PlaylistState current = ReadPhoneForPreflight(
                 backingName,
+                cancellationToken,
                 out byte[]? capturedBytes,
                 out bool hasCapturedBytes);
             if (!current.Exists
                 || !string.Equals(current.Checksum, expectedChecksum, StringComparison.Ordinal))
             {
-                return SynchronizationLifecycleResult.Stale(
-                    "The phone playlist changed before deletion.");
+                const string staleDetails = "The phone playlist changed before deletion.";
+                TryRecordLifecycle(
+                    operationId,
+                    effectivePlaylistId,
+                    "delete_phone",
+                    "stale",
+                    staleDetails,
+                    expectedPhoneChecksum: expectedChecksum);
+                return SynchronizationLifecycleResult.Stale(staleDetails);
             }
 
             PlaylistBackup? backup = null;
@@ -328,12 +445,13 @@ namespace Shmembee.Application.Synchronization
             {
                 backup = BackupPhone(
                     backingName,
-                    Guid.NewGuid(),
+                    operationId,
                     current,
                     capturedBytes,
                     hasCapturedBytes);
+                cancellationToken.ThrowIfCancellationRequested();
                 generatedOutput.Delete(backingName, cancellationToken);
-                if (generatedOutput.Read(backingName).Exists)
+                if (ReadPhone(generatedOutput, backingName, cancellationToken).Exists)
                 {
                     throw new InvalidOperationException(
                         ReferenceEquals(phone, generatedOutput)
@@ -341,21 +459,35 @@ namespace Shmembee.Application.Synchronization
                             : "Generated mobile playlist deletion verification failed.");
                 }
 
-                return SynchronizationLifecycleResult.Succeeded(
-                    ReferenceEquals(phone, generatedOutput)
-                        ? "Phone playlist deleted and verified."
-                        : "Generated mobile playlist deleted; the phone was not changed.");
+                string details = ReferenceEquals(phone, generatedOutput)
+                    ? "Phone playlist deleted and verified."
+                    : "Generated mobile playlist deleted; the phone was not changed.";
+                TryRecordLifecycle(
+                    operationId,
+                    effectivePlaylistId,
+                    "delete_phone",
+                    "completed",
+                    details,
+                    expectedPhoneChecksum: expectedChecksum);
+                return SynchronizationLifecycleResult.Succeeded(details);
             }
             catch (Exception exception)
             {
-                if (backup == null)
-                {
-                    return exception is OperationCanceledException
+                SynchronizationLifecycleResult result = backup == null
+                    ? (exception is OperationCanceledException
                         ? SynchronizationLifecycleResult.Cancelled(exception.Message)
-                        : SynchronizationLifecycleResult.Failed(exception.Message);
-                }
-
-                return LifecycleFailure(exception, () => generatedOutput.Restore(backup));
+                        : SynchronizationLifecycleResult.Failed(exception.Message))
+                    : LifecycleFailure(
+                        exception,
+                        () => RestoreAndVerifyPhoneBackup(backup, expectedChecksum));
+                TryRecordLifecycle(
+                    operationId,
+                    effectivePlaylistId,
+                    "delete_phone",
+                    result.Status == SynchronizationApplyStatus.Cancelled ? "cancelled" : "failed",
+                    result.Details,
+                    expectedPhoneChecksum: expectedChecksum);
+                return result;
             }
         }
 
@@ -363,15 +495,27 @@ namespace Shmembee.Application.Synchronization
             string playlistUrl,
             string playlistName,
             string expectedChecksum,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            string? playlistId = null)
         {
+            Guid operationId = Guid.NewGuid();
+            string effectivePlaylistId = string.IsNullOrWhiteSpace(playlistId)
+                ? playlistUrl
+                : playlistId!;
             cancellationToken.ThrowIfCancellationRequested();
             PlaylistState current = musicBee.Read(playlistUrl);
             if (!current.Exists
                 || !string.Equals(current.Checksum, expectedChecksum, StringComparison.Ordinal))
             {
-                return SynchronizationLifecycleResult.Stale(
-                    "The MusicBee playlist changed before deletion.");
+                const string staleDetails = "The MusicBee playlist changed before deletion.";
+                TryRecordLifecycle(
+                    operationId,
+                    effectivePlaylistId,
+                    "delete_musicbee",
+                    "stale",
+                    staleDetails,
+                    expectedMusicBeeChecksum: expectedChecksum);
+                return SynchronizationLifecycleResult.Stale(staleDetails);
             }
 
             bool attemptedDelete = false;
@@ -386,46 +530,65 @@ namespace Shmembee.Application.Synchronization
                         "MusicBee rejected playlist deletion.");
                 }
 
-                return SynchronizationLifecycleResult.Succeeded(
-                    "MusicBee playlist deleted.");
+                if (musicBee.Read(playlistUrl).Exists)
+                {
+                    throw new InvalidOperationException(
+                        "MusicBee playlist deletion verification failed.");
+                }
+
+                const string details = "MusicBee playlist deleted and verified.";
+                TryRecordLifecycle(
+                    operationId,
+                    effectivePlaylistId,
+                    "delete_musicbee",
+                    "completed",
+                    details,
+                    expectedMusicBeeChecksum: expectedChecksum);
+                return SynchronizationLifecycleResult.Succeeded(details);
             }
             catch (Exception exception)
             {
-                if (!attemptedDelete)
-                {
-                    return exception is OperationCanceledException
+                SynchronizationLifecycleResult result = !attemptedDelete
+                    ? (exception is OperationCanceledException
                         ? SynchronizationLifecycleResult.Cancelled(exception.Message)
-                        : SynchronizationLifecycleResult.Failed(exception.Message);
-                }
-
-                return LifecycleFailure(
-                    exception,
-                    () =>
-                    {
-                        try
+                        : SynchronizationLifecycleResult.Failed(exception.Message))
+                    : LifecycleFailure(
+                        exception,
+                        () =>
                         {
-                            if (musicBee.Read(playlistUrl).Exists)
+                            try
                             {
-                                return;
+                                if (musicBee.Read(playlistUrl).Exists)
+                                {
+                                    return;
+                                }
                             }
-                        }
-                        catch (InvalidOperationException)
-                        {
-                        }
+                            catch (InvalidOperationException)
+                            {
+                            }
 
-                        string recreated = musicBee.Create(
-                            playlistName,
-                            current.Entries);
-                        PlaylistState verified = musicBee.Read(recreated);
-                        if (!string.Equals(
-                            verified.Checksum,
-                            current.Checksum,
-                            StringComparison.Ordinal))
-                        {
-                            throw new InvalidOperationException(
-                                "MusicBee recreation verification failed.");
-                        }
-                    });
+                            string recreated = musicBee.Create(
+                                playlistName,
+                                current.Entries);
+                            PlaylistState verified = musicBee.Read(recreated);
+                            if (!verified.Exists
+                                || !string.Equals(
+                                    verified.Checksum,
+                                    current.Checksum,
+                                    StringComparison.Ordinal))
+                            {
+                                throw new InvalidOperationException(
+                                    "MusicBee recreation verification failed.");
+                            }
+                        });
+                TryRecordLifecycle(
+                    operationId,
+                    effectivePlaylistId,
+                    "delete_musicbee",
+                    result.Status == SynchronizationApplyStatus.Cancelled ? "cancelled" : "failed",
+                    result.Details,
+                    expectedMusicBeeChecksum: expectedChecksum);
+                return result;
             }
         }
 
@@ -474,11 +637,65 @@ namespace Shmembee.Application.Synchronization
             }
         }
 
+        private void TryRecordLifecycle(
+            Guid operationId,
+            string playlistId,
+            string operationKind,
+            string status,
+            string details,
+            string? expectedMusicBeeChecksum = null,
+            string? expectedPhoneChecksum = null,
+            string? verifiedMusicBeeChecksum = null,
+            string? verifiedPhoneChecksum = null)
+        {
+            if (!(history is ILifecycleSynchronizationHistory lifecycleHistory))
+            {
+                return;
+            }
+
+            try
+            {
+                lifecycleHistory.RecordLifecycleOperation(
+                    operationId,
+                    playlistId,
+                    operationKind,
+                    status,
+                    details,
+                    expectedMusicBeeChecksum,
+                    expectedPhoneChecksum,
+                    verifiedMusicBeeChecksum,
+                    verifiedPhoneChecksum);
+            }
+            catch (Exception)
+            {
+                // Preserve the primary endpoint result if local history also fails.
+            }
+        }
+
+        private static PlaylistState ReadPhone(
+            IPhonePlaylistReader reader,
+            string backingName,
+            CancellationToken cancellationToken) =>
+            reader is ICancellablePhonePlaylistReader cancellable
+                ? cancellable.Read(backingName, cancellationToken)
+                : reader.Read(backingName);
+
         private PlaylistState ReadPhoneForPreflight(
             string backingName,
+            CancellationToken cancellationToken,
             out byte[]? rawBytes,
             out bool hasCapturedRawBytes)
         {
+            if (ReferenceEquals(phone, generatedOutput)
+                && generatedOutput is ICancellablePhonePlaylistRawBackupWriter cancellableRawWriter)
+            {
+                hasCapturedRawBytes = true;
+                return cancellableRawWriter.ReadWithRawBytes(
+                    backingName,
+                    out rawBytes,
+                    cancellationToken);
+            }
+
             if (ReferenceEquals(phone, generatedOutput)
                 && generatedOutput is IPhonePlaylistRawBackupWriter rawWriter)
             {
@@ -488,7 +705,7 @@ namespace Shmembee.Application.Synchronization
 
             hasCapturedRawBytes = false;
             rawBytes = null;
-            return phone.Read(backingName);
+            return ReadPhone(phone, backingName, cancellationToken);
         }
 
         private PlaylistBackup BackupPhone(
@@ -509,6 +726,28 @@ namespace Shmembee.Application.Synchronization
             }
 
             return generatedOutput.Backup(backingName, operationId);
+        }
+
+        private void RestoreAndVerifyPhoneBackup(
+            PlaylistBackup phoneBackup,
+            string fallbackExpectedChecksum)
+        {
+            generatedOutput.Restore(phoneBackup);
+            PlaylistState restoredPhone = ReadPhone(
+                generatedOutput,
+                phoneBackup.BackingName,
+                CancellationToken.None);
+            string expectedRestoredChecksum =
+                phoneBackup.Checksum ?? fallbackExpectedChecksum;
+            if (restoredPhone.Exists != phoneBackup.Existed
+                || (phoneBackup.Existed
+                    && !string.Equals(
+                        restoredPhone.Checksum,
+                        expectedRestoredChecksum,
+                        StringComparison.Ordinal)))
+            {
+                throw new InvalidOperationException("Phone rollback verification failed.");
+            }
         }
 
         private static bool StateMatches(
@@ -533,19 +772,7 @@ namespace Shmembee.Application.Synchronization
             {
                 try
                 {
-                    generatedOutput.Restore(phoneBackup);
-                    PlaylistState restoredPhone = generatedOutput.Read(plan.PhoneBackingName);
-                    string expectedRestoredChecksum =
-                        phoneBackup.Checksum ?? plan.ExpectedPhoneChecksum;
-                    if (restoredPhone.Exists != phoneBackup.Existed
-                        || (phoneBackup.Existed
-                            && !string.Equals(
-                                restoredPhone.Checksum,
-                                expectedRestoredChecksum,
-                                StringComparison.Ordinal)))
-                    {
-                        failures.Add("Phone rollback verification failed.");
-                    }
+                    RestoreAndVerifyPhoneBackup(phoneBackup, plan.ExpectedPhoneChecksum);
                 }
                 catch (Exception exception)
                 {

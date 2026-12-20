@@ -20,6 +20,11 @@ namespace Shmembee.Application.Synchronization
         PlaylistState Read(string backingName);
     }
 
+    public interface ICancellablePhonePlaylistReader : IPhonePlaylistReader
+    {
+        PlaylistState Read(string backingName, CancellationToken cancellationToken);
+    }
+
     public interface IPhonePlaylistWriter : IPhonePlaylistReader
     {
         PlaylistBackup Backup(string backingName, Guid operationId);
@@ -45,6 +50,18 @@ namespace Shmembee.Application.Synchronization
             string? checksum);
     }
 
+    public interface ICancellablePhonePlaylistRawBackupWriter :
+        IPhonePlaylistRawBackupWriter,
+        ICancellablePhonePlaylistReader
+    {
+        PlaylistState ReadWithRawBytes(
+            string backingName,
+            out byte[]? rawBytes,
+            CancellationToken cancellationToken);
+
+        bool RawBytesMatch(IReadOnlyList<string> phonePaths, byte[]? rawBytes);
+    }
+
     public interface ISynchronizationHistory
     {
         void Started(SynchronizationPlan plan);
@@ -57,6 +74,20 @@ namespace Shmembee.Application.Synchronization
         void CommitPending(SynchronizationPlan plan, string details);
 
         void Failed(SynchronizationPlan plan, string details);
+    }
+
+    public interface ILifecycleSynchronizationHistory : ISynchronizationHistory
+    {
+        void RecordLifecycleOperation(
+            Guid operationId,
+            string playlistId,
+            string operationKind,
+            string status,
+            string details,
+            string? expectedMusicBeeChecksum = null,
+            string? expectedPhoneChecksum = null,
+            string? verifiedMusicBeeChecksum = null,
+            string? verifiedPhoneChecksum = null);
     }
 
     public sealed class PlaylistState

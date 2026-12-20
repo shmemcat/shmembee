@@ -54,8 +54,10 @@ namespace Shmembee.Windows
     /// </summary>
     public sealed class AdbPhoneTransport :
         IPlaylistFileTransport,
+        ICancellablePlaylistFileReader,
         IPhonePlaylistCatalogReader,
         IPhonePlaylistSnapshotReader,
+        ICancellablePhonePlaylistSnapshotReader,
         IProgressivePhoneMediaTrackReader,
         IPhoneConnectionProbe
     {
@@ -152,22 +154,33 @@ namespace Shmembee.Windows
                 .ToList();
         }
 
-        public IReadOnlyList<PhonePlaylistContent> ReadPlaylistSnapshot()
+        public IReadOnlyList<PhonePlaylistContent> ReadPlaylistSnapshot() =>
+            ReadPlaylistSnapshot(CancellationToken.None);
+
+        public IReadOnlyList<PhonePlaylistContent> ReadPlaylistSnapshot(
+            CancellationToken cancellationToken)
         {
-            string serial = GetSerialForOperation(CancellationToken.None);
-            if (TryReadPlaylistSnapshotViaTar(serial, out IReadOnlyList<PhonePlaylistContent> tarPlaylists))
+            cancellationToken.ThrowIfCancellationRequested();
+            string serial = GetSerialForOperation(cancellationToken);
+            if (TryReadPlaylistSnapshotViaTar(
+                serial,
+                cancellationToken,
+                out IReadOnlyList<PhonePlaylistContent> tarPlaylists))
             {
                 MarkRemoteDirectoryVerified();
                 return tarPlaylists;
             }
 
-            IReadOnlyList<PhonePlaylistContent> framed = ReadPlaylistSnapshotFramed(serial);
+            IReadOnlyList<PhonePlaylistContent> framed = ReadPlaylistSnapshotFramed(
+                serial,
+                cancellationToken);
             MarkRemoteDirectoryVerified();
             return framed;
         }
 
         private bool TryReadPlaylistSnapshotViaTar(
             string serial,
+            CancellationToken cancellationToken,
             out IReadOnlyList<PhonePlaylistContent> playlists)
         {
             playlists = Array.Empty<PhonePlaylistContent>();
@@ -184,28 +197,31 @@ namespace Shmembee.Windows
                 + "done; "
                 + "if [ $# -eq 0 ]; then printf 'EMPTY\\n'; exit 0; fi; "
                 + "printf 'TAR\\n'; "
-                + "tar -cf - -- \"$@\" 2>/dev/null";
+                + "tar -chf - -- \"$@\" 2>/dev/null";
             AdbProcessResult result = RunAdb(
                 new[] { "-s", serial, "exec-out", script },
-                CancellationToken.None);
+                cancellationToken);
+            int offset = 0;
+            string? header = result.StandardOutput.Length > 0
+                ? ReadUtf8Line(result.StandardOutput, ref offset)
+                : null;
+            if (header != null && header.StartsWith("ERR:", StringComparison.Ordinal))
+            {
+                InvalidateConnectionState();
+                throw new IOException(
+                    "Phone playlist folder '" + RemotePlaylistDirectory
+                        + "' returned ADB error '" + header + "'.");
+            }
+
             if (result.ExitCode != 0 || result.StandardOutput.Length == 0)
             {
                 return false;
             }
 
-            int offset = 0;
-            string? header = ReadUtf8Line(result.StandardOutput, ref offset);
             if (string.Equals(header, "EMPTY", StringComparison.Ordinal))
             {
                 playlists = Array.Empty<PhonePlaylistContent>();
                 return true;
-            }
-
-            if (header != null && header.StartsWith("ERR:", StringComparison.Ordinal))
-            {
-                throw new IOException(
-                    "Phone playlist folder '" + RemotePlaylistDirectory
-                        + "' returned ADB error '" + header + "'.");
             }
 
             if (!string.Equals(header, "TAR", StringComparison.Ordinal))
@@ -218,14 +234,24 @@ namespace Shmembee.Windows
                 return false;
             }
 
-            playlists = ParseTarPlaylistArchive(
-                result.StandardOutput,
-                offset,
-                RemotePlaylistDirectory);
-            return true;
+            try
+            {
+                playlists = ParseTarPlaylistArchive(
+                    result.StandardOutput,
+                    offset,
+                    RemotePlaylistDirectory);
+                return true;
+            }
+            catch (IOException exception) when (
+                exception.Message.IndexOf("differ only by case", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                return false;
+            }
         }
 
-        private IReadOnlyList<PhonePlaylistContent> ReadPlaylistSnapshotFramed(string serial)
+        private IReadOnlyList<PhonePlaylistContent> ReadPlaylistSnapshotFramed(
+            string serial,
+            CancellationToken cancellationToken)
         {
             string dirArg = EncodePosixUtf8Arg(RemotePlaylistDirectory);
             string script =
@@ -244,15 +270,37 @@ namespace Shmembee.Windows
                 + "printf 'END\\n'";
             AdbProcessResult result = RunAdb(
                 new[] { "-s", serial, "exec-out", script },
-                CancellationToken.None);
+                cancellationToken);
+            if (result.StandardOutput.Length > 0)
+            {
+                int probeOffset = 0;
+                string? firstLine = ReadUtf8Line(result.StandardOutput, ref probeOffset);
+                if (firstLine != null && firstLine.StartsWith("ERR:", StringComparison.Ordinal))
+                {
+                    InvalidateConnectionState();
+                    throw new IOException(
+                        "Phone playlist folder '" + RemotePlaylistDirectory
+                            + "' returned ADB error '" + firstLine + "'.");
+                }
+            }
+
             if (result.ExitCode != 0)
             {
+                InvalidateConnectionState();
                 throw new IOException(
                     "ADB failed while reading playlists from '" + RemotePlaylistDirectory + "'."
                         + FormatErrorDetail(result.StandardError));
             }
 
-            return ParsePlaylistSnapshot(result.StandardOutput, RemotePlaylistDirectory);
+            try
+            {
+                return ParsePlaylistSnapshot(result.StandardOutput, RemotePlaylistDirectory);
+            }
+            catch (IOException)
+            {
+                InvalidateConnectionState();
+                throw;
+            }
         }
 
         public IReadOnlyList<string> ReadMediaPaths() =>
@@ -495,12 +543,96 @@ namespace Shmembee.Windows
             string script =
                 "content query --uri content://media/external/audio/media --projection " + projection
                 + whereClause
-                + " 2>/dev/null && printf '" + MediaEndSentinel + "\\n'";
+                + " && printf '" + MediaEndSentinel + "\\n'";
 
             bool sawEnd = false;
+            bool sawNoResultFound = false;
             int seenLines = 0;
             var timer = Stopwatch.StartNew();
             long lastReportMs = 0;
+            StringBuilder? pendingRow = null;
+
+            void FlushPendingRow()
+            {
+                if (pendingRow == null)
+                {
+                    return;
+                }
+
+                string record = pendingRow.ToString();
+                pendingRow = null;
+                string fullPath;
+                string? artist = null;
+                string? albumArtist = null;
+                string? album = null;
+                string? title = null;
+                int? durationSeconds = null;
+                int? discNumber = null;
+                int? trackNumber = null;
+                long? sizeBytes = null;
+                if (includeMetadata)
+                {
+                    if (!TryParseMediaStoreTrackRow(
+                        record,
+                        out fullPath,
+                        out artist,
+                        out albumArtist,
+                        out album,
+                        out title,
+                        out durationSeconds,
+                        out discNumber,
+                        out trackNumber,
+                        out sizeBytes))
+                    {
+                        return;
+                    }
+                }
+                else if (!TryParseMediaStoreDataRow(record, out fullPath))
+                {
+                    return;
+                }
+
+                if (!fullPath.StartsWith(mediaPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+
+                seenLines++;
+                if (seenLines > MaximumMediaObjectCount)
+                {
+                    throw new InvalidOperationException(
+                        "The phone media folder contains more than "
+                            + MaximumMediaObjectCount + " files.");
+                }
+
+                string relative = StripAndroidRootPrefix(fullPath, rootPrefix);
+                if (IsSafeRelativeMediaPath(relative))
+                {
+                    collected.Add(new PhoneMediaTrack(
+                        relative,
+                        artist: artist,
+                        albumArtist: albumArtist,
+                        album: album,
+                        title: title,
+                        durationSeconds: durationSeconds,
+                        discNumber: discNumber,
+                        trackNumber: trackNumber,
+                        sizeBytes: sizeBytes));
+                }
+
+                long nowMs = timer.ElapsedMilliseconds;
+                if (progress != null
+                    && (seenLines % MediaProgressFileBatch == 0
+                        || nowMs - lastReportMs >= MediaProgressIntervalMilliseconds))
+                {
+                    lastReportMs = nowMs;
+                    progress.Report(new PhoneMediaTraversalProgress(
+                        seenLines,
+                        0,
+                        1,
+                        collected.Count));
+                }
+            }
 
             progress?.Report(new PhoneMediaTraversalProgress(0, 0, 1, 0));
 
@@ -510,69 +642,38 @@ namespace Shmembee.Windows
                 {
                     if (string.Equals(line, MediaEndSentinel, StringComparison.Ordinal))
                     {
+                        FlushPendingRow();
                         sawEnd = true;
                         return;
                     }
 
-                    if (!TryParseMediaStoreTrackRow(
-                        line,
-                        out string fullPath,
-                        out string? artist,
-                        out string? albumArtist,
-                        out string? album,
-                        out string? title,
-                        out int? durationSeconds,
-                        out int? discNumber,
-                        out int? trackNumber,
-                        out long? sizeBytes))
+                    if (line.StartsWith("Row:", StringComparison.Ordinal))
                     {
+                        FlushPendingRow();
+                        pendingRow = new StringBuilder(line);
                         return;
                     }
 
-                    if (!fullPath.StartsWith(mediaPrefix, StringComparison.OrdinalIgnoreCase))
+                    if (pendingRow != null)
                     {
+                        pendingRow.Append(' ').Append(line);
                         return;
                     }
 
-                    seenLines++;
-                    if (seenLines > MaximumMediaObjectCount)
+                    if (string.Equals(line.Trim(), "No result found.", StringComparison.OrdinalIgnoreCase))
                     {
-                        throw new InvalidOperationException(
-                            "The phone media folder contains more than "
-                                + MaximumMediaObjectCount + " files.");
-                    }
-
-                    string relative = StripAndroidRootPrefix(fullPath, rootPrefix);
-                    if (IsSafeRelativeMediaPath(relative))
-                    {
-                        collected.Add(new PhoneMediaTrack(
-                            relative,
-                            artist: artist,
-                            albumArtist: albumArtist,
-                            album: album,
-                            title: title,
-                            durationSeconds: durationSeconds,
-                            discNumber: discNumber,
-                            trackNumber: trackNumber,
-                            sizeBytes: sizeBytes));
-                    }
-
-                    long nowMs = timer.ElapsedMilliseconds;
-                    if (progress != null
-                        && (seenLines % MediaProgressFileBatch == 0
-                            || nowMs - lastReportMs >= MediaProgressIntervalMilliseconds))
-                    {
-                        lastReportMs = nowMs;
-                        progress.Report(new PhoneMediaTraversalProgress(
-                            seenLines,
-                            0,
-                            1,
-                            collected.Count));
+                        sawNoResultFound = true;
                     }
                 },
                 cancellationToken);
 
-            if (result.ExitCode != 0 || !sawEnd)
+            FlushPendingRow();
+
+            if (result.ExitCode != 0
+                || !sawEnd
+                || (includeMetadata
+                    && collected.Count == 0
+                    && (!sawNoResultFound || !string.IsNullOrWhiteSpace(result.StandardError))))
             {
                 queryFailed = true;
                 return false;
@@ -700,10 +801,14 @@ namespace Shmembee.Windows
             return true;
         }
 
-        public byte[]? Read(string backingName)
+        public byte[]? Read(string backingName) =>
+            Read(backingName, CancellationToken.None);
+
+        public byte[]? Read(string backingName, CancellationToken cancellationToken)
         {
             ValidateBackingName(backingName);
-            string serial = GetSerialForOperation(CancellationToken.None);
+            cancellationToken.ThrowIfCancellationRequested();
+            string serial = GetSerialForOperation(cancellationToken);
             string dirArg = EncodePosixUtf8Arg(RemotePlaylistDirectory);
             string targetArg = EncodePosixUtf8Arg(
                 CombineAndroidPath(RemotePlaylistDirectory, backingName));
@@ -716,7 +821,20 @@ namespace Shmembee.Windows
                 + "else printf 'MISSING\\n'; fi";
             AdbProcessResult result = RunAdb(
                 new[] { "-s", serial, "exec-out", script },
-                CancellationToken.None);
+                cancellationToken);
+            if (result.StandardOutput.Length > 0)
+            {
+                int probeOffset = 0;
+                string? status = ReadUtf8Line(result.StandardOutput, ref probeOffset);
+                if (status != null && status.StartsWith("ERR:", StringComparison.Ordinal))
+                {
+                    InvalidateConnectionState();
+                    throw new IOException(
+                        "Phone playlist folder could not be accessed while reading '"
+                            + backingName + "' (" + status + ").");
+                }
+            }
+
             if (result.ExitCode != 0)
             {
                 InvalidateConnectionState();
@@ -980,12 +1098,7 @@ namespace Shmembee.Windows
         {
             if (!string.IsNullOrWhiteSpace(configuredPath))
             {
-                string trimmed = configuredPath!.Trim();
-                if (File.Exists(trimmed)
-                    || (trimmed.IndexOfAny(FolderSeparators) < 0 && trimmed.IndexOf(':') < 0))
-                {
-                    return trimmed;
-                }
+                return configuredPath!.Trim();
             }
 
             string localAppData = Environment.GetFolderPath(
@@ -1418,7 +1531,7 @@ namespace Shmembee.Windows
             string wrapped = shellCommand
                 + " && { printf '" + OkSentinel + "\\n'; "
                 + "(if command -v timeout >/dev/null 2>&1; then timeout 5 " + scanCommand
-                + "; else " + scanCommand + "; fi) </dev/null >/dev/null 2>&1 || true; }";
+                + "; else " + scanCommand + " </dev/null >/dev/null 2>&1 & fi) </dev/null >/dev/null 2>&1 || true; }";
             AdbProcessResult result = RunAdb(
                 new[] { "-s", serial, "shell", wrapped },
                 cancellationToken);
@@ -1581,7 +1694,7 @@ namespace Shmembee.Windows
         private static string StripAndroidRootPrefix(string line, string rootPrefix)
         {
             string normalized = line.TrimEnd('\r').Replace('\\', '/');
-            if (normalized.StartsWith(rootPrefix, StringComparison.Ordinal))
+            if (normalized.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
             {
                 return normalized.Substring(rootPrefix.Length);
             }

@@ -79,7 +79,11 @@ namespace Shmembee.Core.Reconciliation
             {
                 OccurrenceChoice choice = completeSide.HasValue
                     ? completeSide == PlaylistSide.MusicBee
-                        ? OccurrenceChoice.MusicBee
+                        ? (occurrence.Membership == OccurrenceMembership.Both
+                            && occurrence.IsChoiceBlocked(OccurrenceChoice.MusicBee, out _)
+                            && !occurrence.IsChoiceBlocked(OccurrenceChoice.Phone, out _)
+                            ? OccurrenceChoice.Phone
+                            : OccurrenceChoice.MusicBee)
                         : OccurrenceChoice.Phone
                     : choices != null && choices.TryGetValue(occurrence.Key, out OccurrenceChoice configured)
                         ? configured
@@ -130,20 +134,28 @@ namespace Shmembee.Core.Reconciliation
             IReadOnlyList<string> alternateOrder = orderSide == PlaylistSide.MusicBee
                 ? diff.PhoneOrder
                 : diff.MusicBeeOrder;
-            List<string> resultKeys = sourceOrder.Where(selected.ContainsKey).ToList();
-            var resultSet = new HashSet<string>(resultKeys, StringComparer.Ordinal);
+            var resultList = new LinkedList<string>();
+            var nodeByKey = new Dictionary<string, LinkedListNode<string>>(StringComparer.Ordinal);
+            foreach (string key in sourceOrder)
+            {
+                if (selected.ContainsKey(key) && !nodeByKey.ContainsKey(key))
+                {
+                    nodeByKey[key] = resultList.AddLast(key);
+                }
+            }
+
             for (int sourceIndex = 0; sourceIndex < alternateOrder.Count; sourceIndex++)
             {
                 string key = alternateOrder[sourceIndex];
-                if (!selected.ContainsKey(key) || !resultSet.Add(key))
+                if (!selected.ContainsKey(key) || nodeByKey.ContainsKey(key))
                 {
                     continue;
                 }
 
-                InsertByNearestAnchor(resultKeys, resultSet, alternateOrder, sourceIndex, key);
+                InsertByNearestAnchor(resultList, nodeByKey, alternateOrder, sourceIndex, key);
             }
 
-            return new PlaylistBuildResult(resultKeys.Select(key => selected[key]), reasons);
+            return new PlaylistBuildResult(resultList.Select(key => selected[key]), reasons);
         }
 
         private static PlaylistSideEntry? ChooseEntry(
@@ -178,15 +190,15 @@ namespace Shmembee.Core.Reconciliation
         }
 
         private static void InsertByNearestAnchor(
-            List<string> result,
-            HashSet<string> resultSet,
+            LinkedList<string> result,
+            Dictionary<string, LinkedListNode<string>> nodeByKey,
             IReadOnlyList<string> sourceOrder,
             int sourceIndex,
             string key)
         {
             if (result.Count == 0)
             {
-                result.Add(key);
+                nodeByKey[key] = result.AddLast(key);
                 return;
             }
 
@@ -194,29 +206,23 @@ namespace Shmembee.Core.Reconciliation
             for (int distance = 1; distance <= maxDistance; distance++)
             {
                 int previousIndex = sourceIndex - distance;
-                if (previousIndex >= 0 && resultSet.Contains(sourceOrder[previousIndex]))
+                if (previousIndex >= 0
+                    && nodeByKey.TryGetValue(sourceOrder[previousIndex], out LinkedListNode<string>? previousNode))
                 {
-                    int previousResult = result.IndexOf(sourceOrder[previousIndex]);
-                    if (previousResult >= 0)
-                    {
-                        result.Insert(previousResult + 1, key);
-                        return;
-                    }
+                    nodeByKey[key] = result.AddAfter(previousNode, key);
+                    return;
                 }
 
                 int nextIndex = sourceIndex + distance;
-                if (nextIndex < sourceOrder.Count && resultSet.Contains(sourceOrder[nextIndex]))
+                if (nextIndex < sourceOrder.Count
+                    && nodeByKey.TryGetValue(sourceOrder[nextIndex], out LinkedListNode<string>? nextNode))
                 {
-                    int nextResult = result.IndexOf(sourceOrder[nextIndex]);
-                    if (nextResult >= 0)
-                    {
-                        result.Insert(nextResult, key);
-                        return;
-                    }
+                    nodeByKey[key] = result.AddBefore(nextNode, key);
+                    return;
                 }
             }
 
-            result.Add(key);
+            nodeByKey[key] = result.AddLast(key);
         }
     }
 }

@@ -1,35 +1,41 @@
 {
-  "fixtureManifestVersion": 1,
-  "rationale": "Platform-neutral index of Phase 2 contracts; every child manifest carries exact expected data and case rationale for independent Kotlin and C# consumers.",
+  "fixtureManifestVersion": 2,
+  "rationale": "Platform-neutral index of Phase 2 contracts; every child manifest carries exact expected data, SHA-256 integrity digest (LF-normalized UTF-8), and case rationale for independent Kotlin and C# consumers.",
   "contracts": [
     {
       "id": "m3u-parser-v1",
       "manifest": "parser/m3u-parser-v1.json",
-      "rationale": "Desktop-compatible playlist parsing."
+      "sha256": "f3b60f2072905c34d5d5ec77866a8970dce0747141e59630d83e338e50dece74",
+      "rationale": "Desktop-compatible playlist parsing with strict UTF-8/16/32 decoding and ASCII whitespace trimming."
     },
     {
       "id": "phone-path-v1",
       "manifest": "normalization/phone-path-v1.json",
-      "rationale": "Path normalization and explicit comparison."
+      "sha256": "c794036f9f5272748863ba8bb7058af6de7ad2c8a04ab8f7262be4fda924015d",
+      "rationale": "Collapse-then-strip path normalization (ASCII whitespace only) and explicit comparison."
     },
     {
       "id": "semantic-checksum-v1",
       "manifest": "checksums/semantic-checksum-v1.json",
+      "sha256": "80de136744c2a7a88ceeb4344e0b9c3663e7f7962296c1eef28dda41b37dd412",
       "rationale": "Ordered semantic identity independent of existence."
     },
     {
       "id": "m3u-writer-v1",
       "manifest": "writer/m3u-writer-v1.json",
-      "rationale": "Deterministic path-only UTF-8 output."
+      "sha256": "0908740175b4860489bf980e995860ec887e4671c0c6ab443955e496d374b280",
+      "rationale": "Deterministic NFC-normalized path-only UTF-8 output."
     },
     {
       "id": "canonical-gonemad-profile-v1",
       "manifest": "gonemad/canonical-gonemad-profile-v1.json",
+      "sha256": "93495b09c800ddfa15167e45cbfd702291b43930089aeb5fbf00529e6cd944ac",
       "rationale": "Typed mutation eligibility."
     },
     {
       "id": "playlist-operations-v1",
       "manifest": "operations/playlist-operations-v1.json",
+      "sha256": "71dfe4a01e15bb99b03256a09a1398b719427f3825fe592cd1fafc614ce34e2b",
       "rationale": "Pure membership and edit transforms."
     }
   ]

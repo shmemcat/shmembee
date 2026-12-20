@@ -34,10 +34,38 @@ namespace Shmembee.Core.Paths
             string title = StripFileExtension(fileName)
                 .Normalize(NormalizationForm.FormC)
                 .Trim();
+            string artistPrefix = (artist ?? string.Empty).Normalize(NormalizationForm.FormC).Trim();
+            string normalizedArtist = artistPrefix.Length > 0
+                ? NormalizePrefix(artistPrefix)
+                : string.Empty;
+            bool strippedArtistPrefix = false;
+
             Match match = NumberedPrefix.Match(title);
             if (!match.Success)
             {
                 match = CompactNumberedPrefix.Match(title);
+            }
+
+            if (!match.Success && artistPrefix.Length > 0)
+            {
+                // Strip a matching leading artist prefix before EmbeddedNumberedPrefix so
+                // hyphenated artists ending in digits (e.g. "Blink-182 - Song") are not
+                // misparsed as a track number.
+                if (TryStripLeadingArtistPrefix(title, artistPrefix, normalizedArtist, out string artistRemainder))
+                {
+                    title = artistRemainder;
+                    strippedArtistPrefix = true;
+                    while (TryStripLeadingArtistPrefix(title, artistPrefix, normalizedArtist, out string nextRemainder))
+                    {
+                        title = nextRemainder;
+                    }
+
+                    match = NumberedPrefix.Match(title);
+                    if (!match.Success)
+                    {
+                        match = CompactNumberedPrefix.Match(title);
+                    }
+                }
             }
 
             if (!match.Success)
@@ -74,11 +102,8 @@ namespace Shmembee.Core.Paths
                 title = LeadingPlaceholderPrefix.Replace(title, string.Empty);
             }
 
-            string artistPrefix = (artist ?? string.Empty).Normalize(NormalizationForm.FormC).Trim();
-            bool strippedArtistPrefix = false;
             if (artistPrefix.Length > 0)
             {
-                string normalizedArtist = NormalizePrefix(artistPrefix);
                 while (TryStripLeadingArtistPrefix(title, artistPrefix, normalizedArtist, out string remainder))
                 {
                     title = remainder;

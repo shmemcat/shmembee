@@ -1,5 +1,6 @@
 using Shmembee.Application.Desktop;
 using Shmembee.Application.Ports;
+using Shmembee.Application.Reconciliation;
 using Shmembee.Application.Synchronization;
 using Shmembee.Core.Paths;
 using Shmembee.Core.Playlists;
@@ -270,6 +271,188 @@ public sealed class SafetyAndCorrectnessTests
         Assert.Equal(OccurrenceMembership.Both, occurrence.Membership);
         Assert.Equal(OccurrenceChoice.MusicBee, occurrence.DefaultChoice);
         Assert.True(occurrence.IsChoiceBlocked(occurrence.DefaultChoice, out _));
+    }
+
+    [Fact]
+    public void UniqueFileNameDoesNotMismatchDifferentArtistAndAllowsReplacementMatch()
+    {
+        var wrongArtist = new LibraryTrack(
+            "wrong",
+            @"D:\Music\Artist B\Album B\01 - Intro.mp3",
+            artist: "Artist B",
+            title: "Intro",
+            album: "Album B");
+        var realReplacement = new LibraryTrack(
+            "real",
+            @"D:\Music\Artist A\Album A\01 Intro.flac",
+            artist: "Artist A",
+            title: "Intro",
+            album: "Album A");
+
+        ResolutionResult result = new TrackResolver().Resolve(
+            new TrackReference(
+                "Music/Artist A/Album A/01 - Intro.mp3",
+                artist: "Artist A",
+                title: "Intro",
+                albumArtist: "Artist A",
+                album: "Album A"),
+            [wrongArtist, realReplacement]);
+
+        Assert.Equal(ResolutionStatus.Matched, result.Status);
+        Assert.Same(realReplacement, result.Match);
+    }
+
+    [Fact]
+    public void PhoneFileNameParserDoesNotMisparsedHyphenatedArtistDigitsAsTrackNumber()
+    {
+        PhoneFileNameMetadata unnumbered = PhoneFileNameParser.Parse(
+            "Blink-182 - All the Small Things.mp3",
+            "Blink-182");
+        Assert.Equal("All the Small Things", unnumbered.Title);
+        Assert.Null(unnumbered.TrackNumber);
+        Assert.Null(unnumbered.DiscNumber);
+
+        PhoneFileNameMetadata numbered = PhoneFileNameParser.Parse(
+            "Blink-182 - 03 - What's My Age Again.mp3",
+            "Blink-182");
+        Assert.Equal("What's My Age Again", numbered.Title);
+        Assert.Equal(3, numbered.TrackNumber);
+    }
+
+    [Fact]
+    public void StemAndPhoneTemplateRejectCrossArtistMatchesOnGenericAlbumWithoutCorroboration()
+    {
+        var otherArtistNumericStem = new LibraryTrack(
+            "other-stem",
+            @"D:\Music\Artist B\Greatest Hits\01.flac",
+            artist: "Artist B",
+            title: "Track B",
+            albumArtist: "Artist B",
+            album: "Greatest Hits");
+        ResolutionResult stemResult = new TrackResolver().Resolve(
+            new TrackReference(
+                "Music/Artist A/Greatest Hits/01.mp3",
+                artist: "Artist A",
+                title: "Track A",
+                albumArtist: "Artist A",
+                album: "Greatest Hits"),
+            [otherArtistNumericStem]);
+        Assert.Equal(ResolutionStatus.Unmatched, stemResult.Status);
+
+        var otherArtistSameTitle = new LibraryTrack(
+            "other-title",
+            @"D:\Music\Artist B\Greatest Hits\Home.flac",
+            artist: "Artist B",
+            title: "Home",
+            albumArtist: "Artist B",
+            album: "Greatest Hits");
+        ResolutionResult templateResult = new TrackResolver().Resolve(
+            new TrackReference(
+                "Music/Artist A/Greatest Hits/99 - Home.mp3",
+                artist: "Artist A",
+                title: "Home",
+                albumArtist: "Artist A",
+                album: "Greatest Hits"),
+            [otherArtistSameTitle]);
+        Assert.Equal(ResolutionStatus.Unmatched, templateResult.Status);
+    }
+
+    [Fact]
+    public void CreatePhoneBackingNameHandlesReservedDeviceNamesAndLongUtf8Names()
+    {
+        string reserved = PlaylistCatalogService.CreatePhoneBackingName("CON");
+        Assert.Equal("_CON.m3u", reserved);
+        Assert.True(PlaylistFileNameRules.IsValidBackingName(reserved));
+
+        string longJapanese = new string('あ', 120);
+        string bounded = PlaylistCatalogService.CreatePhoneBackingName(longJapanese);
+        Assert.True(PlaylistFileNameRules.IsValidBackingName(bounded));
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(bounded) <= PlaylistFileNameRules.DefaultMaxUtf8Bytes);
+    }
+
+    [Fact]
+    public void PlaylistPairKeyAndCatalogDeduplicationCompareWindowsPlaylistUrlsCaseInsensitively()
+    {
+        var left = new PlaylistPairKey(@"C:\Playlists\Mix.m3u", "Mix.m3u");
+        var right = new PlaylistPairKey(@"c:\playlists\mix.m3u", "MIX.M3U");
+        Assert.Equal(left, right);
+        Assert.Equal(left.GetHashCode(), right.GetHashCode());
+
+        var service = new PlaylistCatalogService(
+            new FakeLibraryReader(
+            [
+                new MusicPlaylist(@"C:\Playlists\Mix.m3u", "Mix", Array.Empty<string>()),
+                new MusicPlaylist(@"c:\playlists\mix.m3u", "Mix", Array.Empty<string>())
+            ]),
+            new FakePhoneCatalogReader([new PhonePlaylistFile("Mix.m3u", "Mix.m3u")]));
+        PlaylistCatalog catalog = service.Build();
+        PlaylistCatalogRow row = Assert.Single(catalog.Rows);
+        Assert.Equal(PlaylistPairingStatus.Paired, row.Status);
+    }
+
+    [Fact]
+    public void TakeCompleteSideMusicBeeFallsBackToProvenPhoneEntryForBothOccurrence()
+    {
+        var id = new TrackIdentity(@"D:\Music\Artist\Song.mp3");
+        var musicBeeEntry = new PlaylistSideEntry(
+            id,
+            @"D:\Music\Artist\Song.mp3",
+            musicBeeValue: @"D:\Music\Artist\Song.mp3",
+            phoneValue: null,
+            phonePathProof: PhonePathProof.Unknown);
+        var phoneEntry = new PlaylistSideEntry(
+            id,
+            "Music/Artist/Song.mp3",
+            musicBeeValue: @"D:\Music\Artist\Song.mp3",
+            phoneValue: "Music/Artist/Song.mp3",
+            phonePathProof: PhonePathProof.Proven);
+
+        PlaylistDiff diff = PlaylistDiffEngine.Compare([musicBeeEntry], [phoneEntry]);
+        PlaylistBuildResult built = PlaylistResultBuilder.TakeCompleteSide(
+            diff,
+            PlaylistSide.MusicBee,
+            PlaylistSide.MusicBee);
+
+        Assert.False(built.IsBlocked);
+        Assert.Equal("Music/Artist/Song.mp3", Assert.Single(built.Entries).ValueFor(PlaylistSide.Phone));
+    }
+
+    [Fact]
+    public void ApprovedTrackMappingsProvidesNormalizedCaseInsensitiveLookup()
+    {
+        var track = new LibraryTrack("approved", @"D:\Music\Song.flac");
+        ApprovedTrackMappings mappings = TrackResolverIndex.CreateApprovedMappings(
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["/storage/emulated/0/Music/Old/Song.mp3"] = track.Url
+            });
+
+        ResolutionResult result = new TrackResolver().CreateIndex([track]).Resolve(
+            new TrackReference("music/old/song.mp3"),
+            mappings);
+
+        Assert.Equal(ResolutionStatus.Matched, result.Status);
+        Assert.Equal(MatchConfidence.ApprovedMapping, result.Confidence);
+        Assert.Same(track, result.Match);
+    }
+
+    [Fact]
+    public void PlaylistResultBuilderPreservesOrderForLargeDisjointPlaylistEfficiently()
+    {
+        PlaylistSideEntry[] entries = Enumerable.Range(0, 2000)
+            .Select(i => new PlaylistSideEntry(new TrackIdentity($"track-{i}"), $"track-{i}"))
+            .ToArray();
+        PlaylistDiff diff = PlaylistDiffEngine.Compare(entries, Array.Empty<PlaylistSideEntry>());
+
+        PlaylistBuildResult built = PlaylistResultBuilder.TakeCompleteSide(
+            diff,
+            PlaylistSide.MusicBee,
+            PlaylistSide.Phone);
+
+        Assert.False(built.IsBlocked);
+        Assert.Equal(2000, built.Entries.Count);
+        Assert.Equal("track-0", built.Entries[0].Track.Value);
+        Assert.Equal("track-1999", built.Entries[1999].Track.Value);
     }
 
     private sealed class FakeLibraryReader : IMusicLibraryReader

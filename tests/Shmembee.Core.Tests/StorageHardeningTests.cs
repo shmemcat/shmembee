@@ -61,6 +61,9 @@ public sealed class StorageHardeningTests : IDisposable
         var writer = new FileSystemPhonePlaylistWriter(exportDir, backupDir);
 
         Assert.Throws<ArgumentException>(() => writer.Read("sub/mix.m3u"));
+        Assert.Throws<ArgumentException>(() => writer.Read("CON.m3u"));
+        Assert.Throws<ArgumentException>(() => writer.Read(".m3u"));
+        Assert.Throws<ArgumentException>(() => writer.Read("not-a-playlist.txt"));
 
         PlaylistBackup missing = writer.Backup("Mix.m3u", Guid.NewGuid());
         Assert.False(missing.Existed);
@@ -120,6 +123,30 @@ public sealed class StorageHardeningTests : IDisposable
         }
 
         Assert.False(history.ConfirmExport("mb-bad", "Bad.m3u", "pair-bad", musicState, phoneState));
+
+        // Partial payload missing Name/MusicBeeUrl/PhoneBackingName must be cleaned up, not throw.
+        using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath }.ToString()))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "INSERT INTO pending_playlist_exports(musicbee_url, phone_backing_name, payload) VALUES ('mb-partial', 'Partial.m3u', '{\"OperationId\":\"" + Guid.NewGuid().ToString("D") + "\",\"MusicBeeChecksum\":\"" + musicState.Checksum + "\",\"PhoneChecksum\":\"" + phoneState.Checksum + "\"}');";
+            cmd.ExecuteNonQuery();
+        }
+
+        Assert.False(history.ConfirmExport("mb-partial", "Partial.m3u", "pair-partial", musicState, phoneState));
+        Assert.False(history.HasPendingExports());
+
+        // Orphaned payload referencing a missing sync_operations row must also be cleaned up cleanly.
+        using (var conn = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath }.ToString()))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "INSERT INTO pending_playlist_exports(musicbee_url, phone_backing_name, payload) VALUES ('mb-orphan', 'Orphan.m3u', '{\"OperationId\":\"" + Guid.NewGuid().ToString("D") + "\",\"Name\":\"Orphan\",\"MusicBeeUrl\":\"mb-orphan\",\"PhoneBackingName\":\"Orphan.m3u\",\"MusicBeeChecksum\":\"" + musicState.Checksum + "\",\"PhoneChecksum\":\"" + phoneState.Checksum + "\",\"Tracks\":[]}');";
+            cmd.ExecuteNonQuery();
+        }
+
+        Assert.False(history.ConfirmExport("mb-orphan", "Orphan.m3u", "pair-orphan", musicState, phoneState));
+        Assert.False(history.HasPendingExports());
     }
 
     public void Dispose()

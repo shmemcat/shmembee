@@ -1,10 +1,14 @@
 using System;
+using System.Globalization;
 using System.IO;
+using System.Threading;
 
 namespace Shmembee.Infrastructure.Persistence
 {
     internal static class AtomicFileWriter
     {
+        private const int MaxCommitAttempts = 4;
+
         public static void Write(string path, Action<FileStream> writeContent)
         {
             if (string.IsNullOrWhiteSpace(path))
@@ -37,14 +41,7 @@ namespace Shmembee.Infrastructure.Persistence
                     stream.Flush(flushToDisk: true);
                 }
 
-                if (File.Exists(fullPath))
-                {
-                    File.Replace(temporaryPath, fullPath, destinationBackupFileName: null);
-                }
-                else
-                {
-                    File.Move(temporaryPath, fullPath);
-                }
+                CommitTemporaryFile(temporaryPath, fullPath);
             }
             finally
             {
@@ -65,6 +62,74 @@ namespace Shmembee.Infrastructure.Persistence
                 ? 3
                 : 0;
             return new MemoryStream(bytes, offset, bytes.Length - offset, writable: false);
+        }
+
+        public static string? QuarantineCorruptFile(string path)
+        {
+            try
+            {
+                if (!File.Exists(path))
+                {
+                    return null;
+                }
+
+                string backup = path + ".corrupt-" + DateTime.UtcNow.ToString(
+                    "yyyyMMdd-HHmmss",
+                    CultureInfo.InvariantCulture)
+                    + "-" + Guid.NewGuid().ToString("N").Substring(0, 6);
+                if (!File.Exists(backup))
+                {
+                    File.Move(path, backup);
+                    return backup;
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+
+            return null;
+        }
+
+        private static void CommitTemporaryFile(string temporaryPath, string fullPath)
+        {
+            for (int attempt = 1; attempt <= MaxCommitAttempts; attempt++)
+            {
+                try
+                {
+                    if (File.Exists(fullPath))
+                    {
+                        try
+                        {
+                            File.Replace(temporaryPath, fullPath, destinationBackupFileName: null);
+                            return;
+                        }
+                        catch (FileNotFoundException)
+                        {
+                            // Destination disappeared concurrently; fall through to Move.
+                        }
+                    }
+
+                    try
+                    {
+                        File.Move(temporaryPath, fullPath);
+                        return;
+                    }
+                    catch (IOException) when (File.Exists(fullPath))
+                    {
+                        File.Replace(temporaryPath, fullPath, destinationBackupFileName: null);
+                        return;
+                    }
+                }
+                catch (Exception exception) when (
+                    attempt < MaxCommitAttempts
+                    && (exception is IOException || exception is UnauthorizedAccessException))
+                {
+                    Thread.Sleep(25 * attempt);
+                }
+            }
         }
 
         private static void TryDelete(string path)

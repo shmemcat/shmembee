@@ -431,10 +431,230 @@ public sealed class Phase3Tests : IDisposable
         Assert.Equal(2, all.Count);
         Assert.Equal(new[] { "t1", "t2" }, all["pair-a"].Tracks.Select(item => item.TrackId));
         Assert.Equal(new[] { "t3" }, all["pair-b"].Tracks.Select(item => item.TrackId));
+        Assert.Equal(new[] { "t1", "t2" }, all["PAIR-A"].Tracks.Select(item => item.TrackId));
+        Assert.NotNull(new AcceptedBaselineStore(databasePath).Load("PAIR-A"));
         Assert.False(history.HasPendingExports());
     }
 
-    private sealed class CountingTransport : Shmembee.Application.Ports.IPlaylistFileTransport
+    [Fact]
+    public void CoordinatorSupportsCustomAndroidStorageRootEndToEndForApplyAndCreatePhone()
+    {
+        const string customRoot = "/storage/0123-4567";
+        var transport = new CountingTransport();
+        transport.Files["Fixture.m3u"] = Encoding.UTF8.GetBytes(
+            customRoot + "/Music/Old.mp3\n");
+        var writer = new TransportPhonePlaylistWriter(
+            transport,
+            Path.Combine(temporaryDirectory, "custom-root-backups"),
+            new DeterministicM3uWriter(pathPrefix: customRoot + "/"));
+        var musicBee = new MemoryMusicBee("old-url");
+        string databasePath = Path.Combine(temporaryDirectory, "custom-root.db");
+        var history = new SynchronizationHistoryStore(databasePath);
+        var coordinator = new SynchronizationCoordinator(
+            musicBee,
+            writer,
+            history,
+            androidStorageRoot: customRoot);
+
+        string initialPhoneChecksum = PlaylistChecksum.Compute(["Music/Old.mp3"]);
+        SynchronizationPlan plan = Plan(musicBee.State.Checksum, initialPhoneChecksum);
+
+        SynchronizationApplyResult applyResult = coordinator.Apply(plan, CancellationToken.None);
+
+        Assert.Equal(SynchronizationApplyStatus.Succeeded, applyResult.Status);
+        Assert.Equal(
+            customRoot + "/Music/New.mp3\n",
+            Encoding.UTF8.GetString(transport.Files["Fixture.m3u"]));
+        Assert.Equal(
+            PlaylistChecksum.Compute(["Music/New.mp3"]),
+            applyResult.PhoneState!.Checksum);
+
+        SynchronizationLifecycleResult createResult = coordinator.CreatePhone(
+            "BrandNew.m3u",
+            PlaylistChecksum.Compute(Array.Empty<string>()),
+            ["Music/Added.mp3"],
+            CancellationToken.None,
+            playlistId: "mb:new|phone:BrandNew.m3u");
+
+        Assert.Equal(SynchronizationApplyStatus.Succeeded, createResult.Status);
+        Assert.Equal(
+            customRoot + "/Music/Added.mp3\n",
+            Encoding.UTF8.GetString(transport.Files["BrandNew.m3u"]));
+    }
+
+    [Fact]
+    public void CoordinatorSkipsRedundantPhoneWriteWhenPhoneBytesAreAlreadyCanonical()
+    {
+        var transport = new CountingTransport();
+        transport.Files["Fixture.m3u"] = Encoding.UTF8.GetBytes(
+            "/storage/emulated/0/Music/New.mp3\n");
+        var writer = new TransportPhonePlaylistWriter(
+            transport,
+            Path.Combine(temporaryDirectory, "canonical-skip-backups"));
+        var musicBee = new MemoryMusicBee("old-url");
+        var history = new MemoryHistory();
+        string targetPhoneChecksum = PlaylistChecksum.Compute(["Music/New.mp3"]);
+        SynchronizationPlan plan = Plan(musicBee.State.Checksum, targetPhoneChecksum);
+
+        SynchronizationApplyResult result = new SynchronizationCoordinator(
+            musicBee,
+            writer,
+            history).Apply(plan, CancellationToken.None);
+
+        Assert.Equal(SynchronizationApplyStatus.Succeeded, result.Status);
+        Assert.Equal(new[] { "new-url" }, musicBee.State.Entries);
+        Assert.Equal(0, transport.ReplaceCount);
+
+        // Non-canonical CRLF bytes with same semantic checksum must still be rewritten.
+        transport.Files["Fixture.m3u"] = Encoding.UTF8.GetBytes(
+            "/storage/emulated/0/Music/New.mp3\r\n");
+        var musicBee2 = new MemoryMusicBee("old-url");
+        SynchronizationPlan plan2 = Plan(musicBee2.State.Checksum, targetPhoneChecksum);
+        SynchronizationApplyResult rewritten = new SynchronizationCoordinator(
+            musicBee2,
+            writer,
+            history).Apply(plan2, CancellationToken.None);
+
+        Assert.Equal(SynchronizationApplyStatus.Succeeded, rewritten.Status);
+        Assert.Equal(1, transport.ReplaceCount);
+        Assert.Equal(
+            "/storage/emulated/0/Music/New.mp3\n",
+            Encoding.UTF8.GetString(transport.Files["Fixture.m3u"]));
+    }
+
+    [Fact]
+    public void CoordinatorRollsBackMusicBeeWhenPhoneChangesDuringApply()
+    {
+        var transport = new CountingTransport();
+        transport.Files["Fixture.m3u"] = Encoding.UTF8.GetBytes(
+            "/storage/emulated/0/Music/Old.mp3\n");
+        var writer = new TransportPhonePlaylistWriter(
+            transport,
+            Path.Combine(temporaryDirectory, "stale-during-apply-backups"));
+        var musicBee = new MemoryMusicBee("old-url")
+        {
+            AfterReplace = () => transport.Files["Fixture.m3u"] =
+                Encoding.UTF8.GetBytes("/storage/emulated/0/Music/ConcurrentEdit.mp3\n")
+        };
+        var history = new MemoryHistory();
+        SynchronizationPlan plan = Plan(
+            musicBee.State.Checksum,
+            PlaylistChecksum.Compute(["Music/Old.mp3"]));
+
+        SynchronizationApplyResult result = new SynchronizationCoordinator(
+            musicBee,
+            writer,
+            history).Apply(plan, CancellationToken.None);
+
+        Assert.Equal(SynchronizationApplyStatus.Stale, result.Status);
+        Assert.Equal(new[] { "old-url" }, musicBee.State.Entries);
+        Assert.Equal(0, transport.ReplaceCount);
+        Assert.Equal(1, history.FailedCount);
+    }
+
+    [Fact]
+    public void LifecycleOperationsVerifyDeletionRecordHistoryAndManageBaselines()
+    {
+        string databasePath = Path.Combine(temporaryDirectory, "lifecycle.db");
+        var history = new SynchronizationHistoryStore(databasePath);
+        var transport = new CountingTransport();
+        var writer = new TransportPhonePlaylistWriter(
+            transport,
+            Path.Combine(temporaryDirectory, "lifecycle-backups"));
+        var musicBee = new MemoryMusicBee("old-url");
+        var coordinator = new SynchronizationCoordinator(musicBee, writer, history);
+
+        SynchronizationLifecycleResult createdMb = coordinator.CreateMusicBee(
+            "Imported",
+            [@"D:\Music\One.mp3"],
+            CancellationToken.None,
+            playlistId: "mb:imported");
+        Assert.Equal(SynchronizationApplyStatus.Succeeded, createdMb.Status);
+        Assert.Equal("created-playlist-url", createdMb.CreatedMusicBeePlaylistUrl);
+
+        SynchronizationLifecycleResult createdPhone = coordinator.CreatePhone(
+            "Exported.m3u",
+            PlaylistChecksum.Compute(Array.Empty<string>()),
+            ["Music/One.mp3"],
+            CancellationToken.None,
+            playlistId: "mb:exported|phone:Exported.m3u");
+        Assert.Equal(SynchronizationApplyStatus.Succeeded, createdPhone.Status);
+
+        var baselinePlan = new SynchronizationPlan(
+            Guid.NewGuid(),
+            "mb:exported|phone:Exported.m3u",
+            "Exported",
+            @"D:\Playlists\Exported.m3u",
+            "Exported.m3u",
+            expectedPhoneExists: false,
+            PlaylistChecksum.Compute([@"D:\Music\One.mp3"]),
+            PlaylistChecksum.Compute(["Music/One.mp3"]),
+            [new SynchronizationTrack("t1", @"D:\Music\One.mp3", "Music/One.mp3")]);
+        history.SaveAcceptedBaseline(
+            baselinePlan,
+            CreateState([@"D:\Music\One.mp3"]),
+            createdPhone.PhoneState!);
+        Assert.NotNull(new AcceptedBaselineStore(databasePath).Load("MB:EXPORTED|PHONE:EXPORTED.M3U"));
+
+        SynchronizationLifecycleResult deletedPhone = coordinator.DeletePhone(
+            "Exported.m3u",
+            createdPhone.PhoneState!.Checksum,
+            CancellationToken.None,
+            playlistId: "mb:exported|phone:Exported.m3u");
+        Assert.Equal(SynchronizationApplyStatus.Succeeded, deletedPhone.Status);
+        history.DeleteAcceptedBaseline("MB:EXPORTED|PHONE:EXPORTED.M3U");
+        Assert.Null(new AcceptedBaselineStore(databasePath).Load("mb:exported|phone:Exported.m3u"));
+
+        // Verify DeleteMusicBee detects silent delete failure when playlist still exists.
+        var stickyMusicBee = new MemoryMusicBee("keep-me") { IgnoreDelete = true };
+        var stickyCoordinator = new SynchronizationCoordinator(stickyMusicBee, writer, history);
+        SynchronizationLifecycleResult stickyDelete = stickyCoordinator.DeleteMusicBee(
+            "sticky-url",
+            "Sticky",
+            stickyMusicBee.State.Checksum,
+            CancellationToken.None,
+            playlistId: "mb:sticky");
+        Assert.Equal(SynchronizationApplyStatus.Failed, stickyDelete.Status);
+        Assert.Contains("verification failed", stickyDelete.Details, StringComparison.OrdinalIgnoreCase);
+
+        // Verify DeleteMusicBee recreates playlist if Delete throws after deleting.
+        var throwingDeleteMusicBee = new MemoryMusicBee("recover-me") { ThrowAfterDelete = true };
+        var recoverCoordinator = new SynchronizationCoordinator(throwingDeleteMusicBee, writer, history);
+        SynchronizationLifecycleResult recoveredDelete = recoverCoordinator.DeleteMusicBee(
+            "recover-url",
+            "Recover",
+            throwingDeleteMusicBee.State.Checksum,
+            CancellationToken.None,
+            playlistId: "mb:recover");
+        Assert.Equal(SynchronizationApplyStatus.Failed, recoveredDelete.Status);
+        Assert.DoesNotContain("Rollback error:", recoveredDelete.Details, StringComparison.Ordinal);
+        Assert.Equal(new[] { "recover-me" }, throwingDeleteMusicBee.State.Entries);
+
+        IReadOnlyList<SynchronizationHistoryListItem> recorded = history.List();
+        Assert.Contains(recorded, item => item.Details!.Contains("[create_musicbee]", StringComparison.Ordinal));
+        Assert.Contains(recorded, item => item.Details!.Contains("[create_phone]", StringComparison.Ordinal));
+        Assert.Contains(recorded, item => item.Details!.Contains("[delete_phone]", StringComparison.Ordinal));
+        Assert.Contains(recorded, item => item.Details!.Contains("[delete_musicbee]", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void CancellableTransportForwardsCancellationTokenThroughWriterAndCoordinator()
+    {
+        var transport = new CountingTransport();
+        transport.Files["Fixture.m3u"] = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/Old.mp3\n");
+        var writer = new TransportPhonePlaylistWriter(
+            transport,
+            Path.Combine(temporaryDirectory, "cancel-token-backups"));
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+
+        Assert.Throws<OperationCanceledException>(() => writer.Read("Fixture.m3u", cts.Token));
+        Assert.Equal(0, transport.ReadCount);
+    }
+
+    private sealed class CountingTransport :
+        Shmembee.Application.Ports.IPlaylistFileTransport,
+        Shmembee.Application.Ports.ICancellablePlaylistFileReader
     {
         public Dictionary<string, byte[]> Files { get; } = new(StringComparer.OrdinalIgnoreCase);
 
@@ -442,8 +662,11 @@ public sealed class Phase3Tests : IDisposable
 
         public int ReplaceCount { get; set; }
 
-        public byte[]? Read(string backingName)
+        public byte[]? Read(string backingName) => Read(backingName, CancellationToken.None);
+
+        public byte[]? Read(string backingName, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             ReadCount++;
             return Files.TryGetValue(backingName, out byte[]? bytes) ? bytes.ToArray() : null;
         }
@@ -494,6 +717,12 @@ public sealed class Phase3Tests : IDisposable
 
         public bool RejectAfterMutation { get; set; }
 
+        public bool IgnoreDelete { get; set; }
+
+        public bool ThrowAfterDelete { get; set; }
+
+        public Action? AfterReplace { get; set; }
+
         public PlaylistState Read(string playlistUrl) => State;
 
         public bool Replace(string playlistUrl, IReadOnlyList<string> canonicalUrls)
@@ -502,6 +731,8 @@ public sealed class Phase3Tests : IDisposable
             State = CreateState(canonicalUrls);
             bool accepted = !RejectAfterMutation;
             RejectAfterMutation = false;
+            AfterReplace?.Invoke();
+            AfterReplace = null;
             return accepted;
         }
 
@@ -513,7 +744,17 @@ public sealed class Phase3Tests : IDisposable
 
         public bool Delete(string playlistUrl)
         {
+            if (IgnoreDelete)
+            {
+                return true;
+            }
+
             State = CreateState(Array.Empty<string>(), exists: false);
+            if (ThrowAfterDelete)
+            {
+                throw new IOException("Simulated failure after delete.");
+            }
+
             return true;
         }
     }

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
-using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -9,6 +8,8 @@ namespace Shmembee.Application.Synchronization
 {
     public static class PlaylistChecksum
     {
+        private static readonly char[] LineBreaks = { '\r', '\n' };
+
         public static string Compute(IEnumerable<string> orderedEntries)
         {
             if (orderedEntries == null)
@@ -16,9 +17,27 @@ namespace Shmembee.Application.Synchronization
                 throw new ArgumentNullException(nameof(orderedEntries));
             }
 
-            string canonical = string.Join(
-                "\n",
-                orderedEntries.Select(entry => entry ?? string.Empty));
+            var validated = new List<string>();
+            foreach (string entry in orderedEntries)
+            {
+                if (string.IsNullOrEmpty(entry))
+                {
+                    throw new ArgumentException(
+                        "Playlist checksum entries cannot be null or empty.",
+                        nameof(orderedEntries));
+                }
+
+                if (entry.IndexOfAny(LineBreaks) >= 0)
+                {
+                    throw new ArgumentException(
+                        "Playlist checksum entries cannot contain line breaks.",
+                        nameof(orderedEntries));
+                }
+
+                validated.Add(entry);
+            }
+
+            string canonical = string.Join("\n", validated);
             using (SHA256 sha256 = SHA256.Create())
             {
                 byte[] hash = sha256.ComputeHash(Encoding.UTF8.GetBytes(canonical));

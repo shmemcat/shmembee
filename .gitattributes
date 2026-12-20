@@ -1,5 +1,8 @@
 * text=auto
 
 # Cross-repository byte fixtures include malformed encodings and deliberate
-# line-ending variants. Manifests and documentation remain normalized text.
+# line-ending variants. Manifests and documentation stay LF so SHA-256 digests
+# remain identical across Windows and Linux checkouts.
 tests/Shmembee.Core.Tests/Fixtures/contract-fixtures/**/bytes/** -text
+tests/Shmembee.Core.Tests/Fixtures/contract-fixtures/**/*.json text eol=lf
+tests/Shmembee.Core.Tests/Fixtures/contract-fixtures/README.md text eol=lf

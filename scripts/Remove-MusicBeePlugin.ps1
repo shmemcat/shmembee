@@ -25,6 +25,10 @@ $assemblies = @(
     "SQLitePCLRaw.core.dll",
     "SQLitePCLRaw.provider.e_sqlite3.dll",
     "SQLitePCLRaw.provider.dynamic_cdecl.dll",
+    "System.Buffers.dll",
+    "System.Memory.dll",
+    "System.Numerics.Vectors.dll",
+    "System.Runtime.CompilerServices.Unsafe.dll",
     "e_sqlite3.dll"
 )
 
@@ -57,4 +61,4 @@ if ((Test-Path $sidecarDirectory -PathType Container) -and
     Remove-Item $sidecarDirectory -Recurse -Force
 }
 
-Write-Host "Removed Shmembee plugin and WPD sidecar from $pluginDirectory"
+Write-Host "Removed Shmembee plugin from $pluginDirectory"
