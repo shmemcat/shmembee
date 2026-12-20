@@ -457,6 +457,69 @@ public sealed class AdbPhoneTransportTests : IDisposable
 
         Assert.Contains(scripts, s => s.Contains("test -d '/storage/emulated/0/gmmp/playlists'", StringComparison.Ordinal));
         Assert.Contains(scripts, s => s.Contains("rm -f -- '/storage/emulated/0/gmmp/playlists/Road.m3u'", StringComparison.Ordinal));
+        Assert.Contains(scripts, s => s.Contains("content call --uri content://media --method scan_file", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void TransportReusesCachedSerialAndVerifiedDirectoryAndRecoversOnPushFailure()
+    {
+        int deviceCalls = 0;
+        int mkdirCalls = 0;
+        int pushCalls = 0;
+        int moveCalls = 0;
+        bool failNextPush = false;
+        var runner = new FakeAdbRunner((_, args, _) =>
+        {
+            if (args[0] == "devices")
+            {
+                deviceCalls++;
+                return SingleDevice();
+            }
+
+            if (args[2] == "push")
+            {
+                pushCalls++;
+                if (failNextPush)
+                {
+                    failNextPush = false;
+                    return TextResult(1, string.Empty, "remote couldn't create file: No such file or directory");
+                }
+
+                return TextResult(0, "1 file pushed.");
+            }
+
+            string script = args[^1];
+            if (script.StartsWith("mkdir -p ", StringComparison.Ordinal))
+            {
+                mkdirCalls++;
+            }
+            else if (script.StartsWith("mv -f -- ", StringComparison.Ordinal))
+            {
+                moveCalls++;
+            }
+
+            return TextResult(0, "SHMEMBEE_OK\n");
+        });
+
+        AdbPhoneTransport transport = CreateTransport(runner);
+        byte[] payload = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/Track.mp3\n");
+        transport.Probe();
+        transport.Replace("One.m3u", payload);
+        transport.Replace("Two.m3u", payload);
+
+        // Probe resolved the serial and verified the directory once; both Replace calls skipped devices and mkdir.
+        Assert.Equal(1, deviceCalls);
+        Assert.Equal(0, mkdirCalls);
+        Assert.Equal(2, pushCalls);
+        Assert.Equal(2, moveCalls);
+
+        // If push fails after skipping mkdir, transport must re-resolve serial, run mkdir -p, and retry push.
+        failNextPush = true;
+        transport.Replace("Three.m3u", payload);
+        Assert.Equal(2, deviceCalls);
+        Assert.Equal(1, mkdirCalls);
+        Assert.Equal(4, pushCalls);
+        Assert.Equal(3, moveCalls);
     }
 
     [Fact]

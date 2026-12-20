@@ -351,6 +351,113 @@ public sealed class Phase3Tests : IDisposable
         Assert.Equal(1L, CountRows(databasePath, "accepted_sync_baseline_entries"));
     }
 
+    [Fact]
+    public void CoordinatorReusesPreflightRawReadForBackupAndSkipsRedundantPreWriteReads()
+    {
+        var transport = new CountingTransport();
+        transport.Files["Fixture.m3u"] = Encoding.UTF8.GetBytes("/storage/emulated/0/Music/Old.mp3\n");
+        var writer = new TransportPhonePlaylistWriter(
+            transport,
+            Path.Combine(temporaryDirectory, "raw-backups"));
+        var musicBee = new MemoryMusicBee("new-url");
+        var history = new MemoryHistory();
+        string initialPhoneChecksum = PlaylistChecksum.Compute(new[] { "Music/Old.mp3" });
+        SynchronizationPlan plan = Plan(musicBee.State.Checksum, initialPhoneChecksum);
+
+        // TakeMusicBee (musicBeeChanged == false): only 1 pre-write read + 1 post-write verify read = 2 reads.
+        SynchronizationApplyResult result = new SynchronizationCoordinator(
+            musicBee,
+            writer,
+            history).Apply(plan, CancellationToken.None);
+
+        Assert.Equal(SynchronizationApplyStatus.Succeeded, result.Status);
+        Assert.Equal(2, transport.ReadCount);
+        Assert.Equal(1, transport.ReplaceCount);
+        Assert.Single(Directory.GetFiles(Path.Combine(temporaryDirectory, "raw-backups"), "Fixture.m3u", SearchOption.AllDirectories));
+
+        // Stale input must stop after 1 read and create zero backup files.
+        transport.ReadCount = 0;
+        string staleBackupDir = Path.Combine(temporaryDirectory, "stale-backups");
+        var staleWriter = new TransportPhonePlaylistWriter(transport, staleBackupDir);
+        SynchronizationPlan stalePlan = Plan(musicBee.State.Checksum, "wrong-checksum");
+        SynchronizationApplyResult staleResult = new SynchronizationCoordinator(
+            musicBee,
+            staleWriter,
+            history).Apply(stalePlan, CancellationToken.None);
+
+        Assert.Equal(SynchronizationApplyStatus.Stale, staleResult.Status);
+        Assert.Equal(1, transport.ReadCount);
+        Assert.False(Directory.Exists(staleBackupDir));
+    }
+
+    [Fact]
+    public void BaselineStoreLoadAllAndHistoryHasPendingExportsBatchReads()
+    {
+        string databasePath = Path.Combine(temporaryDirectory, "batch.db");
+        var history = new SynchronizationHistoryStore(databasePath);
+        Assert.False(history.HasPendingExports());
+
+        SynchronizationPlan first = new(
+            Guid.NewGuid(),
+            "pair-a",
+            "A",
+            "mb-a",
+            "A.m3u",
+            true,
+            PlaylistChecksum.Compute(new[] { "old-a" }),
+            PlaylistChecksum.Compute(new[] { "Music/OldA.mp3" }),
+            new[]
+            {
+                new SynchronizationTrack("t1", "D:\\Music\\A1.mp3", "Music/A1.mp3"),
+                new SynchronizationTrack("t2", "D:\\Music\\A2.mp3", "Music/A2.mp3")
+            });
+        SynchronizationPlan second = new(
+            Guid.NewGuid(),
+            "pair-b",
+            "B",
+            "mb-b",
+            "B.m3u",
+            true,
+            PlaylistChecksum.Compute(new[] { "old-b" }),
+            PlaylistChecksum.Compute(new[] { "Music/OldB.mp3" }),
+            new[] { new SynchronizationTrack("t3", "D:\\Music\\B1.mp3", "Music/B1.mp3") });
+
+        history.Started(first);
+        history.Completed(first, CreateState(new[] { "D:\\Music\\A1.mp3", "D:\\Music\\A2.mp3" }), CreateState(new[] { "Music/A1.mp3", "Music/A2.mp3" }));
+        history.Started(second);
+        history.Completed(second, CreateState(new[] { "D:\\Music\\B1.mp3" }), CreateState(new[] { "Music/B1.mp3" }));
+
+        IReadOnlyDictionary<string, AcceptedBaseline> all = new AcceptedBaselineStore(databasePath).LoadAll();
+        Assert.Equal(2, all.Count);
+        Assert.Equal(new[] { "t1", "t2" }, all["pair-a"].Tracks.Select(item => item.TrackId));
+        Assert.Equal(new[] { "t3" }, all["pair-b"].Tracks.Select(item => item.TrackId));
+        Assert.False(history.HasPendingExports());
+    }
+
+    private sealed class CountingTransport : Shmembee.Application.Ports.IPlaylistFileTransport
+    {
+        public Dictionary<string, byte[]> Files { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public int ReadCount { get; set; }
+
+        public int ReplaceCount { get; set; }
+
+        public byte[]? Read(string backingName)
+        {
+            ReadCount++;
+            return Files.TryGetValue(backingName, out byte[]? bytes) ? bytes.ToArray() : null;
+        }
+
+        public void Replace(string backingName, byte[] content, CancellationToken cancellationToken = default)
+        {
+            ReplaceCount++;
+            Files[backingName] = content.ToArray();
+        }
+
+        public void Delete(string backingName, CancellationToken cancellationToken = default) =>
+            Files.Remove(backingName);
+    }
+
     public void Dispose()
     {
         SqliteConnection.ClearAllPools();

@@ -270,6 +270,17 @@ VALUES ($url, $name, $payload);";
             }
         }
 
+        public bool HasPendingExports()
+        {
+            using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
+            using (SqliteCommand command = connection.CreateCommand())
+            {
+                command.CommandText = "SELECT EXISTS(SELECT 1 FROM pending_playlist_exports LIMIT 1);";
+                object? scalar = command.ExecuteScalar();
+                return scalar != null && Convert.ToInt64(scalar, CultureInfo.InvariantCulture) != 0;
+            }
+        }
+
         public bool ConfirmExport(
             string musicBeeUrl,
             string backingName,

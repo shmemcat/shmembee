@@ -14,7 +14,7 @@ namespace Shmembee.Infrastructure.Playlists
     /// Reads, writes, backs up locally, and restores phone playlists through an
     /// <see cref="IPlaylistFileTransport"/> (such as ADB).
     /// </summary>
-    public sealed class TransportPhonePlaylistWriter : IPhonePlaylistWriter
+    public sealed class TransportPhonePlaylistWriter : IPhonePlaylistRawBackupWriter
     {
         private static readonly char[] DirectorySeparators = { '/', '\\' };
         private static readonly HashSet<string> ReservedDeviceNames = new HashSet<string>(
@@ -49,35 +49,51 @@ namespace Shmembee.Infrastructure.Playlists
             this.parser = parser ?? new M3uPlaylistParser();
         }
 
-        public PlaylistState Read(string backingName)
+        public PlaylistState Read(string backingName) =>
+            ReadWithRawBytes(backingName, out _);
+
+        public PlaylistState ReadWithRawBytes(string backingName, out byte[]? rawBytes)
         {
             ValidateBackingName(backingName);
-            byte[]? content = transport.Read(backingName);
-            if (content == null)
+            rawBytes = transport.Read(backingName);
+            if (rawBytes == null)
             {
                 return State(exists: false, Array.Empty<string>());
             }
 
-            return Parse(backingName, content);
+            return Parse(backingName, rawBytes);
         }
 
         public PlaylistBackup Backup(string backingName, Guid operationId)
         {
+            PlaylistState existingState = ReadWithRawBytes(backingName, out byte[]? existing);
+            return BackupFromRawBytes(
+                backingName,
+                operationId,
+                existing,
+                existing == null ? null : existingState.Checksum);
+        }
+
+        public PlaylistBackup BackupFromRawBytes(
+            string backingName,
+            Guid operationId,
+            byte[]? rawBytes,
+            string? checksum)
+        {
             ValidateBackingName(backingName);
             string backupPath = GetBackupPath(backingName, operationId);
-            byte[]? existing = transport.Read(backingName);
-            if (existing == null)
+            if (rawBytes == null)
             {
                 return new PlaylistBackup(backingName, backupPath, existed: false);
             }
 
-            PlaylistState existingState = Parse(backingName, existing);
-            AtomicFileWriter.WriteAllBytes(backupPath, existing);
+            string effectiveChecksum = checksum ?? Parse(backingName, rawBytes).Checksum;
+            AtomicFileWriter.WriteAllBytes(backupPath, rawBytes);
             return new PlaylistBackup(
                 backingName,
                 backupPath,
                 existed: true,
-                checksum: existingState.Checksum);
+                checksum: effectiveChecksum);
         }
 
         public void Replace(

@@ -711,7 +711,7 @@ namespace MusicBeePlugin
                     playlist.Content);
             }
 
-            if (reloadPhoneSnapshot)
+            if (reloadPhoneSnapshot && history.HasPendingExports())
             {
                 foreach (PlaylistCatalogRow catalog in catalogRows)
                 {
@@ -731,6 +731,7 @@ namespace MusicBeePlugin
                 }
             }
 
+            IReadOnlyDictionary<string, AcceptedBaseline> baselines = baselineStore.LoadAll();
             var canonicalLibraryIds = new Dictionary<string, string>(
                 StringComparer.OrdinalIgnoreCase);
             foreach (LibraryTrack track in library)
@@ -741,31 +742,44 @@ namespace MusicBeePlugin
                 }
             }
 
-            var rows = new List<HarnessPlaylistRow>(catalogRows.Count);
-            for (int index = 0; index < catalogRows.Count; index++)
+            var rows = new HarnessPlaylistRow[catalogRows.Count];
+            int completedRows = 0;
+            var compareOptions = new ParallelOptions
             {
-                PlaylistCatalogRow catalog = catalogRows[index];
-                rows.Add(BuildHarnessPlaylistRow(
-                    catalog,
-                    resolverIndex,
-                    mediaPaths,
-                    phoneStates,
-                    observedMediaPaths,
-                    observedMediaTracks,
-                    canonicalLibraryIds,
-                    autoPlaylistUrls));
-                ReportProgress(
-                    progress,
-                    65 + ((index + 1) * 35 / Math.Max(1, catalogRows.Count)),
-                    "Comparing playlists "
-                        + (index + 1)
-                        + " of "
-                        + catalogRows.Count);
-            }
+                CancellationToken = cancellationToken
+            };
+            Parallel.For(
+                0,
+                catalogRows.Count,
+                compareOptions,
+                index =>
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    PlaylistCatalogRow catalog = catalogRows[index];
+                    rows[index] = BuildHarnessPlaylistRow(
+                        catalog,
+                        resolverIndex,
+                        mediaPaths,
+                        phoneStates,
+                        observedMediaPaths,
+                        observedMediaTracks,
+                        canonicalLibraryIds,
+                        autoPlaylistUrls,
+                        baselines);
+                    int done = Interlocked.Increment(ref completedRows);
+                    ReportProgress(
+                        progress,
+                        65 + (done * 35 / Math.Max(1, catalogRows.Count)),
+                        "Comparing playlists "
+                            + done
+                            + " of "
+                            + catalogRows.Count);
+                });
 
             ReportProgress(progress, 100, "Playlist comparison complete");
-            loadedRows = rows;
-            return rows;
+            List<HarnessPlaylistRow> resultRows = rows.ToList();
+            loadedRows = resultRows;
+            return resultRows;
         }
 
         public HarnessBatchApplyResult ApplyAll(
@@ -1182,14 +1196,12 @@ namespace MusicBeePlugin
             PlaylistState currentMusicBee = useReviewedMusicBeeSnapshot
                 ? detail.MusicBeeState
                 : musicBeeWriter.Read(detail.Context.MusicBeePlaylistId);
-            PlaylistState currentPhone = phoneWriter.Read(
-                detail.Context.PhoneBackingName);
             return ReviewedPlaylistPlanningService.Finalize(
                 detail.Diff,
                 draft,
                 detail.Context.Pair,
                 currentMusicBee.Checksum,
-                currentPhone.Checksum);
+                detail.PhoneState.Checksum);
         }
 
         private SynchronizationApplyResult ApplyReviewedResult(
@@ -1351,11 +1363,12 @@ namespace MusicBeePlugin
             PlaylistCatalogRow catalog,
             TrackResolverIndex resolverIndex,
             IReadOnlyDictionary<string, string> mediaPaths,
-            IDictionary<string, PlaylistState> phoneStates,
+            IReadOnlyDictionary<string, PlaylistState> phoneStates,
             ISet<string> observedMediaPaths,
             IReadOnlyDictionary<string, PhoneMediaTrack> observedMediaTracks,
             IReadOnlyDictionary<string, string> canonicalLibraryIds,
-            HashSet<string> autoPlaylistUrls)
+            HashSet<string> autoPlaylistUrls,
+            IReadOnlyDictionary<string, AcceptedBaseline> baselines)
         {
             MusicPlaylist? musicBee = catalog.MusicBeePlaylist;
             PhonePlaylistFile? phone = catalog.PhonePlaylist;
@@ -1379,7 +1392,7 @@ namespace MusicBeePlugin
                             "Phone playlist was not found: " + phone.BackingName);
                     }
 
-                    AcceptedBaseline? baseline = baselineStore.Load(context.PairId);
+                    baselines.TryGetValue(context.PairId, out AcceptedBaseline? baseline);
                     IReadOnlyList<ResolvedHarnessTrack> phoneTracks =
                         PhoneTrackResolutionService.ResolvePhoneTracks(
                             phoneState,
@@ -1423,11 +1436,12 @@ namespace MusicBeePlugin
                         exists: false,
                         PlaylistChecksum.Compute(Array.Empty<string>()),
                         Array.Empty<string>());
+                    baselines.TryGetValue(catalog.RowId, out AcceptedBaseline? musicBeeBaseline);
                     IReadOnlyList<ResolvedHarnessTrack> tracks =
                         PhoneTrackResolutionService.PairMusicBeeOccurrences(
                             musicBeeState.Entries,
                             Array.Empty<ResolvedHarnessTrack>(),
-                            baselineStore.Load(catalog.RowId),
+                            musicBeeBaseline,
                             mediaPaths,
                             canonicalLibraryIds);
                     PlaylistDiff diff = PlaylistDiffEngine.Compare(
@@ -1452,11 +1466,12 @@ namespace MusicBeePlugin
                         false,
                         PlaylistChecksum.Compute(Array.Empty<string>()),
                         Array.Empty<string>());
+                    baselines.TryGetValue(catalog.RowId, out AcceptedBaseline? phoneBaseline);
                     IReadOnlyList<ResolvedHarnessTrack> tracks =
                         PhoneTrackResolutionService.ResolvePhoneTracks(
                             phoneState,
                             resolverIndex,
-                            baselineStore.Load(catalog.RowId),
+                            phoneBaseline,
                             manualMatches,
                             mediaFolder: settings.PhoneMediaFolder,
                             mediaPaths: mediaPaths,
@@ -1538,16 +1553,10 @@ namespace MusicBeePlugin
 
         private PlaylistState ReadPhoneState(
             string backingName,
-            IDictionary<string, PlaylistState> states)
-        {
-            if (!states.TryGetValue(backingName, out PlaylistState? state))
-            {
-                state = phoneReader.Read(backingName);
-                states.Add(backingName, state);
-            }
-
-            return state;
-        }
+            IReadOnlyDictionary<string, PlaylistState> states) =>
+            states.TryGetValue(backingName, out PlaylistState? state)
+                ? state
+                : phoneReader.Read(backingName);
 
         private void MarkApplied(
             HarnessPlaylistRow row,

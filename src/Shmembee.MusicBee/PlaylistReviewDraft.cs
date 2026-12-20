@@ -21,18 +21,9 @@ namespace MusicBeePlugin
             RowId = row.RowId;
             MusicBeeChecksum = row.MusicBeeChecksum;
             PhoneChecksum = row.PhoneChecksum;
-            MusicBeeOccurrenceKeys = new HashSet<string>(
-                row.Diff?.Occurrences
-                    .Where(item => item.DefaultChoice == OccurrenceChoice.MusicBee)
-                    .Select(item => item.Key)
-                ?? Enumerable.Empty<string>(),
-                StringComparer.Ordinal);
-            PhoneOccurrenceKeys = new HashSet<string>(
-                row.Diff?.Occurrences
-                    .Where(item => item.DefaultChoice == OccurrenceChoice.Phone)
-                    .Select(item => item.Key)
-                ?? Enumerable.Empty<string>(),
-                StringComparer.Ordinal);
+            MusicBeeOccurrenceKeys = new HashSet<string>(StringComparer.Ordinal);
+            PhoneOccurrenceKeys = new HashSet<string>(StringComparer.Ordinal);
+            HydrateOccurrenceChoices(row);
         }
 
         private PlaylistReviewDraft(PersistedPlaylistReviewDraft persisted)
@@ -41,7 +32,7 @@ namespace MusicBeePlugin
             MusicBeeChecksum = persisted.MusicBeeChecksum;
             PhoneChecksum = persisted.PhoneChecksum;
             MusicBeeOccurrenceKeys = new HashSet<string>(
-                persisted.IncludedOccurrenceKeys,
+                persisted.IncludedOccurrenceKeys ?? Enumerable.Empty<string>(),
                 StringComparer.Ordinal);
             PhoneOccurrenceKeys = new HashSet<string>(
                 persisted.PhoneOccurrenceKeys ?? Enumerable.Empty<string>(),
@@ -60,7 +51,12 @@ namespace MusicBeePlugin
                 ? orderSide
                 : (PlaylistSide?)null;
             IsDeletion = persisted.IsDeletion;
+            HasHydratedOccurrenceChoices = Action == PlaylistLandingAction.Custom
+                || MusicBeeOccurrenceKeys.Count > 0
+                || PhoneOccurrenceKeys.Count > 0;
         }
+
+        public bool HasHydratedOccurrenceChoices { get; private set; }
 
         public string RowId { get; }
 
@@ -74,8 +70,45 @@ namespace MusicBeePlugin
 
         public HashSet<string> PhoneOccurrenceKeys { get; }
 
+        public void HydrateOccurrenceChoicesIfNeeded(HarnessPlaylistRow row)
+        {
+            if (HasHydratedOccurrenceChoices || row?.Diff == null)
+            {
+                return;
+            }
+
+            HydrateOccurrenceChoices(row);
+        }
+
+        private void HydrateOccurrenceChoices(HarnessPlaylistRow row)
+        {
+            MusicBeeOccurrenceKeys.Clear();
+            PhoneOccurrenceKeys.Clear();
+            if (row.Diff != null)
+            {
+                foreach (PlaylistOccurrence item in row.Diff.Occurrences)
+                {
+                    if (item.DefaultChoice == OccurrenceChoice.MusicBee)
+                    {
+                        MusicBeeOccurrenceKeys.Add(item.Key);
+                    }
+                    else if (item.DefaultChoice == OccurrenceChoice.Phone)
+                    {
+                        PhoneOccurrenceKeys.Add(item.Key);
+                    }
+                }
+            }
+
+            HasHydratedOccurrenceChoices = true;
+        }
+
         public OccurrenceChoice ChoiceFor(PlaylistOccurrence occurrence)
         {
+            if (!HasHydratedOccurrenceChoices)
+            {
+                return occurrence.DefaultChoice;
+            }
+
             if (MusicBeeOccurrenceKeys.Contains(occurrence.Key))
             {
                 return OccurrenceChoice.MusicBee;
@@ -91,6 +124,7 @@ namespace MusicBeePlugin
 
         public void SetChoice(string occurrenceKey, OccurrenceChoice choice)
         {
+            HasHydratedOccurrenceChoices = true;
             MusicBeeOccurrenceKeys.Remove(occurrenceKey);
             PhoneOccurrenceKeys.Remove(occurrenceKey);
             if (choice == OccurrenceChoice.MusicBee)
@@ -143,8 +177,12 @@ namespace MusicBeePlugin
                 MusicBeeChecksum = MusicBeeChecksum,
                 PhoneChecksum = PhoneChecksum,
                 Action = Action.ToString(),
-                IncludedOccurrenceKeys = MusicBeeOccurrenceKeys.ToList(),
-                PhoneOccurrenceKeys = PhoneOccurrenceKeys.ToList(),
+                IncludedOccurrenceKeys = Action == PlaylistLandingAction.Custom
+                    ? MusicBeeOccurrenceKeys.ToList()
+                    : new List<string>(),
+                PhoneOccurrenceKeys = Action == PlaylistLandingAction.Custom
+                    ? PhoneOccurrenceKeys.ToList()
+                    : new List<string>(),
                 OrderSide = OrderSide?.ToString() ?? string.Empty,
                 IsConfirmed = IsConfirmed,
                 IsDeletion = IsDeletion

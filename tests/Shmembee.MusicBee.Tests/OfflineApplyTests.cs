@@ -730,6 +730,46 @@ public sealed class OfflineApplyTests : IDisposable
         Assert.Equal(soundtrack.Url, resolvedTracks[1].MusicBeeUrl);
     }
 
+    [Fact]
+    public void NonCustomDraftPersistsCompactlyAndRehydratesDefaultsWithoutLosingTracks()
+    {
+        PlaylistSyncController controller = Controller("Road");
+        HarnessPlaylistRow row = Assert.Single(controller.RefreshPlaylistRows());
+
+        PlaylistReviewDraft draft = PlaylistReviewDraft.Create(row);
+        draft.Action = PlaylistLandingAction.TakeMusicBee;
+        draft.OrderSide = PlaylistSide.MusicBee;
+        draft.IsConfirmed = true;
+
+        PersistedPlaylistReviewDraft persisted = draft.ToPersisted();
+        Assert.Empty(persisted.IncludedOccurrenceKeys);
+        Assert.Empty(persisted.PhoneOccurrenceKeys);
+
+        PlaylistReviewDraft? reloaded = PlaylistReviewDraft.FromPersisted(persisted);
+        Assert.NotNull(reloaded);
+        Assert.False(reloaded!.HasHydratedOccurrenceChoices);
+
+        // Before hydration, ChoiceFor must still honor defaults rather than Exclude.
+        foreach (PlaylistOccurrence occ in row.Diff!.Occurrences)
+        {
+            Assert.Equal(occ.DefaultChoice, reloaded.ChoiceFor(occ));
+        }
+
+        // Hydrating for detail editing must populate sets accurately so customizing doesn't wipe tracks.
+        reloaded.HydrateOccurrenceChoicesIfNeeded(row);
+        Assert.True(reloaded.HasHydratedOccurrenceChoices);
+        Assert.NotEmpty(reloaded.MusicBeeOccurrenceKeys);
+        foreach (PlaylistOccurrence occ in row.Diff.Occurrences)
+        {
+            Assert.Equal(occ.DefaultChoice, reloaded.ChoiceFor(occ));
+        }
+
+        // Custom drafts still persist explicit occurrence keys.
+        reloaded.Action = PlaylistLandingAction.Custom;
+        PersistedPlaylistReviewDraft persistedCustom = reloaded.ToPersisted();
+        Assert.NotEmpty(persistedCustom.IncludedOccurrenceKeys);
+    }
+
     private sealed class FakeMediaTrackReader(IReadOnlyList<PhoneMediaTrack> tracks) : IPhoneMediaTrackReader
     {
         public IReadOnlyList<string> ReadMediaPaths() => tracks.Select(track => track.Path).ToList();

@@ -34,6 +34,17 @@ namespace Shmembee.Application.Synchronization
         void Restore(PlaylistBackup backup);
     }
 
+    public interface IPhonePlaylistRawBackupWriter : IPhonePlaylistWriter
+    {
+        PlaylistState ReadWithRawBytes(string backingName, out byte[]? rawBytes);
+
+        PlaylistBackup BackupFromRawBytes(
+            string backingName,
+            Guid operationId,
+            byte[]? rawBytes,
+            string? checksum);
+    }
+
     public interface ISynchronizationHistory
     {
         void Started(SynchronizationPlan plan);

@@ -63,6 +63,7 @@ namespace Shmembee.Windows
         private const int MaximumMediaObjectCount = 250000;
         private const int MediaProgressIntervalMilliseconds = 500;
         private const int MediaProgressFileBatch = 500;
+        private const int SerialCacheTtlSeconds = 10;
         private const string OkSentinel = "SHMEMBEE_OK";
         private const string MediaEndSentinel = "SHMEMBEE_END";
         private const string MediaNoDirSentinel = "SHMEMBEE_ERR:NO_DIR";
@@ -80,6 +81,10 @@ namespace Shmembee.Windows
         private readonly string? mediaFolder;
         private readonly TimeSpan timeout;
         private readonly IAdbProcessRunner processRunner;
+        private readonly object stateGate = new object();
+        private string? cachedSerial;
+        private long cachedSerialExpiryTicks;
+        private bool remoteDirectoryVerified;
 
         public AdbPhoneTransport(
             string adbPath,
@@ -125,12 +130,15 @@ namespace Shmembee.Windows
             string stdout = DecodeUtf8(result.StandardOutput);
             if (result.ExitCode != 0 || stdout.IndexOf(OkSentinel, StringComparison.Ordinal) < 0)
             {
+                InvalidateConnectionState();
                 throw new IOException(
                     "Phone playlist folder '" + RemotePlaylistDirectory
                         + "' is not accessible over ADB on device '" + serial
                         + "'. Unlock your phone and verify the shmemplay playlist folder exists."
                         + FormatErrorDetail(result.StandardError));
             }
+
+            MarkRemoteDirectoryVerified();
         }
 
         public IReadOnlyList<PhonePlaylistFile> ListPlaylists()
@@ -146,13 +154,16 @@ namespace Shmembee.Windows
 
         public IReadOnlyList<PhonePlaylistContent> ReadPlaylistSnapshot()
         {
-            string serial = ResolveDeviceSerial(CancellationToken.None);
+            string serial = GetSerialForOperation(CancellationToken.None);
             if (TryReadPlaylistSnapshotViaTar(serial, out IReadOnlyList<PhonePlaylistContent> tarPlaylists))
             {
+                MarkRemoteDirectoryVerified();
                 return tarPlaylists;
             }
 
-            return ReadPlaylistSnapshotFramed(serial);
+            IReadOnlyList<PhonePlaylistContent> framed = ReadPlaylistSnapshotFramed(serial);
+            MarkRemoteDirectoryVerified();
+            return framed;
         }
 
         private bool TryReadPlaylistSnapshotViaTar(
@@ -267,7 +278,7 @@ namespace Shmembee.Windows
                     "A media folder is required to read phone media paths.");
             }
 
-            string serial = ResolveDeviceSerial(cancellationToken);
+            string serial = GetSerialForOperation(cancellationToken);
             if (TryReadMediaTracksFromMediaStore(
                 serial,
                 includeMetadata: true,
@@ -692,7 +703,7 @@ namespace Shmembee.Windows
         public byte[]? Read(string backingName)
         {
             ValidateBackingName(backingName);
-            string serial = ResolveDeviceSerial(CancellationToken.None);
+            string serial = GetSerialForOperation(CancellationToken.None);
             string dirArg = EncodePosixUtf8Arg(RemotePlaylistDirectory);
             string targetArg = EncodePosixUtf8Arg(
                 CombineAndroidPath(RemotePlaylistDirectory, backingName));
@@ -708,12 +719,23 @@ namespace Shmembee.Windows
                 CancellationToken.None);
             if (result.ExitCode != 0)
             {
+                InvalidateConnectionState();
                 throw new IOException(
                     "ADB failed while reading '" + backingName + "'."
                         + FormatErrorDetail(result.StandardError));
             }
 
-            return ParseSingleFileRead(result.StandardOutput, backingName);
+            try
+            {
+                byte[]? content = ParseSingleFileRead(result.StandardOutput, backingName);
+                MarkRemoteDirectoryVerified();
+                return content;
+            }
+            catch (IOException)
+            {
+                InvalidateConnectionState();
+                throw;
+            }
         }
 
         public void Replace(
@@ -735,13 +757,18 @@ namespace Shmembee.Windows
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            string serial = ResolveDeviceSerial(cancellationToken);
+            string serial = GetSerialForOperation(cancellationToken);
             string remoteDirArg = EncodePosixUtf8Arg(RemotePlaylistDirectory);
-            RunShellCommandExpectOk(
-                serial,
-                "mkdir -p " + remoteDirArg,
-                "ensure playlist folder '" + RemotePlaylistDirectory + "'",
-                cancellationToken);
+            bool skippedDirectoryEnsure = IsRemoteDirectoryVerified();
+            if (!skippedDirectoryEnsure)
+            {
+                RunShellCommandExpectOk(
+                    serial,
+                    "mkdir -p " + remoteDirArg,
+                    "ensure playlist folder '" + RemotePlaylistDirectory + "'",
+                    cancellationToken);
+                MarkRemoteDirectoryVerified();
+            }
 
             string token = Guid.NewGuid().ToString("N");
             string localTempPath = Path.Combine(
@@ -764,8 +791,24 @@ namespace Shmembee.Windows
                 AdbProcessResult pushResult = RunAdb(
                     new[] { "-s", serial, "push", localTempPath, remoteTempPath },
                     cancellationToken);
+                if (pushResult.ExitCode != 0 && skippedDirectoryEnsure)
+                {
+                    InvalidateConnectionState();
+                    serial = ResolveDeviceSerial(cancellationToken);
+                    RunShellCommandExpectOk(
+                        serial,
+                        "mkdir -p " + remoteDirArg,
+                        "ensure playlist folder '" + RemotePlaylistDirectory + "'",
+                        cancellationToken);
+                    MarkRemoteDirectoryVerified();
+                    pushResult = RunAdb(
+                        new[] { "-s", serial, "push", localTempPath, remoteTempPath },
+                        cancellationToken);
+                }
+
                 if (pushResult.ExitCode != 0)
                 {
+                    InvalidateConnectionState();
                     throw new IOException(
                         "ADB push failed for '" + backingName + "'."
                             + FormatErrorDetail(pushResult.StandardError, DecodeUtf8(pushResult.StandardOutput)));
@@ -776,13 +819,13 @@ namespace Shmembee.Windows
                 string moveCmd = "mv -f -- "
                     + EncodePosixUtf8Arg(remoteTempPath) + " "
                     + EncodePosixUtf8Arg(remoteTargetPath);
-                RunShellCommandExpectOk(
+                RunShellCommandWithMediaScanExpectOk(
                     serial,
                     moveCmd,
+                    remoteTargetPath,
                     "promote '" + backingName + "'",
                     cancellationToken);
                 attemptedPush = false;
-                TryNotifyMediaScanner(serial, remoteTargetPath);
             }
             catch
             {
@@ -805,14 +848,14 @@ namespace Shmembee.Windows
         {
             ValidateBackingName(backingName);
             cancellationToken.ThrowIfCancellationRequested();
-            string serial = ResolveDeviceSerial(cancellationToken);
+            string serial = GetSerialForOperation(cancellationToken);
             string remoteTarget = CombineAndroidPath(RemotePlaylistDirectory, backingName);
-            RunShellCommandExpectOk(
+            RunShellCommandWithMediaScanExpectOk(
                 serial,
                 "rm -f -- " + EncodePosixUtf8Arg(remoteTarget),
+                remoteTarget,
                 "delete '" + backingName + "'",
                 cancellationToken);
-            TryNotifyMediaScanner(serial, remoteTarget);
         }
 
         public string ResolveDeviceSerial(CancellationToken cancellationToken = default)
@@ -826,6 +869,7 @@ namespace Shmembee.Windows
 
             if (result.ExitCode != 0)
             {
+                InvalidateConnectionState();
                 throw new IOException(
                     "ADB failed while listing connected Android devices."
                         + FormatErrorDetail(result.StandardError, DecodeUtf8(result.StandardOutput)));
@@ -838,12 +882,14 @@ namespace Shmembee.Windows
                     string.Equals(item.Serial, configuredSerial, StringComparison.Ordinal));
                 if (match == null)
                 {
+                    InvalidateConnectionState();
                     throw new IOException(
                         "Configured Android device '" + configuredSerial
                             + "' is not connected over ADB. Connect your phone with USB Debugging enabled and try again.");
                 }
 
                 EnsureDeviceReady(match);
+                CacheResolvedSerial(match.Serial);
                 return match.Serial;
             }
 
@@ -852,9 +898,11 @@ namespace Shmembee.Windows
                 .ToList();
             if (ready.Count == 1)
             {
+                CacheResolvedSerial(ready[0].Serial);
                 return ready[0].Serial;
             }
 
+            InvalidateConnectionState();
             if (ready.Count > 1)
             {
                 throw new IOException(
@@ -871,6 +919,61 @@ namespace Shmembee.Windows
 
             throw new IOException(
                 "No Android device is connected over ADB. Connect your phone via USB with USB Debugging enabled and try again.");
+        }
+
+        private string GetSerialForOperation(CancellationToken cancellationToken)
+        {
+            lock (stateGate)
+            {
+                if (!string.IsNullOrEmpty(cachedSerial)
+                    && Stopwatch.GetTimestamp() < cachedSerialExpiryTicks)
+                {
+                    return cachedSerial!;
+                }
+            }
+
+            return ResolveDeviceSerial(cancellationToken);
+        }
+
+        private void CacheResolvedSerial(string serial)
+        {
+            long ttlTicks = Stopwatch.Frequency * SerialCacheTtlSeconds;
+            lock (stateGate)
+            {
+                if (!string.Equals(cachedSerial, serial, StringComparison.Ordinal))
+                {
+                    remoteDirectoryVerified = false;
+                }
+
+                cachedSerial = serial;
+                cachedSerialExpiryTicks = Stopwatch.GetTimestamp() + ttlTicks;
+            }
+        }
+
+        private void MarkRemoteDirectoryVerified()
+        {
+            lock (stateGate)
+            {
+                remoteDirectoryVerified = true;
+            }
+        }
+
+        private bool IsRemoteDirectoryVerified()
+        {
+            lock (stateGate)
+            {
+                return remoteDirectoryVerified;
+            }
+        }
+
+        private void InvalidateConnectionState()
+        {
+            lock (stateGate)
+            {
+                cachedSerial = null;
+                cachedSerialExpiryTicks = 0;
+                remoteDirectoryVerified = false;
+            }
         }
 
         internal static string ResolveAdbExecutablePath(string? configuredPath)
@@ -1296,6 +1399,33 @@ namespace Shmembee.Windows
             string stdout = DecodeUtf8(result.StandardOutput);
             if (result.ExitCode != 0 || stdout.IndexOf(OkSentinel, StringComparison.Ordinal) < 0)
             {
+                InvalidateConnectionState();
+                throw new IOException(
+                    "ADB failed to " + description + "."
+                        + FormatErrorDetail(result.StandardError, stdout));
+            }
+        }
+
+        private void RunShellCommandWithMediaScanExpectOk(
+            string serial,
+            string shellCommand,
+            string remoteTargetPath,
+            string description,
+            CancellationToken cancellationToken)
+        {
+            string targetArg = EncodePosixUtf8Arg(remoteTargetPath);
+            string scanCommand = "content call --uri content://media --method scan_file --arg " + targetArg;
+            string wrapped = shellCommand
+                + " && { printf '" + OkSentinel + "\\n'; "
+                + "(if command -v timeout >/dev/null 2>&1; then timeout 5 " + scanCommand
+                + "; else " + scanCommand + "; fi) </dev/null >/dev/null 2>&1 || true; }";
+            AdbProcessResult result = RunAdb(
+                new[] { "-s", serial, "shell", wrapped },
+                cancellationToken);
+            string stdout = DecodeUtf8(result.StandardOutput);
+            if (result.ExitCode != 0 || stdout.IndexOf(OkSentinel, StringComparison.Ordinal) < 0)
+            {
+                InvalidateConnectionState();
                 throw new IOException(
                     "ADB failed to " + description + "."
                         + FormatErrorDetail(result.StandardError, stdout));
@@ -1352,27 +1482,6 @@ namespace Shmembee.Windows
                     "Could not start ADB at '" + adbPath
                         + "'. Install Android Platform Tools or check AdbPath in settings.json.",
                     exception);
-            }
-        }
-
-        private void TryNotifyMediaScanner(string serial, string remotePath)
-        {
-            try
-            {
-                string command = "content call --uri content://media --method scan_file --arg "
-                    + EncodePosixUtf8Arg(remotePath);
-                processRunner.Run(
-                    adbPath,
-                    new[] { "-s", serial, "shell", command },
-                    TimeSpan.FromSeconds(10),
-                    CancellationToken.None);
-            }
-            catch (Exception exception) when (
-                exception is IOException
-                || exception is TimeoutException
-                || exception is Win32Exception
-                || exception is InvalidOperationException)
-            {
             }
         }
 

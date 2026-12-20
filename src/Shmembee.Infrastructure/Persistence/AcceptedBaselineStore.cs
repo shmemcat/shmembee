@@ -84,6 +84,91 @@ ORDER BY position;";
                     acceptedUtc);
             }
         }
+
+        public IReadOnlyDictionary<string, AcceptedBaseline> LoadAll()
+        {
+            var baselines = new Dictionary<string, AcceptedBaseline>(StringComparer.Ordinal);
+            using (SqliteConnection connection = SqliteDatabase.OpenMigrated(databasePath))
+            using (SqliteTransaction transaction = connection.BeginTransaction(deferred: true))
+            {
+                var headers = new Dictionary<string, (string MusicBeeChecksum, string PhoneChecksum, DateTimeOffset? AcceptedUtc)>(
+                    StringComparer.Ordinal);
+                using (SqliteCommand command = connection.CreateCommand())
+                {
+                    command.Transaction = transaction;
+                    command.CommandText = @"
+SELECT playlist_id, musicbee_checksum, phone_checksum, accepted_utc
+FROM accepted_sync_baselines;";
+                    using (SqliteDataReader reader = command.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            DateTimeOffset? acceptedUtc = DateTimeOffset.TryParse(
+                                reader.GetString(3),
+                                CultureInfo.InvariantCulture,
+                                DateTimeStyles.RoundtripKind,
+                                out DateTimeOffset parsed)
+                                ? parsed
+                                : (DateTimeOffset?)null;
+                            headers[reader.GetString(0)] = (
+                                reader.GetString(1),
+                                reader.GetString(2),
+                                acceptedUtc);
+                        }
+                    }
+                }
+
+                if (headers.Count == 0)
+                {
+                    return baselines;
+                }
+
+                var tracksByPlaylist = new Dictionary<string, List<SynchronizationTrack>>(
+                    headers.Count,
+                    StringComparer.Ordinal);
+                using (SqliteCommand command = connection.CreateCommand())
+                {
+                    command.Transaction = transaction;
+                    command.CommandText = @"
+SELECT playlist_id, track_id, musicbee_url, phone_path
+FROM accepted_sync_baseline_entries
+ORDER BY playlist_id, position;";
+                    using (SqliteDataReader reader = command.ExecuteReader())
+                    {
+                        while (reader.Read())
+                        {
+                            string playlistId = reader.GetString(0);
+                            if (!tracksByPlaylist.TryGetValue(playlistId, out List<SynchronizationTrack>? list))
+                            {
+                                list = new List<SynchronizationTrack>();
+                                tracksByPlaylist.Add(playlistId, list);
+                            }
+
+                            list.Add(new SynchronizationTrack(
+                                reader.GetString(1),
+                                reader.GetString(2),
+                                reader.GetString(3)));
+                        }
+                    }
+                }
+
+                foreach (KeyValuePair<string, (string MusicBeeChecksum, string PhoneChecksum, DateTimeOffset? AcceptedUtc)> header in headers)
+                {
+                    IReadOnlyList<SynchronizationTrack> tracks = tracksByPlaylist.TryGetValue(
+                        header.Key,
+                        out List<SynchronizationTrack>? list)
+                        ? (IReadOnlyList<SynchronizationTrack>)list
+                        : Array.Empty<SynchronizationTrack>();
+                    baselines[header.Key] = new AcceptedBaseline(
+                        header.Value.MusicBeeChecksum,
+                        header.Value.PhoneChecksum,
+                        tracks,
+                        header.Value.AcceptedUtc);
+                }
+
+                return baselines;
+            }
+        }
     }
 
     public sealed class AcceptedBaseline

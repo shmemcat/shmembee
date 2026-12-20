@@ -21,12 +21,12 @@ namespace MusicBeePlugin
                 && string.Equals(draft.PhoneChecksum, row.PhoneChecksum, StringComparison.Ordinal))
             {
                 draft.IsStale = false;
+                draft.HydrateOccurrenceChoicesIfNeeded(row);
                 return draft;
             }
 
             draft = PlaylistReviewDraft.Create(row);
             reviewDrafts[row.RowId] = draft;
-            SaveReviewDrafts();
             return draft;
         }
 
@@ -91,7 +91,10 @@ namespace MusicBeePlugin
         {
             try
             {
-                reviewDraftStore?.Save(reviewDrafts.Values.Select(item => item.ToPersisted()));
+                reviewDraftStore?.Save(
+                    reviewDrafts.Values
+                        .Where(item => item.Action != PlaylistLandingAction.None)
+                        .Select(item => item.ToPersisted()));
             }
             catch (IOException)
             {

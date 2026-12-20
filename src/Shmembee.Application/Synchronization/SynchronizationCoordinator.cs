@@ -45,7 +45,10 @@ namespace Shmembee.Application.Synchronization
 
             cancellationToken.ThrowIfCancellationRequested();
             PlaylistState currentMusicBee = musicBee.Read(plan.MusicBeePlaylistUrl);
-            PlaylistState currentPhone = phone.Read(plan.PhoneBackingName);
+            PlaylistState currentPhone = ReadPhoneForPreflight(
+                plan.PhoneBackingName,
+                out byte[]? capturedPhoneBytes,
+                out bool hasCapturedPhoneBytes);
             if (!currentMusicBee.Exists
                 || !string.Equals(
                     currentMusicBee.Checksum,
@@ -70,9 +73,12 @@ namespace Shmembee.Application.Synchronization
             try
             {
                 history.Started(plan);
-                phoneBackup = generatedOutput.Backup(
+                phoneBackup = BackupPhone(
                     plan.PhoneBackingName,
-                    plan.OperationId);
+                    plan.OperationId,
+                    currentPhone,
+                    capturedPhoneBytes,
+                    hasCapturedPhoneBytes);
                 cancellationToken.ThrowIfCancellationRequested();
                 PlaylistState beforeMusicBeeWrite = musicBee.Read(
                     plan.MusicBeePlaylistUrl);
@@ -99,15 +105,18 @@ namespace Shmembee.Application.Synchronization
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
-                PlaylistState beforePhoneWrite = phone.Read(plan.PhoneBackingName);
-                if (!StateMatches(
-                    beforePhoneWrite,
-                    plan.ExpectedPhoneExists,
-                    plan.ExpectedPhoneChecksum))
+                if (musicBeeChanged)
                 {
-                    throw new StaleDuringApplyException(
-                        beforeMusicBeeWrite.Checksum,
-                        beforePhoneWrite.Checksum);
+                    PlaylistState beforePhoneWrite = phone.Read(plan.PhoneBackingName);
+                    if (!StateMatches(
+                        beforePhoneWrite,
+                        plan.ExpectedPhoneExists,
+                        plan.ExpectedPhoneChecksum))
+                    {
+                        throw new StaleDuringApplyException(
+                            beforeMusicBeeWrite.Checksum,
+                            beforePhoneWrite.Checksum);
+                    }
                 }
 
                 phoneChanged = true;
@@ -198,7 +207,10 @@ namespace Shmembee.Application.Synchronization
             }
 
             cancellationToken.ThrowIfCancellationRequested();
-            PlaylistState current = phone.Read(backingName);
+            PlaylistState current = ReadPhoneForPreflight(
+                backingName,
+                out byte[]? capturedBytes,
+                out bool hasCapturedBytes);
             if (current.Exists
                 || !string.Equals(
                     current.Checksum,
@@ -212,7 +224,12 @@ namespace Shmembee.Application.Synchronization
             PlaylistBackup? backup = null;
             try
             {
-                backup = generatedOutput.Backup(backingName, Guid.NewGuid());
+                backup = BackupPhone(
+                    backingName,
+                    Guid.NewGuid(),
+                    current,
+                    capturedBytes,
+                    hasCapturedBytes);
                 generatedOutput.Replace(backingName, phonePaths, cancellationToken);
                 PlaylistState verified = generatedOutput.Read(backingName);
                 string expected = PlaylistChecksum.Compute(
@@ -295,7 +312,10 @@ namespace Shmembee.Application.Synchronization
             CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            PlaylistState current = phone.Read(backingName);
+            PlaylistState current = ReadPhoneForPreflight(
+                backingName,
+                out byte[]? capturedBytes,
+                out bool hasCapturedBytes);
             if (!current.Exists
                 || !string.Equals(current.Checksum, expectedChecksum, StringComparison.Ordinal))
             {
@@ -306,7 +326,12 @@ namespace Shmembee.Application.Synchronization
             PlaylistBackup? backup = null;
             try
             {
-                backup = generatedOutput.Backup(backingName, Guid.NewGuid());
+                backup = BackupPhone(
+                    backingName,
+                    Guid.NewGuid(),
+                    current,
+                    capturedBytes,
+                    hasCapturedBytes);
                 generatedOutput.Delete(backingName, cancellationToken);
                 if (generatedOutput.Read(backingName).Exists)
                 {
@@ -447,6 +472,43 @@ namespace Shmembee.Application.Synchronization
             {
                 // Verified endpoints must not be rolled back for local history failure.
             }
+        }
+
+        private PlaylistState ReadPhoneForPreflight(
+            string backingName,
+            out byte[]? rawBytes,
+            out bool hasCapturedRawBytes)
+        {
+            if (ReferenceEquals(phone, generatedOutput)
+                && generatedOutput is IPhonePlaylistRawBackupWriter rawWriter)
+            {
+                hasCapturedRawBytes = true;
+                return rawWriter.ReadWithRawBytes(backingName, out rawBytes);
+            }
+
+            hasCapturedRawBytes = false;
+            rawBytes = null;
+            return phone.Read(backingName);
+        }
+
+        private PlaylistBackup BackupPhone(
+            string backingName,
+            Guid operationId,
+            PlaylistState currentPhone,
+            byte[]? capturedRawBytes,
+            bool hasCapturedRawBytes)
+        {
+            if (hasCapturedRawBytes
+                && generatedOutput is IPhonePlaylistRawBackupWriter rawWriter)
+            {
+                return rawWriter.BackupFromRawBytes(
+                    backingName,
+                    operationId,
+                    capturedRawBytes,
+                    currentPhone.Exists ? currentPhone.Checksum : null);
+            }
+
+            return generatedOutput.Backup(backingName, operationId);
         }
 
         private static bool StateMatches(
