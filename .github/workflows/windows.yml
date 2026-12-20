@@ -16,10 +16,10 @@ jobs:
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up pinned .NET SDK
-        uses: actions/setup-dotnet@v4
+        uses: actions/setup-dotnet@v6
         with:
           global-json-file: global.json
           cache: true
@@ -44,7 +44,7 @@ jobs:
         run: .\scripts\Deploy-MusicBeePlugin.ps1 -Configuration Release -SkipBuild -StagingDirectory artifacts/plugin-bundle
 
       - name: Publish plugin artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MB_Shmembee-net48-x86
           path: artifacts/plugin-bundle
