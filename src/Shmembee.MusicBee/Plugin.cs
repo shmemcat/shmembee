@@ -51,7 +51,7 @@ namespace MusicBeePlugin
             if (mbApiInterface.MB_AddMenuItem != null)
             {
                 mbApiInterface.MB_AddMenuItem(
-                    "mnuTools/Shmembee: Open playlist sync",
+                    "mnuTools/Shmembee",
                     string.Empty,
                     OpenShmembee);
             }
