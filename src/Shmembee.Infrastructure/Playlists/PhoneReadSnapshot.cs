@@ -117,6 +117,73 @@ namespace Shmembee.Infrastructure.Playlists
             }
         }
 
+        public void ApplyAudioSyncChanges(
+            IReadOnlyList<PhoneMediaTrack> upsertedTracks,
+            IReadOnlyList<string> removedRelativePaths)
+        {
+            if (upsertedTracks == null)
+            {
+                throw new ArgumentNullException(nameof(upsertedTracks));
+            }
+
+            if (removedRelativePaths == null)
+            {
+                throw new ArgumentNullException(nameof(removedRelativePaths));
+            }
+
+            if (upsertedTracks.Count == 0 && removedRelativePaths.Count == 0)
+            {
+                return;
+            }
+
+            lock (gate)
+            {
+                SnapshotData? existing = Volatile.Read(ref current);
+                if (existing == null)
+                {
+                    return;
+                }
+
+                var removedSet = new HashSet<string>(
+                    removedRelativePaths
+                        .Where(path => !string.IsNullOrWhiteSpace(path))
+                        .Select(NormalizeMediaKey),
+                    StringComparer.OrdinalIgnoreCase);
+
+                var byPath = new Dictionary<string, PhoneMediaTrack>(StringComparer.OrdinalIgnoreCase);
+                foreach (PhoneMediaTrack track in existing.MediaTracks)
+                {
+                    string key = NormalizeMediaKey(track.Path);
+                    if (!removedSet.Contains(key))
+                    {
+                        byPath[key] = track;
+                    }
+                }
+
+                foreach (PhoneMediaTrack track in upsertedTracks)
+                {
+                    string key = NormalizeMediaKey(track.Path);
+                    byPath[key] = track;
+                }
+
+                IReadOnlyList<PhoneMediaTrack> updatedTracks = byPath.Values.ToList().AsReadOnly();
+                IReadOnlyList<string> updatedPaths = updatedTracks
+                    .Select(track => track.Path)
+                    .ToList()
+                    .AsReadOnly();
+                Interlocked.Exchange(
+                    ref current,
+                    new SnapshotData(
+                        existing.Playlists,
+                        existing.PlaylistsByName,
+                        updatedPaths,
+                        updatedTracks));
+            }
+        }
+
+        private static string NormalizeMediaKey(string path) =>
+            path.Trim().Replace('\\', '/').TrimStart('/');
+
         private void InvalidateCore()
         {
             Interlocked.Exchange(ref current, null);

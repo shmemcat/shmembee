@@ -48,6 +48,16 @@ namespace Shmembee.Windows
             CancellationToken cancellationToken);
     }
 
+    public interface IStandardInputAdbProcessRunner : IAdbProcessRunner
+    {
+        AdbProcessResult RunWithStandardInput(
+            string executablePath,
+            IReadOnlyList<string> arguments,
+            TimeSpan timeout,
+            Action<Stream> writeStandardInput,
+            CancellationToken cancellationToken);
+    }
+
     /// <summary>
     /// Reads and atomically writes Android playlists and scans media paths over ADB,
     /// bypassing Windows WPD/MTP completely.
@@ -59,7 +69,9 @@ namespace Shmembee.Windows
         IPhonePlaylistSnapshotReader,
         ICancellablePhonePlaylistSnapshotReader,
         IProgressivePhoneMediaTrackReader,
-        IPhoneConnectionProbe
+        IPhoneConnectionProbe,
+        ISidecarFileTransport,
+        IAudioFileSyncTransport
     {
         private const int MaximumPlaylistBytes = 64 * 1024 * 1024;
         private const int MaximumMediaObjectCount = 250000;
@@ -392,7 +404,32 @@ namespace Shmembee.Windows
             out int? durationSeconds,
             out int? discNumber,
             out int? trackNumber,
-            out long? sizeBytes)
+            out long? sizeBytes) =>
+            TryParseMediaStoreTrackRow(
+                line,
+                out fullPath,
+                out artist,
+                out albumArtist,
+                out album,
+                out title,
+                out durationSeconds,
+                out discNumber,
+                out trackNumber,
+                out sizeBytes,
+                out _);
+
+        internal static bool TryParseMediaStoreTrackRow(
+            string line,
+            out string fullPath,
+            out string? artist,
+            out string? albumArtist,
+            out string? album,
+            out string? title,
+            out int? durationSeconds,
+            out int? discNumber,
+            out int? trackNumber,
+            out long? sizeBytes,
+            out long? modifiedEpochSeconds)
         {
             fullPath = string.Empty;
             artist = null;
@@ -403,6 +440,7 @@ namespace Shmembee.Windows
             discNumber = null;
             trackNumber = null;
             sizeBytes = null;
+            modifiedEpochSeconds = null;
 
             if (string.IsNullOrEmpty(line)
                 || !line.StartsWith("Row:", StringComparison.Ordinal))
@@ -412,6 +450,7 @@ namespace Shmembee.Windows
 
             const string durationMarker = " duration=";
             const string sizeMarker = ", _size=";
+            const string modifiedMarker = ", date_modified=";
             const string trackMarker = ", track=";
             const string artistMarker = ", artist=";
             const string albumArtistMarker = ", album_artist=";
@@ -423,9 +462,20 @@ namespace Shmembee.Windows
             int sizeIndex = durationIndex < 0
                 ? -1
                 : line.IndexOf(sizeMarker, durationIndex + durationMarker.Length, StringComparison.Ordinal);
-            int trackIndex = sizeIndex < 0
+            int modifiedIndex = sizeIndex < 0
                 ? -1
-                : line.IndexOf(trackMarker, sizeIndex + sizeMarker.Length, StringComparison.Ordinal);
+                : line.IndexOf(modifiedMarker, sizeIndex + sizeMarker.Length, StringComparison.Ordinal);
+            int trackSearchStart = modifiedIndex >= 0
+                ? modifiedIndex + modifiedMarker.Length
+                : (sizeIndex < 0 ? -1 : sizeIndex + sizeMarker.Length);
+            int trackIndex = trackSearchStart < 0
+                ? -1
+                : line.IndexOf(trackMarker, trackSearchStart, StringComparison.Ordinal);
+            if (modifiedIndex >= 0 && trackIndex >= 0 && modifiedIndex > trackIndex)
+            {
+                modifiedIndex = -1;
+            }
+
             int artistIndex = trackIndex < 0
                 ? -1
                 : line.IndexOf(artistMarker, trackIndex + trackMarker.Length, StringComparison.Ordinal);
@@ -462,7 +512,13 @@ namespace Shmembee.Windows
             }
 
             string rawDuration = SliceField(line, durationIndex + durationMarker.Length, sizeIndex);
-            string rawSize = SliceField(line, sizeIndex + sizeMarker.Length, trackIndex);
+            string rawSize = SliceField(
+                line,
+                sizeIndex + sizeMarker.Length,
+                modifiedIndex >= 0 ? modifiedIndex : trackIndex);
+            string rawModified = modifiedIndex >= 0
+                ? SliceField(line, modifiedIndex + modifiedMarker.Length, trackIndex)
+                : string.Empty;
             string rawTrack = SliceField(line, trackIndex + trackMarker.Length, artistIndex);
             string rawArtist = SliceField(line, artistIndex + artistMarker.Length, albumArtistIndex);
             string rawAlbumArtist = SliceField(line, albumArtistIndex + albumArtistMarker.Length, albumIndex);
@@ -479,6 +535,13 @@ namespace Shmembee.Windows
                 && parsedSize > 0)
             {
                 sizeBytes = parsedSize;
+            }
+
+            if (rawModified.Length > 0
+                && long.TryParse(rawModified, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedModified)
+                && parsedModified > 0)
+            {
+                modifiedEpochSeconds = parsedModified;
             }
 
             if (int.TryParse(rawTrack, NumberStyles.Integer, CultureInfo.InvariantCulture, out int encodedTrack)
@@ -538,7 +601,7 @@ namespace Shmembee.Windows
                 ? " --where \"_data LIKE '" + mediaPrefix + "%'\""
                 : string.Empty;
             string projection = includeMetadata
-                ? "duration:_size:track:artist:album_artist:album:title:_data"
+                ? "duration:_size:date_modified:track:artist:album_artist:album:title:_data"
                 : "_data";
             string script =
                 "content query --uri content://media/external/audio/media --projection " + projection
@@ -570,6 +633,7 @@ namespace Shmembee.Windows
                 int? discNumber = null;
                 int? trackNumber = null;
                 long? sizeBytes = null;
+                long? modifiedEpochSeconds = null;
                 if (includeMetadata)
                 {
                     if (!TryParseMediaStoreTrackRow(
@@ -582,7 +646,8 @@ namespace Shmembee.Windows
                         out durationSeconds,
                         out discNumber,
                         out trackNumber,
-                        out sizeBytes))
+                        out sizeBytes,
+                        out modifiedEpochSeconds))
                     {
                         return;
                     }
@@ -617,7 +682,8 @@ namespace Shmembee.Windows
                         durationSeconds: durationSeconds,
                         discNumber: discNumber,
                         trackNumber: trackNumber,
-                        sizeBytes: sizeBytes));
+                        sizeBytes: sizeBytes,
+                        modifiedEpochSeconds: modifiedEpochSeconds));
                 }
 
                 long nowMs = timer.ElapsedMilliseconds;
@@ -807,11 +873,22 @@ namespace Shmembee.Windows
         public byte[]? Read(string backingName, CancellationToken cancellationToken)
         {
             ValidateBackingName(backingName);
+            return ReadRemoteFileCore(backingName, cancellationToken);
+        }
+
+        public byte[]? ReadSidecar(string fileName, CancellationToken cancellationToken = default)
+        {
+            ValidateSidecarFileName(fileName);
+            return ReadRemoteFileCore(fileName, cancellationToken);
+        }
+
+        private byte[]? ReadRemoteFileCore(string fileName, CancellationToken cancellationToken)
+        {
             cancellationToken.ThrowIfCancellationRequested();
             string serial = GetSerialForOperation(cancellationToken);
             string dirArg = EncodePosixUtf8Arg(RemotePlaylistDirectory);
             string targetArg = EncodePosixUtf8Arg(
-                CombineAndroidPath(RemotePlaylistDirectory, backingName));
+                CombineAndroidPath(RemotePlaylistDirectory, fileName));
             string script =
                 "if [ ! -d " + dirArg + " ]; then printf 'ERR:NO_DIR\\n'; exit 2; fi; "
                 + "if [ -f " + targetArg + " ]; then "
@@ -831,7 +908,7 @@ namespace Shmembee.Windows
                     InvalidateConnectionState();
                     throw new IOException(
                         "Phone playlist folder could not be accessed while reading '"
-                            + backingName + "' (" + status + ").");
+                            + fileName + "' (" + status + ").");
                 }
             }
 
@@ -839,13 +916,13 @@ namespace Shmembee.Windows
             {
                 InvalidateConnectionState();
                 throw new IOException(
-                    "ADB failed while reading '" + backingName + "'."
+                    "ADB failed while reading '" + fileName + "'."
                         + FormatErrorDetail(result.StandardError));
             }
 
             try
             {
-                byte[]? content = ParseSingleFileRead(result.StandardOutput, backingName);
+                byte[]? content = ParseSingleFileRead(result.StandardOutput, fileName);
                 MarkRemoteDirectoryVerified();
                 return content;
             }
@@ -862,6 +939,23 @@ namespace Shmembee.Windows
             CancellationToken cancellationToken = default)
         {
             ValidateBackingName(backingName);
+            WriteRemoteFileAtomicCore(backingName, content, cancellationToken);
+        }
+
+        public void WriteSidecar(
+            string fileName,
+            byte[] content,
+            CancellationToken cancellationToken = default)
+        {
+            ValidateSidecarFileName(fileName);
+            WriteRemoteFileAtomicCore(fileName, content, cancellationToken);
+        }
+
+        private void WriteRemoteFileAtomicCore(
+            string backingName,
+            byte[] content,
+            CancellationToken cancellationToken)
+        {
             if (content == null)
             {
                 throw new ArgumentNullException(nameof(content));
@@ -870,7 +964,7 @@ namespace Shmembee.Windows
             if (content.Length > MaximumPlaylistBytes)
             {
                 throw new InvalidOperationException(
-                    "Playlist '" + backingName + "' exceeds the maximum size of "
+                    "File '" + backingName + "' exceeds the maximum size of "
                         + MaximumPlaylistBytes + " bytes.");
             }
 
@@ -957,6 +1051,20 @@ namespace Shmembee.Windows
             finally
             {
                 TryDeleteLocalFile(localTempPath);
+            }
+        }
+
+        private static void ValidateSidecarFileName(string fileName)
+        {
+            if (string.IsNullOrWhiteSpace(fileName)
+                || fileName.IndexOf('/') >= 0
+                || fileName.IndexOf('\\') >= 0
+                || fileName.IndexOfAny(ControlChars) >= 0
+                || fileName[0] == '.'
+                || fileName.EndsWith(".m3u", StringComparison.OrdinalIgnoreCase)
+                || fileName.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException("Invalid sidecar file name: " + fileName, nameof(fileName));
             }
         }
 
@@ -1569,6 +1677,39 @@ namespace Shmembee.Windows
             }
         }
 
+        private AdbProcessResult RunAdbWithStandardInput(
+            IStandardInputAdbProcessRunner stdinRunner,
+            IReadOnlyList<string> arguments,
+            Action<Stream> writeStandardInput,
+            CancellationToken cancellationToken)
+        {
+            try
+            {
+                return stdinRunner.RunWithStandardInput(
+                    adbPath,
+                    arguments,
+                    timeout,
+                    writeStandardInput,
+                    cancellationToken);
+            }
+            catch (TimeoutException exception)
+            {
+                InvalidateConnectionState();
+                throw new IOException(
+                    "ADB timed out after " + timeout.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture)
+                        + " seconds while streaming audio data to the phone.",
+                    exception);
+            }
+            catch (Win32Exception exception)
+            {
+                InvalidateConnectionState();
+                throw new IOException(
+                    "Could not start ADB at '" + adbPath
+                        + "'. Install Android Platform Tools or check AdbPath in settings.json.",
+                    exception);
+            }
+        }
+
         private AdbProcessResult RunAdbStreamingLines(
             IReadOnlyList<string> arguments,
             Action<string> onLine,
@@ -1826,6 +1967,588 @@ namespace Shmembee.Windows
             return " Details: " + detail;
         }
 
+        // ---------------- AUDIO LIBRARY SYNC (TAR STREAM / MOVE / DELETE / SCAN) ----------------
+
+        public void PushAudioTarBatch(
+            IReadOnlyList<AudioTarPushEntry> entries,
+            IProgress<long>? bytesWrittenProgress = null,
+            CancellationToken cancellationToken = default)
+        {
+            if (entries == null)
+            {
+                throw new ArgumentNullException(nameof(entries));
+            }
+
+            if (entries.Count == 0)
+            {
+                return;
+            }
+
+            string mediaDir = RequireRemoteMediaDirectory();
+            foreach (AudioTarPushEntry entry in entries)
+            {
+                ValidateManagedAudioRelativePath(entry.PhoneRelativePath, mediaDir);
+            }
+
+            if (!(processRunner is IStandardInputAdbProcessRunner stdinRunner))
+            {
+                throw new NotSupportedException(
+                    "The configured ADB process runner does not support streaming standard input.");
+            }
+
+            string serial = GetSerialForOperation(cancellationToken);
+            // -o ignores uid/gid chown and -m ignores utimensat on Android FUSE external storage,
+            // preventing EPERM errors while leaving phone mtime at the current sync timestamp.
+            string command = "tar -xomf - -C " + EncodePosixUtf8Arg(androidStorageRoot)
+                + " && printf '" + OkSentinel + "\\n'";
+
+            AdbProcessResult result = RunAdbWithStandardInput(
+                stdinRunner,
+                new[] { "-s", serial, "shell", "-T", command },
+                stdin => WritePosixTarArchive(stdin, entries, bytesWrittenProgress, cancellationToken),
+                cancellationToken);
+
+            string stdout = DecodeUtf8(result.StandardOutput);
+            if (result.ExitCode != 0 || stdout.IndexOf(OkSentinel, StringComparison.Ordinal) < 0)
+            {
+                InvalidateConnectionState();
+                throw new IOException(
+                    "ADB failed while streaming audio tar batch (" + entries.Count + " file(s)) to '"
+                        + androidStorageRoot + "'." + FormatErrorDetail(result.StandardError, stdout));
+            }
+        }
+
+        public void MoveAudioFiles(
+            IReadOnlyList<AudioFileMove> moves,
+            CancellationToken cancellationToken = default)
+        {
+            if (moves == null)
+            {
+                throw new ArgumentNullException(nameof(moves));
+            }
+
+            if (moves.Count == 0)
+            {
+                return;
+            }
+
+            string mediaDir = RequireRemoteMediaDirectory();
+            string serial = GetSerialForOperation(cancellationToken);
+            var candidateSourceDirs = new HashSet<string>(StringComparer.Ordinal);
+
+            // Validate every move up front and decompose cyclic/chained/case-only renames
+            // through temporary sibling paths so `mv -f` never clobbers another move's source
+            // and Android case-insensitive FUSE renames succeed reliably.
+            var validated = new List<(string SrcFull, string DstFull, string DstDir)>(moves.Count);
+            var destSetCI = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (AudioFileMove move in moves)
+            {
+                string srcRel = ValidateManagedAudioRelativePath(move.SourceRelativePath, mediaDir);
+                string dstRel = ValidateManagedAudioRelativePath(move.DestinationRelativePath, mediaDir);
+                string srcFull = CombineAndroidPath(androidStorageRoot, srcRel);
+                string dstFull = CombineAndroidPath(androidStorageRoot, dstRel);
+                if (string.Equals(srcFull, dstFull, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                int slash = dstFull.LastIndexOf('/');
+                string dstDir = slash > 0 ? dstFull.Substring(0, slash) : mediaDir;
+                validated.Add((srcFull, dstFull, dstDir));
+                destSetCI.Add(dstFull);
+                CollectPrunableParentDirs(srcFull, mediaDir, candidateSourceDirs);
+            }
+
+            if (validated.Count == 0)
+            {
+                return;
+            }
+
+            string batchToken = Guid.NewGuid().ToString("N").Substring(0, 8);
+            var executionSteps = new List<(string SrcFull, string DstFull, string DstDir)>(validated.Count * 2);
+            var phaseTwo = new List<(string SrcFull, string DstFull, string DstDir)>(validated.Count);
+            for (int i = 0; i < validated.Count; i++)
+            {
+                (string srcFull, string dstFull, string dstDir) = validated[i];
+                // Stage any source that is also a destination (chains, cyclic swaps, or case-only renames)
+                // into a unique temporary path in phase 1 so phase 2 never overwrites a pending source.
+                if (destSetCI.Contains(srcFull))
+                {
+                    int srcSlash = srcFull.LastIndexOf('/');
+                    string srcDir = srcSlash > 0 ? srcFull.Substring(0, srcSlash) : mediaDir;
+                    string tempFull = srcDir + "/.shmembee-mv-" + batchToken + "-"
+                        + i.ToString(CultureInfo.InvariantCulture) + ".tmp";
+                    executionSteps.Add((srcFull, tempFull, srcDir));
+                    phaseTwo.Add((tempFull, dstFull, dstDir));
+                }
+                else
+                {
+                    phaseTwo.Add((srcFull, dstFull, dstDir));
+                }
+            }
+
+            executionSteps.AddRange(phaseTwo);
+
+            const int batchSize = 25;
+            for (int start = 0; start < executionSteps.Count; start += batchSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int count = Math.Min(batchSize, executionSteps.Count - start);
+                var script = new StringBuilder();
+                script.Append("set -e; ");
+                for (int i = 0; i < count; i++)
+                {
+                    (string srcFull, string dstFull, string dstDir) = executionSteps[start + i];
+                    script.Append("mkdir -p -- ").Append(EncodePosixUtf8Arg(dstDir)).Append("; ");
+                    script.Append("mv -f -- ")
+                        .Append(EncodePosixUtf8Arg(srcFull))
+                        .Append(' ')
+                        .Append(EncodePosixUtf8Arg(dstFull))
+                        .Append("; ");
+                }
+
+                script.Append("printf '").Append(OkSentinel).Append("\\n'");
+                AdbProcessResult result = RunAdb(
+                    new[] { "-s", serial, "shell", script.ToString() },
+                    cancellationToken);
+                string stdout = DecodeUtf8(result.StandardOutput);
+                if (result.ExitCode != 0 || stdout.IndexOf(OkSentinel, StringComparison.Ordinal) < 0)
+                {
+                    InvalidateConnectionState();
+                    throw new IOException(
+                        "ADB failed while moving renamed audio files on phone."
+                            + FormatErrorDetail(result.StandardError, stdout));
+                }
+            }
+
+            PruneEmptyRemoteDirectories(serial, candidateSourceDirs, cancellationToken);
+        }
+
+        public void DeleteAudioFiles(
+            IReadOnlyList<string> phoneRelativePaths,
+            bool pruneEmptyDirectories,
+            CancellationToken cancellationToken = default)
+        {
+            if (phoneRelativePaths == null)
+            {
+                throw new ArgumentNullException(nameof(phoneRelativePaths));
+            }
+
+            if (phoneRelativePaths.Count == 0)
+            {
+                return;
+            }
+
+            string mediaDir = RequireRemoteMediaDirectory();
+            string serial = GetSerialForOperation(cancellationToken);
+            var candidateDirs = new HashSet<string>(StringComparer.Ordinal);
+
+            const int batchSize = 40;
+            for (int start = 0; start < phoneRelativePaths.Count; start += batchSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int count = Math.Min(batchSize, phoneRelativePaths.Count - start);
+                var script = new StringBuilder();
+                script.Append("rm -f --");
+                for (int i = 0; i < count; i++)
+                {
+                    string rel = ValidateManagedAudioRelativePath(phoneRelativePaths[start + i], mediaDir);
+                    string full = CombineAndroidPath(androidStorageRoot, rel);
+                    script.Append(' ').Append(EncodePosixUtf8Arg(full));
+                    if (pruneEmptyDirectories)
+                    {
+                        CollectPrunableParentDirs(full, mediaDir, candidateDirs);
+                    }
+                }
+
+                script.Append(" && printf '").Append(OkSentinel).Append("\\n'");
+                AdbProcessResult result = RunAdb(
+                    new[] { "-s", serial, "shell", script.ToString() },
+                    cancellationToken);
+                string stdout = DecodeUtf8(result.StandardOutput);
+                if (result.ExitCode != 0 || stdout.IndexOf(OkSentinel, StringComparison.Ordinal) < 0)
+                {
+                    InvalidateConnectionState();
+                    throw new IOException(
+                        "ADB failed while deleting obsolete audio files on phone."
+                            + FormatErrorDetail(result.StandardError, stdout));
+                }
+            }
+
+            if (pruneEmptyDirectories && candidateDirs.Count > 0)
+            {
+                PruneEmptyRemoteDirectories(serial, candidateDirs, cancellationToken);
+            }
+        }
+
+        private void PruneEmptyRemoteDirectories(
+            string serial,
+            HashSet<string> candidateDirs,
+            CancellationToken cancellationToken)
+        {
+            if (candidateDirs.Count == 0)
+            {
+                return;
+            }
+
+            const int batchSize = 40;
+            List<string> deepestFirst = candidateDirs
+                .OrderByDescending(dir => dir.Length)
+                .ToList();
+            for (int start = 0; start < deepestFirst.Count; start += batchSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int count = Math.Min(batchSize, deepestFirst.Count - start);
+                var script = new StringBuilder();
+                for (int i = 0; i < count; i++)
+                {
+                    script.Append("rmdir -- ")
+                        .Append(EncodePosixUtf8Arg(deepestFirst[start + i]))
+                        .Append(" 2>/dev/null || true; ");
+                }
+
+                script.Append("printf '").Append(OkSentinel).Append("\\n'");
+                try
+                {
+                    RunAdb(new[] { "-s", serial, "shell", script.ToString() }, cancellationToken);
+                }
+                catch (IOException)
+                {
+                    // Empty directory pruning is best-effort after files have already moved/deleted.
+                    break;
+                }
+            }
+        }
+
+        public void NotifyMediaStoreAudioPaths(
+            IReadOnlyList<string> phoneRelativePaths,
+            CancellationToken cancellationToken = default)
+        {
+            if (phoneRelativePaths == null || phoneRelativePaths.Count == 0)
+            {
+                return;
+            }
+
+            string mediaDir = RequireRemoteMediaDirectory();
+            string serial = GetSerialForOperation(cancellationToken);
+            const int batchSize = 25;
+            for (int start = 0; start < phoneRelativePaths.Count; start += batchSize)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int count = Math.Min(batchSize, phoneRelativePaths.Count - start);
+                var script = new StringBuilder();
+                for (int i = 0; i < count; i++)
+                {
+                    string rel = ValidateManagedAudioRelativePath(phoneRelativePaths[start + i], mediaDir);
+                    string full = CombineAndroidPath(androidStorageRoot, rel);
+                    script.Append("content call --uri content://media --method scan_file --arg ")
+                        .Append(EncodePosixUtf8Arg(full))
+                        .Append(" >/dev/null 2>&1 || true; ");
+                }
+
+                script.Append("printf '").Append(OkSentinel).Append("\\n'");
+                try
+                {
+                    RunAdb(new[] { "-s", serial, "shell", script.ToString() }, cancellationToken);
+                }
+                catch (IOException)
+                {
+                    // Empty directory pruning is best-effort after files have already moved/deleted.
+                    break;
+                }
+            }
+        }
+
+        internal static void WritePosixTarArchive(
+            Stream destination,
+            IReadOnlyList<AudioTarPushEntry> entries,
+            IProgress<long>? bytesWrittenProgress,
+            CancellationToken cancellationToken)
+        {
+            long totalPayloadWritten = 0;
+            byte[] zeroPad = new byte[512];
+
+            foreach (AudioTarPushEntry entry in entries)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string tarPath = entry.PhoneRelativePath.Trim().Replace('\\', '/').TrimStart('/');
+                byte[] pathBytes = Utf8NoBom.GetBytes(tarPath);
+                bool needsPax = pathBytes.Length > 99
+                    || entry.OutputByteLength > 0x1FFFFFFFFL
+                    || HasNonAscii(pathBytes);
+
+                if (needsPax)
+                {
+                    byte[] paxPayload = BuildPaxExtendedHeader(tarPath, entry.OutputByteLength);
+                    byte[] paxHeader = BuildUstarHeader(
+                        "PaxHeaders/" + TruncateAsciiName(tarPath, 80),
+                        paxPayload.Length,
+                        entry.ModifiedEpochSeconds,
+                        typeFlag: (byte)'x');
+                    destination.Write(paxHeader, 0, 512);
+                    destination.Write(paxPayload, 0, paxPayload.Length);
+                    int paxRem = paxPayload.Length % 512;
+                    if (paxRem != 0)
+                    {
+                        destination.Write(zeroPad, 0, 512 - paxRem);
+                    }
+                }
+
+                string ustarName = needsPax ? TruncateAsciiName(tarPath, 99) : tarPath;
+                byte[] fileHeader = BuildUstarHeader(
+                    ustarName,
+                    entry.OutputByteLength,
+                    entry.ModifiedEpochSeconds,
+                    typeFlag: (byte)'0');
+                destination.Write(fileHeader, 0, 512);
+
+                var counting = new CountingWriteStream(
+                    destination,
+                    delta =>
+                    {
+                        totalPayloadWritten += delta;
+                        bytesWrittenProgress?.Report(totalPayloadWritten);
+                    });
+                entry.WriteContent(counting);
+                if (counting.BytesWritten != entry.OutputByteLength)
+                {
+                    throw new IOException(
+                        "Tar entry '" + tarPath + "' wrote " + counting.BytesWritten
+                            + " bytes instead of declared " + entry.OutputByteLength + " bytes.");
+                }
+
+                long rem = entry.OutputByteLength % 512;
+                if (rem != 0)
+                {
+                    destination.Write(zeroPad, 0, (int)(512 - rem));
+                }
+            }
+
+            // Two 512-byte zero blocks terminate a POSIX tar archive.
+            destination.Write(zeroPad, 0, 512);
+            destination.Write(zeroPad, 0, 512);
+            destination.Flush();
+        }
+
+        private static byte[] BuildPaxExtendedHeader(string path, long size)
+        {
+            var ms = new MemoryStream();
+            WritePaxRecord(ms, "path", path);
+            if (size > 0x1FFFFFFFFL)
+            {
+                WritePaxRecord(ms, "size", size.ToString(CultureInfo.InvariantCulture));
+            }
+
+            return ms.ToArray();
+        }
+
+        private static void WritePaxRecord(MemoryStream target, string key, string value)
+        {
+            string body = " " + key + "=" + value + "\n";
+            int bodyBytes = Utf8NoBom.GetByteCount(body);
+            int totalLen = bodyBytes + 1;
+            while (true)
+            {
+                int digits = totalLen.ToString(CultureInfo.InvariantCulture).Length;
+                int nextTotal = digits + bodyBytes;
+                if (nextTotal == totalLen)
+                {
+                    break;
+                }
+
+                totalLen = nextTotal;
+            }
+
+            byte[] record = Utf8NoBom.GetBytes(
+                totalLen.ToString(CultureInfo.InvariantCulture) + body);
+            target.Write(record, 0, record.Length);
+        }
+
+        private static byte[] BuildUstarHeader(
+            string asciiSafeName,
+            long size,
+            long modifiedEpochSeconds,
+            byte typeFlag)
+        {
+            byte[] header = new byte[512];
+            byte[] nameBytes = Utf8NoBom.GetBytes(asciiSafeName);
+            int nameLen = Math.Min(100, nameBytes.Length);
+            Buffer.BlockCopy(nameBytes, 0, header, 0, nameLen);
+
+            WriteOctal(header, 100, 8, 0x1A4); // 0644
+            WriteOctal(header, 108, 8, 0);
+            WriteOctal(header, 116, 8, 0);
+            WriteOctal(header, 124, 12, Math.Max(0, Math.Min(size, 0x1FFFFFFFFL)));
+            WriteOctal(header, 136, 12, modifiedEpochSeconds > 0 ? modifiedEpochSeconds : 0);
+
+            for (int i = 148; i < 156; i++)
+            {
+                header[i] = (byte)' ';
+            }
+
+            header[156] = typeFlag;
+            byte[] magic = Encoding.ASCII.GetBytes("ustar");
+            Buffer.BlockCopy(magic, 0, header, 257, 5);
+            header[262] = 0;
+            header[263] = (byte)'0';
+            header[264] = (byte)'0';
+
+            long checksum = 0;
+            for (int i = 0; i < 512; i++)
+            {
+                checksum += header[i];
+            }
+
+            WriteOctal(header, 148, 7, checksum);
+            header[155] = (byte)' ';
+            return header;
+        }
+
+        private static void WriteOctal(byte[] target, int offset, int width, long value)
+        {
+            string oct = Convert.ToString(value, 8);
+            int maxDigits = width - 1;
+            if (oct.Length > maxDigits)
+            {
+                oct = oct.Substring(oct.Length - maxDigits);
+            }
+
+            oct = oct.PadLeft(maxDigits, '0');
+            for (int i = 0; i < maxDigits; i++)
+            {
+                target[offset + i] = (byte)oct[i];
+            }
+
+            target[offset + maxDigits] = 0;
+        }
+
+        private static bool HasNonAscii(byte[] bytes)
+        {
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                if (bytes[i] >= 0x80)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static string TruncateAsciiName(string value, int maxLength)
+        {
+            var sb = new StringBuilder(Math.Min(value.Length, maxLength));
+            for (int i = 0; i < value.Length && sb.Length < maxLength; i++)
+            {
+                char ch = value[i];
+                sb.Append(ch >= 0x20 && ch <= 0x7E ? ch : '_');
+            }
+
+            return sb.Length > 0 ? sb.ToString() : "track.mp3";
+        }
+
+        private string RequireRemoteMediaDirectory()
+        {
+            if (RemoteMediaDirectory == null)
+            {
+                throw new InvalidOperationException(
+                    "A phone media folder is required for audio sync operations.");
+            }
+
+            return RemoteMediaDirectory;
+        }
+
+        private string ValidateManagedAudioRelativePath(string relativePath, string mediaDir)
+        {
+            if (string.IsNullOrWhiteSpace(relativePath))
+            {
+                throw new ArgumentException("A phone audio relative path is required.");
+            }
+
+            string normalized = relativePath.Trim().Replace('\\', '/').TrimStart('/');
+            if (!IsSafeRelativeMediaPath(normalized)
+                || normalized.IndexOfAny(ControlChars) >= 0)
+            {
+                throw new InvalidOperationException(
+                    "Unsafe phone audio path '" + relativePath + "' rejected.");
+            }
+
+            string fullPath = CombineAndroidPath(androidStorageRoot, normalized);
+            string requiredPrefix = mediaDir.TrimEnd('/') + "/";
+            if (!fullPath.StartsWith(requiredPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException(
+                    "Phone audio path '" + fullPath + "' must remain inside '" + mediaDir + "'.");
+            }
+
+            return normalized;
+        }
+
+        private static void CollectPrunableParentDirs(
+            string fullFilePath,
+            string mediaRootDir,
+            HashSet<string> targetDirs)
+        {
+            string rootNormalized = mediaRootDir.TrimEnd('/');
+            int slash = fullFilePath.LastIndexOf('/');
+            while (slash > rootNormalized.Length)
+            {
+                string dir = fullFilePath.Substring(0, slash);
+                if (string.Equals(dir, rootNormalized, StringComparison.OrdinalIgnoreCase))
+                {
+                    break;
+                }
+
+                targetDirs.Add(dir);
+                slash = dir.LastIndexOf('/');
+            }
+        }
+
+        private sealed class CountingWriteStream : Stream
+        {
+            private readonly Stream inner;
+            private readonly Action<long> onDelta;
+
+            public CountingWriteStream(Stream inner, Action<long> onDelta)
+            {
+                this.inner = inner;
+                this.onDelta = onDelta;
+            }
+
+            public long BytesWritten { get; private set; }
+
+            public override bool CanRead => false;
+            public override bool CanSeek => false;
+            public override bool CanWrite => true;
+            public override long Length => throw new NotSupportedException();
+            public override long Position
+            {
+                get => throw new NotSupportedException();
+                set => throw new NotSupportedException();
+            }
+
+            public override void Flush() => inner.Flush();
+
+            public override int Read(byte[] buffer, int offset, int count) =>
+                throw new NotSupportedException();
+
+            public override long Seek(long offset, SeekOrigin origin) =>
+                throw new NotSupportedException();
+
+            public override void SetLength(long value) =>
+                throw new NotSupportedException();
+
+            public override void Write(byte[] buffer, int offset, int count)
+            {
+                inner.Write(buffer, offset, count);
+                BytesWritten += count;
+                if (count > 0)
+                {
+                    onDelta(count);
+                }
+            }
+        }
+
         internal sealed class AdbDeviceEntry
         {
             public AdbDeviceEntry(string serial, string state)
@@ -1840,7 +2563,7 @@ namespace Shmembee.Windows
         }
     }
 
-    public sealed class AdbProcessRunner : IAdbProcessRunner
+    public sealed class AdbProcessRunner : IStandardInputAdbProcessRunner
     {
         private const int MaximumStdoutBytes = 64 * 1024 * 1024;
         private const int MaximumStderrChars = 1024 * 1024;
@@ -1895,6 +2618,78 @@ namespace Shmembee.Windows
                 stdoutTask.GetAwaiter().GetResult();
                 string stderr = stderrTask.GetAwaiter().GetResult();
                 return new AdbProcessResult(process.ExitCode, Array.Empty<byte>(), stderr);
+            }
+        }
+
+        public AdbProcessResult RunWithStandardInput(
+            string executablePath,
+            IReadOnlyList<string> arguments,
+            TimeSpan timeout,
+            Action<Stream> writeStandardInput,
+            CancellationToken cancellationToken)
+        {
+            if (writeStandardInput == null)
+            {
+                throw new ArgumentNullException(nameof(writeStandardInput));
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            ProcessStartInfo startInfo = CreateStartInfo(executablePath, arguments);
+            startInfo.RedirectStandardInput = true;
+            using (var process = new Process { StartInfo = startInfo })
+            {
+                process.Start();
+
+                Task<byte[]> stdoutTask = ReadAllBytesBoundedAsync(process.StandardOutput.BaseStream);
+                Task<string> stderrTask = ReadAllCharsBoundedAsync(process.StandardError);
+                IOException? stdinPipeError = null;
+                Task stdinTask = Task.Run(
+                    () =>
+                    {
+                        try
+                        {
+                            writeStandardInput(process.StandardInput.BaseStream);
+                            process.StandardInput.BaseStream.Flush();
+                        }
+                        catch (IOException ioEx)
+                        {
+                            // Remote process may have exited early with a diagnostic stderr (e.g. ENOSPC).
+                            // Record the pipe error instead of faulting immediately so stderr drains cleanly.
+                            stdinPipeError = ioEx;
+                        }
+                        finally
+                        {
+                            try
+                            {
+                                process.StandardInput.BaseStream.Close();
+                            }
+                            catch (IOException)
+                            {
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                            }
+                        }
+                    },
+                    cancellationToken);
+
+                WaitForProcess(process, timeout, cancellationToken, stdinTask, stdoutTask, stderrTask);
+
+                byte[] stdout = stdoutTask.GetAwaiter().GetResult();
+                string stderr = stderrTask.GetAwaiter().GetResult();
+                if (stdinPipeError != null)
+                {
+                    if (process.ExitCode == 0)
+                    {
+                        throw stdinPipeError;
+                    }
+
+                    stderr = string.IsNullOrWhiteSpace(stderr)
+                        ? stdinPipeError.Message
+                        : stderr.Trim() + " | Input error: " + stdinPipeError.Message;
+                }
+
+                return new AdbProcessResult(process.ExitCode, stdout, stderr);
             }
         }
 

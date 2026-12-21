@@ -8,7 +8,7 @@ namespace Shmembee.Infrastructure.Persistence
 {
     public sealed class DatabaseMigrator
     {
-        public const int LatestSchemaVersion = 5;
+        public const int LatestSchemaVersion = 6;
 
         private static readonly IReadOnlyList<Migration> Migrations = new[]
         {
@@ -132,6 +132,23 @@ CREATE INDEX IF NOT EXISTS ix_sync_operations_started_utc
     ON sync_operations(started_utc DESC, id DESC);
 CREATE INDEX IF NOT EXISTS ix_accepted_sync_baselines_operation_id
     ON accepted_sync_baselines(operation_id);
+"),
+            new Migration(
+                6,
+                "audio library sync manifest",
+                @"
+CREATE TABLE IF NOT EXISTS audio_sync_manifest (
+    pc_path TEXT PRIMARY KEY NOT NULL,
+    phone_relative_path TEXT NOT NULL,
+    pc_size_bytes INTEGER NOT NULL,
+    pc_mtime_utc_ticks INTEGER NOT NULL,
+    phone_size_bytes INTEGER NOT NULL,
+    phone_mtime_epoch INTEGER NOT NULL,
+    max_artwork_px INTEGER NOT NULL,
+    updated_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_audio_sync_manifest_phone_path
+    ON audio_sync_manifest(phone_relative_path);
 ")
         };
 

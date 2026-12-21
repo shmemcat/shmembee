@@ -65,6 +65,7 @@ namespace MusicBeePlugin
         // Top chrome & busy strip
         private readonly Label brandLabel = new Label();
         private readonly Label devicePillLabel = new Label();
+        private readonly Button liveRecipesButton = new Button();
         private readonly Button historyButton = new Button();
         private readonly Button settingsButton = new Button();
         private readonly Button refreshButton = new Button();
@@ -196,6 +197,7 @@ namespace MusicBeePlugin
             playlistSearchHost = ShmembeeDrawing.CreateSearchBoxHost(playlistSearchBox, "Search playlists…", this.theme);
             trackSearchHost = ShmembeeDrawing.CreateSearchBoxHost(trackSearchBox, "Filter tracks…", this.theme, width: 190);
             orderSearchHost = ShmembeeDrawing.CreateSearchBoxHost(orderSearchBox, "Filter order…", this.theme, width: 195);
+            musicSearchHost = ShmembeeDrawing.CreateSearchBoxHost(musicSearchBox, "Filter music…", this.theme, width: 195);
 
             string resolvedStorage = storagePath ?? string.Empty;
             reviewDraftStore = string.IsNullOrWhiteSpace(resolvedStorage)
@@ -204,7 +206,7 @@ namespace MusicBeePlugin
                     Path.Combine(resolvedStorage, "reviewed-drafts.json"));
             LoadReviewDrafts();
 
-            Text = "Shmembee — Playlist Sync";
+            Text = "Shmembee — Music & Playlist Sync";
             StartPosition = FormStartPosition.CenterParent;
             MinimumSize = new Size(1040, 660);
             int savedW = this.controller.Settings.WindowWidth;
@@ -247,6 +249,14 @@ namespace MusicBeePlugin
                 if (!IsDisposed)
                 {
                     RenderOrderGrid();
+                }
+            };
+            musicSearchTimer.Tick += (_, _) =>
+            {
+                musicSearchTimer.Stop();
+                if (!IsDisposed)
+                {
+                    RenderMusicGrid();
                 }
             };
 
@@ -376,7 +386,17 @@ namespace MusicBeePlugin
             }
             else if (e.Control && e.KeyCode == Keys.F)
             {
-                if (playlistSearchBox.Enabled)
+                if (activeWorkspaceTab == WorkspaceTabMode.Music)
+                {
+                    if (musicSearchBox.Enabled)
+                    {
+                        musicSearchBox.Focus();
+                        musicSearchBox.SelectAll();
+                        e.Handled = true;
+                        return;
+                    }
+                }
+                else if (playlistSearchBox.Enabled)
                 {
                     playlistSearchBox.Focus();
                     playlistSearchBox.SelectAll();
@@ -421,18 +441,20 @@ namespace MusicBeePlugin
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 4,
+                RowCount = 5,
                 Padding = new Padding(0)
             };
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             root.Controls.Add(BuildHeader(), 0, 0);
-            root.Controls.Add(BuildBusyArea(), 0, 1);
-            root.Controls.Add(BuildSplitWorkspace(), 0, 2);
-            root.Controls.Add(BuildFooter(), 0, 3);
+            root.Controls.Add(BuildWorkspaceTabBar(), 0, 1);
+            root.Controls.Add(BuildBusyArea(), 0, 2);
+            root.Controls.Add(BuildWorkspaceHost(), 0, 3);
+            root.Controls.Add(BuildFooter(), 0, 4);
 
             Controls.Add(root);
             ResumeLayout();
@@ -472,6 +494,12 @@ namespace MusicBeePlugin
                 Margin = new Padding(0)
             };
 
+            liveRecipesButton.Text = "Live Recipes";
+            liveRecipesButton.AutoSize = true;
+            liveRecipesButton.MinimumSize = new Size(96, 28);
+            liveRecipesButton.Margin = new Padding(0, 0, 6, 0);
+            liveRecipesButton.Click += (_, _) => OpenLiveRecipes();
+
             historyButton.Text = "History && Matches";
             historyButton.AutoSize = true;
             historyButton.MinimumSize = new Size(124, 28);
@@ -496,6 +524,7 @@ namespace MusicBeePlugin
             refreshMenuButton.Margin = new Padding(1, 0, 0, 0);
             refreshMenuButton.Click += (_, _) => ShowRefreshMenu();
 
+            rightButtons.Controls.Add(liveRecipesButton);
             rightButtons.Controls.Add(historyButton);
             rightButtons.Controls.Add(settingsButton);
             rightButtons.Controls.Add(refreshButton);
@@ -1289,18 +1318,45 @@ namespace MusicBeePlugin
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
-            footerSummaryLabel.Text = "No playlists staged";
+            footerSummaryLabel.Text = "Ready";
             footerSummaryLabel.AutoSize = true;
             footerSummaryLabel.Anchor = AnchorStyles.Left;
 
-            applyAllButton.Text = "Apply Changes…";
+            var footerButtons = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Right,
+                AutoSize = true,
+                WrapContents = false,
+                Margin = new Padding(0)
+            };
+
+            syncMusicButton.Text = "Sync Music…";
+            syncMusicButton.AutoSize = true;
+            syncMusicButton.MinimumSize = new Size(110, 32);
+            syncMusicButton.Margin = new Padding(0, 0, 6, 0);
+            syncMusicButton.Enabled = false;
+            syncMusicButton.Click += (_, _) => SafeRunAsync(SyncMusicOnlyAsync);
+
+            applyAllButton.Text = "Apply Playlists…";
             applyAllButton.AutoSize = true;
-            applyAllButton.MinimumSize = new Size(148, 32);
+            applyAllButton.MinimumSize = new Size(126, 32);
+            applyAllButton.Margin = new Padding(0, 0, 6, 0);
             applyAllButton.Enabled = false;
             applyAllButton.Click += (_, _) => SafeRunAsync(ApplyAllAsync);
 
+            syncAllUnifiedButton.Text = "Sync All (Music → Playlists)";
+            syncAllUnifiedButton.AutoSize = true;
+            syncAllUnifiedButton.MinimumSize = new Size(188, 32);
+            syncAllUnifiedButton.Margin = new Padding(0);
+            syncAllUnifiedButton.Enabled = false;
+            syncAllUnifiedButton.Click += (_, _) => SafeRunAsync(SyncAllUnifiedAsync);
+
+            footerButtons.Controls.Add(syncMusicButton);
+            footerButtons.Controls.Add(applyAllButton);
+            footerButtons.Controls.Add(syncAllUnifiedButton);
+
             footer.Controls.Add(footerSummaryLabel, 0, 0);
-            footer.Controls.Add(applyAllButton, 1, 0);
+            footer.Controls.Add(footerButtons, 1, 0);
             return footer;
         }
 
@@ -1318,6 +1374,7 @@ namespace MusicBeePlugin
             trackSearchBox.BackColor = theme.Surface;
             orderSearchHost.BackColor = theme.Surface;
             orderSearchBox.BackColor = theme.Surface;
+            ApplyMusicWorkspaceThemeStyles();
 
             devicePillLabel.BackColor = theme.Surface;
             devicePillLabel.ForeColor = theme.Muted;
@@ -1356,6 +1413,7 @@ namespace MusicBeePlugin
             theme.StyleSemanticButton(matchSelectedPairButton, theme.WarningColor);
             theme.StyleGhostButton(clearSelectionButton, subtleBorder: true);
 
+            theme.StyleGhostButton(liveRecipesButton, subtleBorder: true);
             theme.StyleGhostButton(historyButton, subtleBorder: true);
             theme.StyleGhostButton(settingsButton, subtleBorder: true);
             theme.StylePrimaryButton(applyAllButton);
@@ -1440,6 +1498,7 @@ namespace MusicBeePlugin
                 result =>
                 {
                     playlistRows = result;
+                    SyncMusicPlanFromController(resetSelections: reloadPhoneSnapshot || reloadMusicBeeLibrary);
                     UpdateDraftFreshness(requireConfirmation: reloadPhoneSnapshot);
                     UpdateDevicePill();
                     RestoreSelectedPlaylist(previousSelectedId);
@@ -1450,6 +1509,7 @@ namespace MusicBeePlugin
                 onFailureOrCancel: () =>
                 {
                     playlistRows = controller.LoadedRows;
+                    SyncMusicPlanFromController(resetSelections: false);
                     UpdateDraftFreshness();
                     UpdateDevicePill();
                     RestoreSelectedPlaylist(previousSelectedId);
@@ -1597,6 +1657,14 @@ namespace MusicBeePlugin
             RenderDetailPane();
         }
 
+        private void OpenLiveRecipes()
+        {
+            using (var dialog = new LiveRecipesDialog(controller, theme))
+            {
+                dialog.ShowDialog(this);
+            }
+        }
+
         private void OpenHistoryAndMatches()
         {
             using (var dialog = new HistoryAndMatchesDialog(controller, theme))
@@ -1619,6 +1687,29 @@ namespace MusicBeePlugin
                 if (dialog.SettingsSaved)
                 {
                     UpdateDevicePill();
+                    if (controller.HasPhoneSnapshot && !busy)
+                    {
+                        SafeRunAsync(async () =>
+                        {
+                            await RunOperationAsync(
+                                "0% — Recalculating music sync plan…",
+                                _ => Task.Run(() =>
+                                {
+                                    controller.RecomputeAudioSyncPlanFromSnapshot();
+                                    return true;
+                                }, CancellationToken.None),
+                                _ =>
+                                {
+                                    SyncMusicPlanFromController(resetSelections: true);
+                                    pendingMusicSelectionDirty = true;
+                                },
+                                pillStatus: "Updating music sync plan…");
+                        });
+                    }
+                    else
+                    {
+                        UpdateWorkspaceTabChrome();
+                    }
                 }
             }
         }
@@ -1679,10 +1770,39 @@ namespace MusicBeePlugin
                 return;
             }
 
+            if (pendingMusicSelectionDirty && controller.HasPhoneSnapshot)
+            {
+                pendingMusicSelectionDirty = false;
+                await RefreshAsync(reloadPhoneSnapshot: false, reloadMusicBeeLibrary: false);
+                if (IsDisposed)
+                {
+                    return;
+                }
+            }
+
             List<PlaylistReviewDraft> selected = GetConfirmedStagedDrafts();
             if (selected.Count == 0)
             {
                 return;
+            }
+
+            IReadOnlyList<string> pendingMusicTracks = controller.FindPendingMusicTracksUsedByDrafts(selected);
+            if (pendingMusicTracks.Count > 0)
+            {
+                DialogResult pendingAnswer = MessageBox.Show(
+                    this,
+                    pendingMusicTracks.Count + " track(s) in your staged playlists are queued in Music Library Sync and have not been copied to your phone yet."
+                        + Environment.NewLine + Environment.NewLine
+                        + "Use 'Sync All (Music → Playlists)' to push the music files first so playlists don't reference missing files."
+                        + Environment.NewLine + Environment.NewLine
+                        + "Continue applying playlists alone anyway?",
+                    "Shmembee — Music Sync Pending",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (pendingAnswer != DialogResult.Yes)
+                {
+                    return;
+                }
             }
 
             var planItems = new List<SyncPlanSummaryItem>();
@@ -1863,6 +1983,7 @@ namespace MusicBeePlugin
             busyLabel.Text = activity;
             refreshButton.Enabled = !value;
             refreshMenuButton.Enabled = !value;
+            liveRecipesButton.Enabled = !value;
             historyButton.Enabled = !value;
             settingsButton.Enabled = !value;
             bulkPlaylistsButton.Enabled = !value;
@@ -1876,6 +1997,7 @@ namespace MusicBeePlugin
             selectionBanner.Enabled = !value;
             orderMbRadio.Enabled = !value;
             orderPhoneRadio.Enabled = !value;
+            SetMusicControlsBusy(value);
             cancelButton.Enabled = value;
             UseWaitCursor = value;
             UpdateDevicePill();
@@ -1928,6 +2050,7 @@ namespace MusicBeePlugin
                 playlistSearchTimer.Stop();
                 trackSearchTimer.Stop();
                 orderSearchTimer.Stop();
+                musicSearchTimer.Stop();
                 CancelTokenSourceSafely(lifetime);
                 CancelTokenSourceSafely(operation);
             }
@@ -1939,6 +2062,7 @@ namespace MusicBeePlugin
                 playlistSearchTimer.Dispose();
                 trackSearchTimer.Dispose();
                 orderSearchTimer.Dispose();
+                musicSearchTimer.Dispose();
                 if (!busy)
                 {
                     lifetime.Dispose();

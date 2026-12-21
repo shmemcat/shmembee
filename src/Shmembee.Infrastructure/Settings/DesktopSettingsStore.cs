@@ -5,6 +5,7 @@ using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
 using System.Xml;
 using Shmembee.Application.Desktop;
+using Shmembee.Core.AudioSync;
 using Shmembee.Core.Paths;
 using Shmembee.Infrastructure.Persistence;
 
@@ -23,6 +24,9 @@ namespace Shmembee.Infrastructure.Settings
         public const string DefaultAdbPath =
             @"C:\Users\emily\AppData\Local\Android\Sdk\platform-tools\adb.exe";
         public const string DefaultAndroidStorageRoot = "/storage/emulated/0";
+        public const string DefaultAudioNamingTemplate = MusicNamingTemplate.DefaultTemplate;
+        public const int DefaultMaxEmbeddedArtworkPixels = 600;
+        public const bool DefaultDeleteUnlistedPhoneAudio = true;
 
         public DesktopSettings()
         {
@@ -39,6 +43,9 @@ namespace Shmembee.Infrastructure.Settings
             AndroidStorageRoot = DefaultAndroidStorageRoot;
             PlaylistAssociations = new List<PlaylistAssociation>();
             IgnoredPlaylistIds = new List<string>();
+            AudioNamingTemplate = DefaultAudioNamingTemplate;
+            MaxEmbeddedArtworkPixels = DefaultMaxEmbeddedArtworkPixels;
+            DeleteUnlistedPhoneAudio = DefaultDeleteUnlistedPhoneAudio;
         }
 
         [DataMember(Order = 1)]
@@ -94,6 +101,23 @@ namespace Shmembee.Infrastructure.Settings
 
         [DataMember(Order = 19, EmitDefaultValue = false)]
         public bool ShowFilePaths { get; set; }
+
+        [DataMember(Order = 20, EmitDefaultValue = false)]
+        public string AudioNamingTemplate { get; set; }
+
+        [DataMember(Order = 21, EmitDefaultValue = false)]
+        public int? MaxEmbeddedArtworkPixels { get; set; }
+
+        [DataMember(Order = 22, EmitDefaultValue = false)]
+        public bool? DeleteUnlistedPhoneAudio { get; set; }
+
+        public int EffectiveMaxEmbeddedArtworkPixels =>
+            MaxEmbeddedArtworkPixels.HasValue
+                ? Math.Max(0, Math.Min(4096, MaxEmbeddedArtworkPixels.Value))
+                : DefaultMaxEmbeddedArtworkPixels;
+
+        public bool EffectiveDeleteUnlistedPhoneAudio =>
+            DeleteUnlistedPhoneAudio ?? DefaultDeleteUnlistedPhoneAudio;
     }
 
     [DataContract]
@@ -280,7 +304,17 @@ namespace Shmembee.Infrastructure.Settings
                 SplitterDistance = settings.SplitterDistance >= 240 && settings.SplitterDistance <= 800
                     ? settings.SplitterDistance
                     : 0,
-                ShowFilePaths = settings.ShowFilePaths
+                ShowFilePaths = settings.ShowFilePaths,
+                AudioNamingTemplate = OptionalOrDefault(
+                    settings.AudioNamingTemplate,
+                    DesktopSettings.DefaultAudioNamingTemplate),
+                MaxEmbeddedArtworkPixels = settings.MaxEmbeddedArtworkPixels.HasValue
+                    ? (settings.MaxEmbeddedArtworkPixels.Value < 0 || settings.MaxEmbeddedArtworkPixels.Value > 4096
+                        ? DesktopSettings.DefaultMaxEmbeddedArtworkPixels
+                        : settings.MaxEmbeddedArtworkPixels.Value)
+                    : DesktopSettings.DefaultMaxEmbeddedArtworkPixels,
+                DeleteUnlistedPhoneAudio =
+                    settings.DeleteUnlistedPhoneAudio ?? DesktopSettings.DefaultDeleteUnlistedPhoneAudio
             };
         }
 

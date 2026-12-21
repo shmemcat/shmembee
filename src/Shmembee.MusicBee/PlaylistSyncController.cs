@@ -7,16 +7,20 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Shmembee.Application.AudioSync;
 using Shmembee.Application.Desktop;
 using Shmembee.Application.Ports;
 using Shmembee.Application.Reconciliation;
 using Shmembee.Application.Synchronization;
+using Shmembee.Core.AudioSync;
 using Shmembee.Core.Paths;
 using Shmembee.Core.Playlists;
+using Shmembee.Core.Recipes;
 using Shmembee.Core.Reconciliation;
 using Shmembee.Core.Resolution;
 using Shmembee.Infrastructure.Persistence;
 using Shmembee.Infrastructure.Playlists;
+using Shmembee.Infrastructure.Recipes;
 using Shmembee.Infrastructure.Settings;
 using Shmembee.Windows;
 
@@ -327,12 +331,18 @@ namespace MusicBeePlugin
         private readonly IProgressivePhoneMediaPathReader? injectedMediaReader;
         private readonly IPhonePlaylistWriter? injectedPhoneWriter;
         private readonly IPhoneConnectionProbe? injectedPhoneProbe;
+        private readonly IAudioFileSyncTransport? injectedAudioSyncTransport;
+        private readonly IArtworkImageResizer artworkImageResizer;
         private IPhonePlaylistWriter phoneWriter = null!;
         private IPhoneConnectionProbe? phoneProbe;
+        private ISidecarFileTransport? sidecarTransport;
+        private IAudioFileSyncTransport? audioSyncTransport;
         private readonly string syncLogDirectory;
         private PostSyncPlaylistBackup? postSyncBackup;
         private MusicBeePlaylistBackup? musicBeePlaylistBackup;
+        private LiveRecipeBackup? liveRecipeBackup;
         private readonly AcceptedBaselineStore baselineStore;
+        private readonly AudioSyncManifestStore audioManifestStore;
         private readonly SynchronizationHistoryStore history;
         private readonly DesktopSettingsStore settingsStore;
         private DesktopSettings settings;
@@ -342,6 +352,10 @@ namespace MusicBeePlugin
         private IProgressivePhoneMediaPathReader deviceMediaReader = null!;
         private readonly ManualTrackMatchStore manualMatchStore;
         private IReadOnlyList<HarnessPlaylistRow> loadedRows = Array.Empty<HarnessPlaylistRow>();
+        private AudioSyncPlan? currentAudioSyncPlan;
+        private Dictionary<string, AudioSyncItem> pendingAudioSyncByPcPath =
+            new Dictionary<string, AudioSyncItem>(StringComparer.OrdinalIgnoreCase);
+        private IReadOnlyList<MusicLibraryTrack> cachedRawLibraryTracks = Array.Empty<MusicLibraryTrack>();
         private IReadOnlyDictionary<string, string> manualMatches;
         private IReadOnlyDictionary<string, TrackDisplayInfo> trackMetadata =
             new Dictionary<string, TrackDisplayInfo>(StringComparer.OrdinalIgnoreCase);
@@ -360,7 +374,9 @@ namespace MusicBeePlugin
             IPhonePlaylistSnapshotReader? playlistReader = null,
             IProgressivePhoneMediaPathReader? mediaReader = null,
             IPhonePlaylistWriter? phoneWriter = null,
-            IPhoneConnectionProbe? phoneProbe = null)
+            IPhoneConnectionProbe? phoneProbe = null,
+            IAudioFileSyncTransport? audioSyncTransport = null,
+            IArtworkImageResizer? artworkImageResizer = null)
         {
             this.api = api;
             this.storagePath = storagePath;
@@ -368,6 +384,8 @@ namespace MusicBeePlugin
             injectedMediaReader = mediaReader;
             injectedPhoneWriter = phoneWriter;
             injectedPhoneProbe = phoneProbe;
+            injectedAudioSyncTransport = audioSyncTransport;
+            this.artworkImageResizer = artworkImageResizer ?? new GdiArtworkImageResizer();
             libraryReader = new MusicBeeLibraryReader(api);
             manualMatchStore = new ManualTrackMatchStore(
                 Path.Combine(storagePath, "manual-track-matches.json"));
@@ -385,6 +403,7 @@ namespace MusicBeePlugin
                 ? Path.Combine(storagePath, "shmembee.db")
                 : settings.DatabasePath;
             baselineStore = new AcceptedBaselineStore(databasePath);
+            audioManifestStore = new AudioSyncManifestStore(databasePath);
             history = new SynchronizationHistoryStore(databasePath, exportsOnly: false);
             ConfigureTransportAndBackups();
         }
@@ -412,6 +431,8 @@ namespace MusicBeePlugin
                 phoneBackupDirectory,
                 new DeterministicM3uWriter(pathPrefix: androidPrefix));
             phoneProbe = injectedPhoneProbe ?? (injectedPhoneWriter == null ? transport : null);
+            sidecarTransport = injectedPhoneWriter == null ? transport : (injectedPhoneWriter as ISidecarFileTransport);
+            audioSyncTransport = injectedAudioSyncTransport ?? (injectedPhoneWriter == null ? transport : null);
             postSyncBackup = string.IsNullOrWhiteSpace(settings.PostSyncBackupPath)
                 ? null
                 : new PostSyncPlaylistBackup(
@@ -422,9 +443,392 @@ namespace MusicBeePlugin
                 : new MusicBeePlaylistBackup(
                     () => InvokeOnMusicBeeThread(() => libraryReader.ReadPlaylists()),
                     settings.PostSyncBackupPath);
+            liveRecipeBackup = string.IsNullOrWhiteSpace(settings.PostSyncBackupPath)
+                ? null
+                : new LiveRecipeBackup(settings.PostSyncBackupPath);
         }
 
         public IReadOnlyList<HarnessPlaylistRow> LoadedRows => loadedRows;
+
+        public AudioSyncPlan? CurrentAudioSyncPlan => currentAudioSyncPlan;
+
+        public bool TryGetPendingAudioSyncItem(string? pcPath, out AudioSyncItem? item)
+        {
+            item = null;
+            if (string.IsNullOrWhiteSpace(pcPath))
+            {
+                return false;
+            }
+
+            return pendingAudioSyncByPcPath.TryGetValue(pcPath!, out item);
+        }
+
+        public void SetPendingAudioSyncSelection(IEnumerable<AudioSyncItem>? selectedItems)
+        {
+            var map = new Dictionary<string, AudioSyncItem>(StringComparer.OrdinalIgnoreCase);
+            if (selectedItems != null)
+            {
+                foreach (AudioSyncItem item in selectedItems)
+                {
+                    if ((item.Action == AudioSyncActionKind.Added
+                            || item.Action == AudioSyncActionKind.Updated
+                            || item.Action == AudioSyncActionKind.Moved)
+                        && !string.IsNullOrWhiteSpace(item.PcPath))
+                    {
+                        map[item.PcPath!] = item;
+                    }
+                }
+            }
+
+            pendingAudioSyncByPcPath = map;
+        }
+
+        public int AdoptAudioSyncBaseline()
+        {
+            AudioSyncPlan? plan = currentAudioSyncPlan;
+            if (plan == null || plan.AdoptableBaselineEntries.Count == 0)
+            {
+                return 0;
+            }
+
+            int adopted = plan.AdoptableBaselineEntries.Count;
+            audioManifestStore.UpsertBatch(plan.AdoptableBaselineEntries);
+            RecomputeAudioSyncPlanFromSnapshot();
+            return adopted;
+        }
+
+        public AudioSyncExecutionResult ApplyAudioSync(
+            IReadOnlyList<AudioSyncItem> selectedItems,
+            CancellationToken cancellationToken,
+            IProgress<HarnessOperationProgress>? stageProgress = null)
+        {
+            IReadOnlyList<AudioSyncItem> approvedItems = selectedItems
+                ?? throw new ArgumentNullException(nameof(selectedItems));
+
+            AudioSyncPlan plan = currentAudioSyncPlan
+                ?? throw new InvalidOperationException("Refresh the phone snapshot before syncing music.");
+
+            if (audioSyncTransport == null)
+            {
+                throw new InvalidOperationException("ADB audio sync transport is unavailable in this mode.");
+            }
+
+            if (approvedItems.Count > 0 && phoneProbe != null)
+            {
+                ReportProgress(stageProgress, 2, "Checking ADB connection");
+                phoneProbe.Probe(cancellationToken);
+            }
+
+            var coordinator = new AudioSyncCoordinator(
+                audioSyncTransport,
+                audioManifestStore,
+                artworkImageResizer,
+                externalArtworkProvider: new DispatchedExternalArtworkProvider(
+                    libraryReader,
+                    InvokeOnMusicBeeThread),
+                openReadFile: path => LongPathFileHelper.OpenRead(path),
+                statLocalFile: StatLocalAudioFile);
+
+            var execOptions = new AudioSyncExecutionOptions(
+                maxArtworkPixels: settings.EffectiveMaxEmbeddedArtworkPixels,
+                pruneEmptyDirectories: true);
+
+            IProgress<AudioSyncProgress>? innerProgress = stageProgress == null
+                ? null
+                : new InlineProgress<AudioSyncProgress>(update =>
+                {
+                    int percent = update.TotalBytes > 0
+                        ? (int)Math.Min(95, Math.Max(5, (update.BytesTransferred * 90L) / update.TotalBytes + 5))
+                        : (update.TotalItems > 0
+                            ? (int)Math.Min(95, Math.Max(5, (update.CompletedItems * 90L) / update.TotalItems + 5))
+                            : 50);
+                    ReportProgress(stageProgress, percent, update.Stage);
+                });
+
+            AudioSyncExecutionResult result = coordinator.Execute(
+                plan,
+                approvedItems,
+                execOptions,
+                innerProgress,
+                cancellationToken);
+
+            ApplyAudioResultToPhoneSnapshot(result);
+            RecomputeAudioSyncPlanFromSnapshot();
+            ReportProgress(stageProgress, 100, "Music sync complete");
+            return result;
+        }
+
+        private static (long SizeBytes, long LastWriteUtcTicks) StatLocalAudioFile(string path)
+        {
+            if (!LongPathFileHelper.TryStatFile(path, out long size, out long ticks))
+            {
+                throw new FileNotFoundException("Source audio file not found.", path);
+            }
+
+            return (size, ticks);
+        }
+
+        private void ApplyAudioResultToPhoneSnapshot(AudioSyncExecutionResult result)
+        {
+            if (!HasPhoneSnapshot)
+            {
+                return;
+            }
+
+            var upserted = new List<PhoneMediaTrack>();
+            var removed = new List<string>(result.DeletedPhoneRelativePaths);
+            long nowEpoch = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var rawByPath = cachedRawLibraryTracks
+                .GroupBy(t => t.Url, StringComparer.OrdinalIgnoreCase)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+            foreach (AudioSyncItemOutcome outcome in result.Outcomes)
+            {
+                if (!outcome.Succeeded)
+                {
+                    continue;
+                }
+
+                AudioSyncItem item = outcome.Item;
+                if (item.Action == AudioSyncActionKind.Moved
+                    && !string.IsNullOrWhiteSpace(item.PreviousPhonePath))
+                {
+                    removed.Add(item.PreviousPhonePath!);
+                }
+
+                if (item.Action == AudioSyncActionKind.Added
+                    || item.Action == AudioSyncActionKind.Updated
+                    || item.Action == AudioSyncActionKind.Moved)
+                {
+                    MusicLibraryTrack? source = !string.IsNullOrWhiteSpace(item.PcPath)
+                        && rawByPath.TryGetValue(item.PcPath!, out MusicLibraryTrack? found)
+                        ? found
+                        : null;
+                    long phoneSize = outcome.TransferredBytes > 0
+                        ? outcome.TransferredBytes
+                        : item.PcSizeBytes;
+                    upserted.Add(new PhoneMediaTrack(
+                        item.TargetPhonePath,
+                        artist: source?.Artist ?? item.Artist,
+                        albumArtist: source?.AlbumArtist,
+                        album: source?.Album ?? item.Album,
+                        title: source?.Title ?? item.Title,
+                        durationSeconds: source?.DurationSeconds,
+                        discNumber: source?.DiscNumber,
+                        trackNumber: source?.TrackNumber,
+                        sizeBytes: phoneSize > 0 ? (long?)phoneSize : null,
+                        modifiedEpochSeconds: nowEpoch));
+                }
+            }
+
+            phoneReadSnapshot.ApplyAudioSyncChanges(upserted, removed);
+        }
+
+        public void RecomputeAudioSyncPlanFromSnapshot()
+        {
+            if (!HasPhoneSnapshot)
+            {
+                currentAudioSyncPlan = null;
+                return;
+            }
+
+            currentAudioSyncPlan = BuildAudioSyncPlan(
+                cachedRawLibraryTracks,
+                phoneReadSnapshot.ReadMediaTracks());
+            SetPendingAudioSyncSelection(
+                currentAudioSyncPlan.Items.Where(item => item.DefaultIncluded));
+        }
+
+        public bool HasAudioSyncTransport => audioSyncTransport != null;
+
+        public IReadOnlyList<string> FindPendingMusicTracksUsedByDrafts(
+            IReadOnlyList<PlaylistReviewDraft> drafts)
+        {
+            if (drafts == null || drafts.Count == 0 || pendingAudioSyncByPcPath.Count == 0)
+            {
+                return Array.Empty<string>();
+            }
+
+            var currentById = loadedRows.ToDictionary(row => row.RowId, StringComparer.Ordinal);
+            var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (PlaylistReviewDraft draft in drafts)
+            {
+                if (draft.Action == PlaylistLandingAction.None
+                    || draft.IsDeletion
+                    || !currentById.TryGetValue(draft.RowId, out HarnessPlaylistRow? row)
+                    || row.Diff == null
+                    || !NeedsPhoneChange(row, draft))
+                {
+                    continue;
+                }
+
+                // Only inspect tracks that will actually be written into the phone M3U file
+                // and whose target phone path does not exist on the phone yet.
+                if (draft.Action == PlaylistLandingAction.TakePhone && row.IsPaired)
+                {
+                    foreach (PlaylistOccurrence occ in row.Diff.Occurrences)
+                    {
+                        if (occ.PhoneEntry == null)
+                        {
+                            continue;
+                        }
+
+                        string? url = occ.MusicBeeEntry?.MusicBeeValue ?? occ.MusicBeeEntry?.SourceValue;
+                        if (!string.IsNullOrWhiteSpace(url)
+                            && pendingAudioSyncByPcPath.TryGetValue(url!, out AudioSyncItem? pendingItem)
+                            && ChangesPhoneTrackPath(pendingItem))
+                        {
+                            blocked.Add(url!);
+                        }
+                    }
+
+                    continue;
+                }
+
+                foreach (PlaylistOccurrence occ in row.Diff.Occurrences)
+                {
+                    if (draft.Action == PlaylistLandingAction.Custom
+                        && draft.ChoiceFor(occ) == OccurrenceChoice.Exclude)
+                    {
+                        continue;
+                    }
+
+                    string? url = occ.MusicBeeEntry?.MusicBeeValue ?? occ.MusicBeeEntry?.SourceValue;
+                    if (!string.IsNullOrWhiteSpace(url)
+                        && pendingAudioSyncByPcPath.TryGetValue(url!, out AudioSyncItem? pendingItem)
+                        && ChangesPhoneTrackPath(pendingItem))
+                    {
+                        blocked.Add(url!);
+                    }
+                }
+            }
+
+            return blocked.ToList();
+        }
+
+        private static bool ChangesPhoneTrackPath(AudioSyncItem item) =>
+            item.Action == AudioSyncActionKind.Added
+            || item.Action == AudioSyncActionKind.Moved
+            || (item.Action == AudioSyncActionKind.Updated
+                && !string.IsNullOrWhiteSpace(item.PreviousPhonePath)
+                && !string.Equals(
+                    item.PreviousPhonePath,
+                    item.TargetPhonePath,
+                    StringComparison.OrdinalIgnoreCase));
+
+        private IReadOnlyDictionary<string, string> OverlayPendingAudioSyncPaths(
+            IReadOnlyDictionary<string, string> resolvedMediaPaths,
+            HashSet<string> observedMediaPaths)
+        {
+            if (audioSyncTransport == null || pendingAudioSyncByPcPath.Count == 0)
+            {
+                return resolvedMediaPaths;
+            }
+
+            var merged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, string> pair in resolvedMediaPaths)
+            {
+                merged[pair.Key] = pair.Value;
+            }
+
+            foreach (KeyValuePair<string, AudioSyncItem> pending in pendingAudioSyncByPcPath)
+            {
+                string normalizedPhonePath = TrackPathNormalizer.NormalizePhonePath(
+                    pending.Value.TargetPhonePath,
+                    settings.AndroidStorageRoot);
+                merged[pending.Key] = normalizedPhonePath;
+                observedMediaPaths.Add(normalizedPhonePath);
+            }
+
+            return merged;
+        }
+
+        private AudioSyncPlan BuildAudioSyncPlan(
+            IReadOnlyList<MusicLibraryTrack> rawLibrary,
+            IReadOnlyList<PhoneMediaTrack> phoneTracks)
+        {
+            List<MusicLibraryTrack> supported = rawLibrary
+                .Where(track => MusicNamingTemplate.IsSupportedAudioPath(track.Url))
+                .ToList();
+            var sourceTracks = new AudioSourceTrack[supported.Count];
+            bool checkDiskStats = audioSyncTransport != null;
+            if (supported.Count > 0)
+            {
+                Parallel.For(
+                    0,
+                    supported.Count,
+                    index =>
+                    {
+                        MusicLibraryTrack track = supported[index];
+                        long size;
+                        long ticks;
+                        if (track.FileSizeBytes.HasValue && track.LastWriteUtcTicks.HasValue)
+                        {
+                            size = track.FileSizeBytes.Value;
+                            ticks = track.LastWriteUtcTicks.Value;
+                        }
+                        else if (LongPathFileHelper.TryStatFile(track.Url, out long diskSize, out long diskTicks))
+                        {
+                            size = diskSize;
+                            ticks = diskTicks;
+                        }
+                        else
+                        {
+                            size = checkDiskStats ? -1L : 0L;
+                            ticks = 0L;
+                        }
+
+                        sourceTracks[index] = new AudioSourceTrack(
+                            track.Url,
+                            track.Artist,
+                            track.AlbumArtist,
+                            track.Album,
+                            track.Title,
+                            track.DiscNumber,
+                            track.TrackNumber,
+                            track.RawTrackNumber,
+                            size,
+                            ticks);
+                    });
+            }
+
+            var phoneRecords = new List<PhoneAudioRecord>(phoneTracks.Count);
+            foreach (PhoneMediaTrack phoneTrack in phoneTracks)
+            {
+                phoneRecords.Add(new PhoneAudioRecord(
+                    phoneTrack.Path,
+                    phoneTrack.SizeBytes,
+                    phoneTrack.ModifiedEpochSeconds,
+                    phoneTrack.Artist,
+                    phoneTrack.Album,
+                    phoneTrack.Title));
+            }
+
+            IReadOnlyList<AudioSyncManifestEntry> manifest = audioManifestStore.LoadAll();
+            var options = new AudioSyncPlanOptions(
+                namingTemplate: settings.AudioNamingTemplate,
+                phoneMediaFolder: settings.PhoneMediaFolder,
+                maxArtworkPixels: settings.EffectiveMaxEmbeddedArtworkPixels,
+                deleteUnlistedPhoneFiles: settings.EffectiveDeleteUnlistedPhoneAudio);
+            return AudioSyncPlanner.Plan(sourceTracks, phoneRecords, manifest, options);
+        }
+
+        private sealed class DispatchedExternalArtworkProvider : IExternalTrackArtworkProvider
+        {
+            private readonly IExternalTrackArtworkProvider inner;
+            private readonly Func<Func<byte[]?>, byte[]?> invokeOnUiThread;
+
+            public DispatchedExternalArtworkProvider(
+                IExternalTrackArtworkProvider inner,
+                Func<Func<byte[]?>, byte[]?> invokeOnUiThread)
+            {
+                this.inner = inner;
+                this.invokeOnUiThread = invokeOnUiThread;
+            }
+
+            public byte[]? TryReadExternalArtwork(string pcTrackPath) =>
+                invokeOnUiThread(() => inner.TryReadExternalArtwork(pcTrackPath));
+        }
 
         public DesktopSettings Settings => settings;
 
@@ -442,6 +846,196 @@ namespace MusicBeePlugin
 
         public IReadOnlyList<SynchronizationHistoryListItem> ReadHistory(int limit = 100) =>
             history.List(limit);
+
+        public LiveRecipeDocument? ReadPhoneLiveRecipes(CancellationToken cancellationToken = default)
+        {
+            if (sidecarTransport == null)
+            {
+                throw new InvalidOperationException("ADB sidecar transport is unavailable in this mode.");
+            }
+
+            byte[]? bytes = sidecarTransport.ReadSidecar(LiveRecipeDocument.SidecarFileName, cancellationToken);
+            if (bytes == null || bytes.Length == 0)
+            {
+                return null;
+            }
+
+            return LiveRecipeJsonCodec.Decode(bytes);
+        }
+
+        public string BackupPhoneLiveRecipes(CancellationToken cancellationToken = default)
+        {
+            if (sidecarTransport == null)
+            {
+                throw new InvalidOperationException("ADB sidecar transport is unavailable in this mode.");
+            }
+
+            if (liveRecipeBackup == null)
+            {
+                throw new InvalidOperationException("Configure a local playlist backup folder in Settings first.");
+            }
+
+            byte[]? bytes = sidecarTransport.ReadSidecar(LiveRecipeDocument.SidecarFileName, cancellationToken);
+            if (bytes == null || bytes.Length == 0)
+            {
+                throw new InvalidOperationException(
+                    "No " + LiveRecipeDocument.SidecarFileName + " file was found in the phone playlist folder yet. "
+                    + "Open shmemplay with a playlist folder configured to export your live recipes.");
+            }
+
+            // Validate before writing backup
+            _ = LiveRecipeJsonCodec.Decode(bytes);
+            return liveRecipeBackup.Create(bytes);
+        }
+
+        public IReadOnlyList<LiveRecipeBackupEntry> ListLiveRecipeBackups() =>
+            liveRecipeBackup?.ListBackups() ?? Array.Empty<LiveRecipeBackupEntry>();
+
+        public IReadOnlyList<AutoPlaylistTranslationResult> InspectMusicBeeAutoPlaylists()
+        {
+            IReadOnlyList<MusicPlaylist> playlists = InvokeOnMusicBeeThread(() => libraryReader.ReadPlaylists());
+            long nowEpochMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var results = new List<AutoPlaylistTranslationResult>();
+            foreach (MusicPlaylist playlist in playlists)
+            {
+                if (!directMusicBeeWriter.IsAutoPlaylist(playlist.Url))
+                {
+                    continue;
+                }
+
+                results.Add(MusicBeeAutoPlaylistTranslator.TranslateFile(playlist.Name, playlist.Url, nowEpochMs));
+            }
+
+            return results
+                .OrderByDescending(item => item.IsTranslatable)
+                .ThenBy(item => item.PlaylistName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        public string PushTranslatedAutoPlaylists(
+            IReadOnlyList<LiveRecipe> selectedRecipes,
+            CancellationToken cancellationToken = default)
+        {
+            if (selectedRecipes == null || selectedRecipes.Count == 0)
+            {
+                throw new ArgumentException("Select at least one translatable Auto-Playlist.", nameof(selectedRecipes));
+            }
+
+            if (sidecarTransport == null)
+            {
+                throw new InvalidOperationException("ADB sidecar transport is unavailable in this mode.");
+            }
+
+            byte[]? existingBytes = sidecarTransport.ReadSidecar(LiveRecipeDocument.SidecarFileName, cancellationToken);
+            LiveRecipeDocument? existingDoc = null;
+            string? backupPath = null;
+            if (existingBytes != null && existingBytes.Length > 0)
+            {
+                existingDoc = LiveRecipeJsonCodec.Decode(existingBytes);
+                if (liveRecipeBackup != null)
+                {
+                    backupPath = liveRecipeBackup.Create(existingBytes);
+                }
+            }
+
+            long nowEpochMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            LiveRecipeDocument merged = LiveRecipeDocument.MergePushedRecipes(existingDoc, selectedRecipes, nowEpochMs);
+            byte[] encoded = LiveRecipeJsonCodec.Encode(merged);
+            WriteAndVerifySidecar(LiveRecipeDocument.SidecarFileName, encoded, cancellationToken);
+
+            string msg = "Pushed " + selectedRecipes.Count + " live recipe"
+                + (selectedRecipes.Count == 1 ? string.Empty : "s")
+                + " to " + LiveRecipeDocument.SidecarFileName
+                + " (" + merged.Recipes.Count + " total on phone).";
+            if (!string.IsNullOrWhiteSpace(backupPath))
+            {
+                msg += Environment.NewLine + "Previous phone recipes backed up to: " + backupPath;
+            }
+
+            return msg;
+        }
+
+        public string RestoreLiveRecipeBackup(string backupFilePath, CancellationToken cancellationToken = default)
+        {
+            if (string.IsNullOrWhiteSpace(backupFilePath) || !File.Exists(backupFilePath))
+            {
+                throw new FileNotFoundException("Selected live recipe backup file was not found.", backupFilePath);
+            }
+
+            if (sidecarTransport == null)
+            {
+                throw new InvalidOperationException("ADB sidecar transport is unavailable in this mode.");
+            }
+
+            byte[] backupBytes = File.ReadAllBytes(backupFilePath);
+            LiveRecipeDocument validated = LiveRecipeJsonCodec.Decode(backupBytes);
+
+            string? preRestoreBackup = null;
+            byte[]? currentPhoneBytes = sidecarTransport.ReadSidecar(LiveRecipeDocument.SidecarFileName, cancellationToken);
+            if (currentPhoneBytes != null && currentPhoneBytes.Length > 0 && liveRecipeBackup != null)
+            {
+                preRestoreBackup = liveRecipeBackup.Create(currentPhoneBytes);
+            }
+
+            // Mark restored payload authoritative so shmemplay replaces local recipes cleanly
+            // instead of keeping broken local edits over the restored backup.
+            var authoritativeDoc = new LiveRecipeDocument(
+                validated.Recipes,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                authoritative: true);
+            byte[] authoritativeBytes = LiveRecipeJsonCodec.Encode(authoritativeDoc);
+            WriteAndVerifySidecar(LiveRecipeDocument.SidecarFileName, authoritativeBytes, cancellationToken);
+            string msg = "Restored " + validated.Recipes.Count + " live recipe"
+                + (validated.Recipes.Count == 1 ? string.Empty : "s") + " to phone.";
+            if (!string.IsNullOrWhiteSpace(preRestoreBackup))
+            {
+                msg += Environment.NewLine + "Pre-restore phone recipes backed up to: " + preRestoreBackup;
+            }
+
+            return msg;
+        }
+
+        private void WriteAndVerifySidecar(
+            string fileName,
+            byte[] expectedBytes,
+            CancellationToken cancellationToken)
+        {
+            if (sidecarTransport == null)
+            {
+                throw new InvalidOperationException("ADB sidecar transport is unavailable.");
+            }
+
+            sidecarTransport.WriteSidecar(fileName, expectedBytes, cancellationToken);
+            byte[]? readback = sidecarTransport.ReadSidecar(fileName, cancellationToken);
+            if (readback == null || !readback.SequenceEqual(expectedBytes))
+            {
+                throw new IOException(
+                    "Phone readback verification failed after writing '" + fileName + "'.");
+            }
+        }
+
+        private void TrySilentLiveRecipeBackup(string logPath, CancellationToken cancellationToken)
+        {
+            if (sidecarTransport == null || liveRecipeBackup == null)
+            {
+                return;
+            }
+
+            try
+            {
+                byte[]? bytes = sidecarTransport.ReadSidecar(LiveRecipeDocument.SidecarFileName, cancellationToken);
+                if (bytes != null && bytes.Length > 0)
+                {
+                    _ = LiveRecipeJsonCodec.Decode(bytes);
+                    string savedPath = liveRecipeBackup.Create(bytes);
+                    AppendSyncLog(logPath, "Backup", "Phone live recipes: " + savedPath);
+                }
+            }
+            catch (Exception)
+            {
+                // Non-fatal: live recipe sidecar is optional and must never block M3U playlist sync.
+            }
+        }
 
         public IReadOnlyDictionary<string, string> GetManualMatches() => manualMatches;
 
@@ -671,8 +1265,10 @@ namespace MusicBeePlugin
                                 .Select(item => item.Url),
                             StringComparer.OrdinalIgnoreCase));
                     ReportProgress(progress, 10, "MusicBee playlists read");
-                    library = ToResolutionLibrary(
-                        InvokeOnMusicBeeThread(() => libraryReader.ReadLibrary()));
+                    IReadOnlyList<MusicLibraryTrack> rawLibrary =
+                        InvokeOnMusicBeeThread(() => libraryReader.ReadLibrary());
+                    cachedRawLibraryTracks = rawLibrary;
+                    library = ToResolutionLibrary(rawLibrary);
                     ReportProgress(progress, 25, "MusicBee library read");
                     library = AddMissingPlaylistTracks(
                         library,
@@ -754,7 +1350,16 @@ namespace MusicBeePlugin
                 captureCts?.Dispose();
             }
 
-            IReadOnlyDictionary<string, string> mediaPaths =
+            if (reloadPhoneSnapshot || reloadMusicBeeLibrary || currentAudioSyncPlan == null)
+            {
+                currentAudioSyncPlan = BuildAudioSyncPlan(
+                    cachedRawLibraryTracks,
+                    phoneReadSnapshot.ReadMediaTracks());
+                SetPendingAudioSyncSelection(
+                    currentAudioSyncPlan.Items.Where(item => item.DefaultIncluded));
+            }
+
+            IReadOnlyDictionary<string, string> resolvedMediaPaths =
                 PhoneTrackResolutionService.ResolvePhoneMediaPaths(
                     phoneReadSnapshot,
                     resolverIndex,
@@ -766,6 +1371,8 @@ namespace MusicBeePlugin
                     out HashSet<string> observedMediaPaths,
                     out IReadOnlyDictionary<string, PhoneMediaTrack> observedMediaTracks,
                     androidStorageRoot: settings.AndroidStorageRoot);
+            IReadOnlyDictionary<string, string> mediaPaths =
+                OverlayPendingAudioSyncPaths(resolvedMediaPaths, observedMediaPaths);
             cancellationToken.ThrowIfCancellationRequested();
             ReportProgress(progress, 45, "Phone media paths resolved");
             IReadOnlyList<PhonePlaylistContent> phoneSnapshot =
@@ -989,6 +1596,13 @@ namespace MusicBeePlugin
             if (phoneBackup != null)
             {
                 AppendSyncLog(logPath, "Backup", "Original phone playlists: " + phoneBackup);
+            }
+
+            // Optionally back up shmemplay-recipes.json into its own dedicated sibling folder
+            // (Backups\Live Recipe Backups) without altering the MusicBee or Mobile M3U backups.
+            if (anyPhoneChange)
+            {
+                TrySilentLiveRecipeBackup(logPath, cancellationToken);
             }
 
             bool syncedAnyPhoneChange = false;

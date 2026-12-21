@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Text;
 using System.Threading;
 using Microsoft.Data.Sqlite;
 using MusicBeePlugin;
 using Shmembee.Application.Synchronization;
+using Shmembee.Core.AudioSync;
 using Shmembee.Core.Playlists;
 using Shmembee.Core.Reconciliation;
 using Shmembee.Infrastructure.Persistence;
@@ -255,6 +258,104 @@ namespace Shmembee.Net48.Tests
                 Assert.Equal("/storage/emulated/0/gmmp/playlists", transport.RemotePlaylistDirectory);
                 Assert.Equal("/storage/emulated/0/Music", transport.RemoteMediaDirectory);
             }
+        }
+
+        [Fact]
+        public void MusicTabArtworkResizerAndBinaryStdinWorkOnNet48X86()
+        {
+            Directory.CreateDirectory(root);
+
+            // 1. Verify GdiArtworkImageResizer scales 1200x900 PNG -> 600x450 JPEG cleanly on 32-bit net48.
+            byte[] sourcePng;
+            using (var bmp = new Bitmap(1200, 900))
+            using (var ms = new MemoryStream())
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.Clear(Color.DarkSlateBlue);
+                }
+
+                bmp.Save(ms, ImageFormat.Png);
+                sourcePng = ms.ToArray();
+            }
+
+            var resizer = new GdiArtworkImageResizer();
+            byte[]? resizedJpeg = resizer.ResizeToJpeg(sourcePng, 600);
+            Assert.NotNull(resizedJpeg);
+            Assert.True(Mp3ArtworkPatcher.TryGetImageDimensions(resizedJpeg!, out int outW, out int outH));
+            Assert.Equal(600, outW);
+            Assert.Equal(450, outH);
+
+            // 2. Verify AdbProcessRunner.RunWithStandardInput streams raw binary bytes with NO UTF-8 BOM.
+            var runner = new AdbProcessRunner();
+            byte[] binaryInput = { 0x00, 0x01, 0x02, 0x0A, 0x0D, 0xFF, 0x80, 0x41, 0x42, 0x43 };
+            string probeOut = Path.Combine(root, "stdin-probe.bin");
+            AdbProcessResult stdinRes = runner.RunWithStandardInput(
+                "powershell.exe",
+                new[]
+                {
+                    "-NoProfile",
+                    "-Command",
+                    "$in = [Console]::OpenStandardInput(); $ms = New-Object System.IO.MemoryStream; $in.CopyTo($ms); [System.IO.File]::WriteAllBytes('"
+                        + probeOut.Replace("'", "''") + "', $ms.ToArray())"
+                },
+                TimeSpan.FromSeconds(15),
+                stream => stream.Write(binaryInput, 0, binaryInput.Length),
+                CancellationToken.None);
+            Assert.Equal(0, stdinRes.ExitCode);
+            Assert.Equal(binaryInput, File.ReadAllBytes(probeOut));
+
+            // 3. Verify 2-tab ShmembeeForm Music Library tab renders & updates unified footer buttons on STA net48.
+            Exception? threadError = null;
+            var thread = new Thread(() =>
+            {
+                try
+                {
+                    var controller = new PlaylistSyncController(default, root);
+                    var samplePlan = new AudioSyncPlan(
+                        new[]
+                        {
+                            new AudioSyncItem(
+                                "add:1",
+                                AudioSyncActionKind.Added,
+                                @"D:\Music\A\B\01 - A - Song.mp3",
+                                "Music/A/B/01 - A - Song.mp3",
+                                previousPhonePath: null,
+                                artist: "A",
+                                album: "B",
+                                title: "Song",
+                                estimatedBytes: 5_000_000,
+                                reason: "New track in MusicBee",
+                                defaultIncluded: true)
+                        },
+                        Array.Empty<AudioSyncManifestEntry>(),
+                        unchangedCount: 100,
+                        caseOnlyMatchedCount: 0,
+                        totalLibraryTracks: 101,
+                        totalPhoneAudioFiles: 100,
+                        isInitialBaselineAdoption: false);
+
+                    using (var form = new ShmembeeForm(controller, MusicBeeTheme.CreateDefault(), root))
+                    {
+                        form.CreateControl();
+                        form.SwitchToMusicTabForTesting();
+                        form.LoadAudioPlanForTesting(samplePlan);
+                        Assert.Equal(1, form.MusicGridRowCountForTesting);
+                        Assert.Equal(1, form.CheckedMusicItemCountForTesting);
+                        Assert.True(form.SyncMusicButtonEnabledForTesting);
+                        Assert.True(form.SyncAllButtonEnabledForTesting);
+                        form.SwitchToPlaylistsTabForTesting();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    threadError = ex;
+                }
+            });
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            thread.Join();
+            Assert.Null(threadError);
         }
 
         public void Dispose()

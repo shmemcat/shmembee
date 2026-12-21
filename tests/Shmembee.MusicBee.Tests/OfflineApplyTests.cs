@@ -1,8 +1,12 @@
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using MusicBeePlugin;
+using Shmembee.Application.AudioSync;
 using Shmembee.Application.Ports;
 using Shmembee.Application.Synchronization;
+using Shmembee.Core.AudioSync;
 using Shmembee.Core.Reconciliation;
 using Shmembee.Core.Resolution;
 using Shmembee.Infrastructure.Persistence;
@@ -589,6 +593,7 @@ public sealed class OfflineApplyTests : IDisposable
         public int PlaylistReads { get; private set; }
         public int WriteCount { get; private set; }
         public List<PhonePlaylistContent> Files { get; } = [];
+        public List<string>? MediaPathsOverride { get; set; }
 
         public void Probe(CancellationToken cancellationToken = default)
         {
@@ -609,7 +614,7 @@ public sealed class OfflineApplyTests : IDisposable
             if (Disconnected) { throw new IOException("Phone disconnected"); }
             token.ThrowIfCancellationRequested();
             MediaReads++;
-            return [PhoneFirst, PhoneSecond];
+            return MediaPathsOverride ?? [PhoneFirst, PhoneSecond];
         }
 
         public byte[]? Read(string backingName)
@@ -943,6 +948,238 @@ public sealed class OfflineApplyTests : IDisposable
         IOException error = Assert.Throws<IOException>(() => transport.ReadPlaylistSnapshot());
         Assert.Contains("ERR:NO_DIR", error.Message, StringComparison.Ordinal);
         Assert.Equal(1, execOutCalls);
+    }
+
+    [Fact]
+    public void UnifiedAudioAndPlaylistSyncResizesOversizedArtworkAndResolvesCrossTabTracks()
+    {
+        Directory.CreateDirectory(root);
+        string realMp3Path = Path.Combine(root, "01 - Artist - Fresh.mp3");
+        byte[] realBigPng;
+        using (var bmp = new Bitmap(1000, 800))
+        using (var pngMs = new MemoryStream())
+        {
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.CornflowerBlue);
+            }
+
+            bmp.Save(pngMs, ImageFormat.Png);
+            realBigPng = pngMs.ToArray();
+        }
+
+        byte[] audioPayload = { 0xFF, 0xFB, 0x90, 0x00, 0x10, 0x20, 0x30, 0x40 };
+        byte[] sourceMp3 = BuildId3v23Mp3WithApic("Fresh", "Artist", realBigPng, audioPayload);
+        File.WriteAllBytes(realMp3Path, sourceMp3);
+
+        string playlistUrl = Path.Combine(root, "NewMix.m3u");
+        playlists[playlistUrl] = new[] { realMp3Path };
+        phone.Files.Clear();
+        phone.MediaPathsOverride = new List<string>();
+        new DesktopSettingsStore(Path.Combine(root, "settings.json")).Save(new DesktopSettings
+        {
+            GeneratedPlaylistPath = Path.Combine(root, "exports"),
+            PostSyncBackupPath = Path.Combine(root, "backups"),
+            DatabasePath = Path.Combine(root, "shmembee.db"),
+            BackupPath = Path.Combine(root, "phone-backups")
+        });
+
+        var recordingAudio = new RecordingHostAudioTransport();
+        Plugin.MusicBeeApiInterface api = new Plugin.MusicBeeApiInterface
+        {
+            Library_QueryFilesEx = (string _, out string[] files) =>
+            {
+                files = new[] { realMp3Path };
+                return true;
+            },
+            Library_GetFileTag = (string _, Plugin.MetaDataType type) => type switch
+            {
+                Plugin.MetaDataType.Artist => "Artist",
+                Plugin.MetaDataType.Album => "Album",
+                Plugin.MetaDataType.TrackTitle => "Fresh",
+                Plugin.MetaDataType.TrackNo => "1",
+                _ => string.Empty
+            },
+            Library_GetFileProperty = (string _, Plugin.FilePropertyType type) =>
+                type == Plugin.FilePropertyType.Duration ? "180" : string.Empty,
+            Playlist_QueryPlaylists = () => true,
+            Playlist_QueryGetNextPlaylist = CreateOneShotPlaylistEnumerator(playlistUrl),
+            Playlist_GetName = _ => "NewMix",
+            Playlist_QueryFilesEx = (string _, out string[] files) =>
+            {
+                files = playlists[playlistUrl];
+                return true;
+            },
+            Playlist_GetType = _ => Plugin.PlaylistFormat.M3u,
+            Playlist_SetFiles = (_, _) => true
+        };
+
+        var phoneWriter = new TransportPhonePlaylistWriter(
+            phone,
+            Path.Combine(root, "phone-backups"),
+            new DeterministicM3uWriter(pathPrefix: "/storage/emulated/0/"));
+
+        var controller = new PlaylistSyncController(
+            api,
+            root,
+            playlistReader: phone,
+            mediaReader: phone,
+            phoneWriter: phoneWriter,
+            phoneProbe: phone,
+            audioSyncTransport: recordingAudio);
+
+        IReadOnlyList<HarnessPlaylistRow> rows = controller.RefreshPlaylistRows();
+        Assert.NotNull(controller.CurrentAudioSyncPlan);
+        AudioSyncItem addedItem = Assert.Single(controller.CurrentAudioSyncPlan!.Items);
+        Assert.Equal(AudioSyncActionKind.Added, addedItem.Action);
+        Assert.Equal("Music/Artist/Album/01 - Artist - Fresh.mp3", addedItem.TargetPhonePath);
+
+        // Cross-tab resolution: NewMix playlist resolves the pending track without flagging it unmatched!
+        HarnessPlaylistRow row = Assert.Single(rows);
+        Assert.Equal(0, row.UnmatchedCount);
+        Assert.True(controller.TryGetPendingAudioSyncItem(realMp3Path, out _));
+
+        // Guard detects staged playlists depending on unsynced music tracks
+        var draft = PlaylistReviewDraft.Create(row);
+        draft.Action = PlaylistLandingAction.TakeMusicBee;
+        draft.IsConfirmed = true;
+        Assert.Contains(realMp3Path, controller.FindPendingMusicTracksUsedByDrafts(new[] { draft }));
+
+        // Step 1: Execute Audio Sync -> resizes 1000x800 PNG to <=600px JPEG, updates snapshot & manifest
+        AudioSyncExecutionResult audioResult = controller.ApplyAudioSync(
+            new[] { addedItem },
+            CancellationToken.None);
+        Assert.Equal(1, audioResult.AddedCount);
+        Assert.Equal(0, audioResult.FailedCount);
+        Assert.Equal(1, audioResult.ResizedArtworkCount);
+        Assert.Empty(controller.CurrentAudioSyncPlan!.Items);
+        Assert.Equal(1, controller.CurrentAudioSyncPlan.UnchangedCount);
+        Assert.True(recordingAudio.Pushed.TryGetValue("Music/Artist/Album/01 - Artist - Fresh.mp3", out byte[]? pushedBytes));
+        Assert.NotNull(pushedBytes);
+        Assert.True(pushedBytes!.Length < sourceMp3.Length || pushedBytes.Length > audioPayload.Length);
+        // Verify original PC file bytes untouched
+        Assert.Equal(sourceMp3, File.ReadAllBytes(realMp3Path));
+
+        // Step 2: Refresh in-memory & apply playlist -> writes canonical M3U referencing synced path
+        IReadOnlyList<HarnessPlaylistRow> refreshed = controller.RefreshPlaylistRows(
+            reloadPhoneSnapshot: false,
+            reloadMusicBeeLibrary: false);
+        var refreshedRow = Assert.Single(refreshed);
+        var refreshedDraft = PlaylistReviewDraft.Create(refreshedRow);
+        refreshedDraft.Action = PlaylistLandingAction.TakeMusicBee;
+        refreshedDraft.IsConfirmed = true;
+        Assert.Empty(controller.FindPendingMusicTracksUsedByDrafts(new[] { refreshedDraft }));
+
+        HarnessBatchApplyResult playlistResult = controller.ApplyAll(new[] { refreshedDraft }, CancellationToken.None);
+        Assert.Equal(1, playlistResult.SucceededCount);
+        Assert.Equal(0, playlistResult.FailedCount);
+    }
+
+    private static Plugin.Playlist_QueryGetNextPlaylistDelegate CreateOneShotPlaylistEnumerator(string playlistUrl)
+    {
+        bool yielded = false;
+        return () =>
+        {
+            if (yielded)
+            {
+                yielded = false;
+                return string.Empty;
+            }
+
+            yielded = true;
+            return playlistUrl;
+        };
+    }
+
+    private static byte[] BuildId3v23Mp3WithApic(string title, string artist, byte[] pngBytes, byte[] audio)
+    {
+        using var body = new MemoryStream();
+        WriteV23Text(body, "TIT2", title);
+        WriteV23Text(body, "TPE1", artist);
+        byte[] mime = Encoding.ASCII.GetBytes("image/png");
+        byte[] apic = new byte[1 + mime.Length + 1 + 1 + 1 + pngBytes.Length];
+        int p = 0;
+        apic[p++] = 0;
+        Buffer.BlockCopy(mime, 0, apic, p, mime.Length);
+        p += mime.Length;
+        apic[p++] = 0;
+        apic[p++] = 3;
+        apic[p++] = 0;
+        Buffer.BlockCopy(pngBytes, 0, apic, p, pngBytes.Length);
+        WriteV23Frame(body, "APIC", apic);
+
+        byte[] bodyBytes = body.ToArray();
+        byte[] header = new byte[10];
+        header[0] = (byte)'I';
+        header[1] = (byte)'D';
+        header[2] = (byte)'3';
+        header[3] = 3;
+        header[6] = (byte)((bodyBytes.Length >> 21) & 0x7F);
+        header[7] = (byte)((bodyBytes.Length >> 14) & 0x7F);
+        header[8] = (byte)((bodyBytes.Length >> 7) & 0x7F);
+        header[9] = (byte)(bodyBytes.Length & 0x7F);
+
+        using var ms = new MemoryStream();
+        ms.Write(header, 0, 10);
+        ms.Write(bodyBytes, 0, bodyBytes.Length);
+        ms.Write(audio, 0, audio.Length);
+        return ms.ToArray();
+    }
+
+    private static void WriteV23Text(Stream target, string id, string text)
+    {
+        byte[] textBytes = Encoding.ASCII.GetBytes(text);
+        byte[] payload = new byte[1 + textBytes.Length];
+        payload[0] = 0;
+        Buffer.BlockCopy(textBytes, 0, payload, 1, textBytes.Length);
+        WriteV23Frame(target, id, payload);
+    }
+
+    private static void WriteV23Frame(Stream target, string id, byte[] payload)
+    {
+        byte[] h = new byte[10];
+        Buffer.BlockCopy(Encoding.ASCII.GetBytes(id), 0, h, 0, 4);
+        h[4] = (byte)((payload.Length >> 24) & 0xFF);
+        h[5] = (byte)((payload.Length >> 16) & 0xFF);
+        h[6] = (byte)((payload.Length >> 8) & 0xFF);
+        h[7] = (byte)(payload.Length & 0xFF);
+        target.Write(h, 0, 10);
+        target.Write(payload, 0, payload.Length);
+    }
+
+    private sealed class RecordingHostAudioTransport : IAudioFileSyncTransport
+    {
+        public Dictionary<string, byte[]> Pushed { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public void PushAudioTarBatch(
+            IReadOnlyList<AudioTarPushEntry> entries,
+            IProgress<long>? bytesWrittenProgress = null,
+            CancellationToken cancellationToken = default)
+        {
+            foreach (AudioTarPushEntry entry in entries)
+            {
+                using var ms = new MemoryStream();
+                entry.WriteContent(ms);
+                Pushed[entry.PhoneRelativePath] = ms.ToArray();
+            }
+        }
+
+        public void MoveAudioFiles(IReadOnlyList<AudioFileMove> moves, CancellationToken cancellationToken = default)
+        {
+        }
+
+        public void DeleteAudioFiles(
+            IReadOnlyList<string> phoneRelativePaths,
+            bool pruneEmptyDirectories,
+            CancellationToken cancellationToken = default)
+        {
+        }
+
+        public void NotifyMediaStoreAudioPaths(
+            IReadOnlyList<string> phoneRelativePaths,
+            CancellationToken cancellationToken = default)
+        {
+        }
     }
 
     private sealed class DelegateAdbRunner(

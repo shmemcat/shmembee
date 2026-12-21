@@ -6,7 +6,7 @@ using Shmembee.Application.Ports;
 
 namespace MusicBeePlugin
 {
-    internal sealed class MusicBeeLibraryReader : IMusicLibraryReader
+    internal sealed class MusicBeeLibraryReader : IMusicLibraryReader, IExternalTrackArtworkProvider
     {
         private static readonly Plugin.MetaDataType[] LibraryTagFields =
         {
@@ -125,7 +125,37 @@ namespace MusicBeePlugin
                 albumArtist,
                 album,
                 ParseNumber(discNo),
-                ParseNumber(trackNo));
+                ParseNumber(trackNo),
+                rawTrackNumber: trackNo);
+        }
+
+        public byte[]? TryReadExternalArtwork(string pcTrackPath)
+        {
+            if (string.IsNullOrWhiteSpace(pcTrackPath) || api.Library_GetArtworkEx == null)
+            {
+                return null;
+            }
+
+            try
+            {
+                if (api.Library_GetArtworkEx(
+                    pcTrackPath,
+                    index: 0,
+                    retrievePictureData: true,
+                    out _,
+                    out _,
+                    out byte[]? imageData)
+                    && imageData != null
+                    && imageData.Length > 0)
+                {
+                    return imageData;
+                }
+            }
+            catch
+            {
+            }
+
+            return null;
         }
 
         private string? GetTag(string file, Plugin.MetaDataType type) =>

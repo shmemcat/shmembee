@@ -20,6 +20,7 @@
     <Compile Include="../../src/Shmembee.MusicBee/MusicBeeInterface.cs" Link="Host/MusicBeeInterface.cs" />
     <Compile Include="../../src/Shmembee.MusicBee/MusicBeeLibraryReader.cs" Link="Host/MusicBeeLibraryReader.cs" />
     <Compile Include="../../src/Shmembee.MusicBee/MusicBeePlaylistWriter.cs" Link="Host/MusicBeePlaylistWriter.cs" />
+    <Compile Include="../../src/Shmembee.MusicBee/GdiArtworkImageResizer.cs" Link="Host/GdiArtworkImageResizer.cs" />
     <Compile Include="../../src/Shmembee.Windows/AdbPhoneTransport.cs" Link="Host/AdbPhoneTransport.cs" />
   </ItemGroup>
 </Project>

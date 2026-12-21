@@ -21,7 +21,10 @@ namespace Shmembee.Application.Ports
             string? albumArtist = null,
             string? album = null,
             int? discNumber = null,
-            int? trackNumber = null)
+            int? trackNumber = null,
+            string? rawTrackNumber = null,
+            long? fileSizeBytes = null,
+            long? lastWriteUtcTicks = null)
         {
             Url = url;
             Artist = artist;
@@ -31,6 +34,9 @@ namespace Shmembee.Application.Ports
             Album = album;
             DiscNumber = discNumber;
             TrackNumber = trackNumber;
+            RawTrackNumber = rawTrackNumber;
+            FileSizeBytes = fileSizeBytes;
+            LastWriteUtcTicks = lastWriteUtcTicks;
         }
 
         public string Url { get; }
@@ -48,6 +54,12 @@ namespace Shmembee.Application.Ports
         public int? DiscNumber { get; }
 
         public int? TrackNumber { get; }
+
+        public string? RawTrackNumber { get; }
+
+        public long? FileSizeBytes { get; }
+
+        public long? LastWriteUtcTicks { get; }
     }
 
     public sealed class MusicPlaylist

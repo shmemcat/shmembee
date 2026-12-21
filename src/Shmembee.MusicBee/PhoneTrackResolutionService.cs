@@ -75,6 +75,10 @@ namespace MusicBeePlugin
                 phoneMediaPathReader,
                 cancellationToken,
                 progress);
+            if (mediaTracks.Count == 0)
+            {
+                return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            }
 
             var localResults = new ConcurrentBag<(
                 Dictionary<string, PhoneMediaTrack> Observed,

@@ -7,6 +7,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Shmembee.Core.AudioSync;
 using Shmembee.Core.Reconciliation;
 using Shmembee.Infrastructure.Persistence;
 
@@ -1268,6 +1269,18 @@ namespace MusicBeePlugin
                 changeLabel = "Matched";
                 changeColor = theme.SuccessColor;
                 tooltip = "Present in both playlists.";
+            }
+
+            if (!string.IsNullOrWhiteSpace(mbUrl)
+                && controller.TryGetPendingAudioSyncItem(mbUrl, out AudioSyncItem? pendingAudio)
+                && pendingAudio != null)
+            {
+                string queuedBadge = pendingAudio.Action == AudioSyncActionKind.Moved
+                    ? "Path updated by Music Sync"
+                    : "Queued in Music Sync";
+                secondary = string.IsNullOrEmpty(secondary)
+                    ? queuedBadge
+                    : secondary + " · " + queuedBadge;
             }
 
             string decisionLabel = isUnmatched && occ.PhoneEntry != null
@@ -2579,57 +2592,105 @@ namespace MusicBeePlugin
         private void UpdateFooterSummary()
         {
             List<PlaylistReviewDraft> staged = GetConfirmedStagedDrafts();
-            applyAllButton.Enabled = !busy && staged.Count > 0;
-            applyAllButton.Text = staged.Count > 0
-                ? "Apply " + staged.Count + " Change" + (staged.Count == 1 ? "…" : "s…")
-                : "Apply Changes…";
-            if (applyAllButton.Enabled)
+            List<AudioSyncItem> selectedMusic = GetSelectedMusicItems();
+            int adoptableCount = currentMusicPlan?.AdoptableBaselineEntries.Count ?? 0;
+            bool hasMusicWork = selectedMusic.Count > 0 || adoptableCount > 0;
+            bool hasPlaylistWork = staged.Count > 0;
+
+            syncMusicButton.Enabled = !busy && hasMusicWork && controller.HasAudioSyncTransport;
+            syncMusicButton.Text = selectedMusic.Count > 0
+                ? "Sync Music (" + selectedMusic.Count + ")…"
+                : (adoptableCount > 0 ? "Adopt Baseline…" : "Sync Music…");
+            StyleFooterSecondaryButton(syncMusicButton);
+
+            applyAllButton.Enabled = !busy && hasPlaylistWork;
+            applyAllButton.Text = hasPlaylistWork
+                ? "Apply Playlists (" + staged.Count + ")…"
+                : "Apply Playlists…";
+            StyleFooterSecondaryButton(applyAllButton);
+
+            syncAllUnifiedButton.Enabled = !busy
+                && ((hasMusicWork && controller.HasAudioSyncTransport) || hasPlaylistWork);
+            syncAllUnifiedButton.Text = hasMusicWork && hasPlaylistWork
+                ? "Sync All (Music → Playlists)"
+                : (hasMusicWork ? "Sync Music…" : "Sync All…");
+            if (syncAllUnifiedButton.Enabled)
             {
-                theme.StylePrimaryButton(applyAllButton);
+                theme.StylePrimaryButton(syncAllUnifiedButton);
             }
             else
             {
-                theme.StyleGhostButton(applyAllButton, subtleBorder: true);
-                applyAllButton.BackColor = theme.RaisedSurface;
-                applyAllButton.ForeColor = theme.Disabled;
+                theme.StyleGhostButton(syncAllUnifiedButton, subtleBorder: true);
+                syncAllUnifiedButton.BackColor = theme.RaisedSurface;
+                syncAllUnifiedButton.ForeColor = theme.Disabled;
             }
 
+            UpdateWorkspaceTabChrome();
+
+            long transferBytes = selectedMusic
+                .Where(item => item.Action == AudioSyncActionKind.Added
+                    || item.Action == AudioSyncActionKind.Updated)
+                .Sum(item => item.EstimatedBytes);
+
+            string musicPart = selectedMusic.Count > 0
+                ? "Music: " + selectedMusic.Count + " staged (" + FormatByteSize(transferBytes) + ")"
+                : (adoptableCount > 0
+                    ? "Music: " + adoptableCount.ToString("N0", CultureInfo.CurrentCulture) + " ready to adopt (0 B)"
+                    : (currentMusicPlan != null ? "Music: Up to date" : "Music: Not scanned"));
+
+            string playlistPart;
             if (staged.Count == 0)
             {
-                footerSummaryLabel.Text = playlistRows.Count == 0
-                    ? "Ready"
-                    : playlistRows.Count + " playlists loaded · Stage changes on any playlist to sync";
-                return;
+                playlistPart = playlistRows.Count == 0
+                    ? "Playlists: Ready"
+                    : "Playlists: 0 staged (" + playlistRows.Count + " loaded)";
             }
-
-            int pushes = staged.Count(d => d.Action == PlaylistLandingAction.TakeMusicBee && !d.IsDeletion);
-            int pulls = staged.Count(d => d.Action == PlaylistLandingAction.TakePhone && !d.IsDeletion);
-            int custom = staged.Count(d => d.Action == PlaylistLandingAction.Custom);
-            int deletes = staged.Count(d => d.IsDeletion);
-
-            var parts = new List<string>();
-            if (pushes > 0)
+            else
             {
-                parts.Add(pushes + " push to phone");
+                int pushes = staged.Count(d => d.Action == PlaylistLandingAction.TakeMusicBee && !d.IsDeletion);
+                int pulls = staged.Count(d => d.Action == PlaylistLandingAction.TakePhone && !d.IsDeletion);
+                int custom = staged.Count(d => d.Action == PlaylistLandingAction.Custom);
+                int deletes = staged.Count(d => d.IsDeletion);
+                var parts = new List<string>();
+                if (pushes > 0)
+                {
+                    parts.Add(pushes + " push");
+                }
+
+                if (pulls > 0)
+                {
+                    parts.Add(pulls + " pull");
+                }
+
+                if (custom > 0)
+                {
+                    parts.Add(custom + " merge");
+                }
+
+                if (deletes > 0)
+                {
+                    parts.Add(deletes + " delete");
+                }
+
+                playlistPart = "Playlists: " + staged.Count + " staged (" + string.Join(", ", parts) + ")";
             }
 
-            if (pulls > 0)
+            footerSummaryLabel.Text = musicPart + "  ·  " + playlistPart;
+        }
+
+        private void StyleFooterSecondaryButton(Button button)
+        {
+            if (button.Enabled)
             {
-                parts.Add(pulls + " pull to MusicBee");
+                theme.StyleGhostButton(button, subtleBorder: true);
+                button.ForeColor = theme.Foreground;
             }
-
-            if (custom > 0)
+            else
             {
-                parts.Add(custom + " custom merge");
+                theme.StyleGhostButton(button, subtleBorder: true);
+                button.BackColor = theme.RaisedSurface;
+                button.ForeColor = theme.Disabled;
             }
-
-            if (deletes > 0)
-            {
-                parts.Add(deletes + " deletion" + (deletes == 1 ? string.Empty : "s"));
-            }
-
-            footerSummaryLabel.Text = staged.Count + " playlist" + (staged.Count == 1 ? string.Empty : "s")
-                + " staged: " + string.Join(" · ", parts);
         }
 
         private void ConfigureTooltips()
@@ -2813,6 +2874,7 @@ namespace MusicBeePlugin
         // Test hooks for net48 UI regression verification.
         internal void LoadRowsForTesting(IReadOnlyList<HarnessPlaylistRow> rows)
         {
+            SwitchWorkspaceTab(WorkspaceTabMode.Playlists);
             playlistRows = rows;
             UpdateDraftFreshness();
             RestoreSelectedPlaylist(rows.Count > 0 ? rows[0].RowId : null);

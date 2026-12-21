@@ -182,7 +182,7 @@ public sealed class AdbPhoneTransportTests : IDisposable
             (_, _, _) => SingleDevice(),
             (_, args, onLine, _) =>
             {
-                Assert.Contains("duration:_size:track:artist:album_artist:album:title:_data", args[3], StringComparison.Ordinal);
+                Assert.Contains("duration:_size:date_modified:track:artist:album_artist:album:title:_data", args[3], StringComparison.Ordinal);
                 onLine("Row: 0 duration=251693, _size=5769180, track=2005, artist=Earth, Wind & Fire, album_artist=<unknown>, album=Best Of, Vol. 1, title=September, Part 1, _data=/storage/emulated/0/Music/Earth, Wind & Fire/Best Of/2-05 - September.mp3");
                 onLine("Row: 1 duration=138792, _size=3200100, track=NULL, artist=Vampire Weekend, album_artist=Vampire Weekend, album=Contra, title=Holiday, _data=/storage/emulated/0/Music/Vampire Weekend/Contra/Holiday.mp3");
                 onLine("Row: 2 duration=180400, _size=4000000, track=8, artist=NULL, album_artist=NULL, album=NULL, title=NULL, _data=/storage/emulated/0/Music/Solo/08 - Solo.mp3");

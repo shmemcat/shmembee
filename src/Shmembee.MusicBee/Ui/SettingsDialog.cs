@@ -21,6 +21,9 @@ namespace MusicBeePlugin
         private readonly TextBox storageRootBox = new TextBox();
         private readonly TextBox backupPathBox = new TextBox();
         private readonly NumericUpDown timeoutBox = new NumericUpDown();
+        private readonly TextBox audioTemplateBox = new TextBox();
+        private readonly NumericUpDown maxArtworkBox = new NumericUpDown();
+        private readonly CheckBox deleteUnlistedAudioCheck = new CheckBox();
         private readonly Label testStatusLabel = new Label();
         private readonly Button testButton = new Button();
         private readonly Button saveButton = new Button();
@@ -36,7 +39,7 @@ namespace MusicBeePlugin
             FormBorderStyle = FormBorderStyle.FixedDialog;
             MaximizeBox = false;
             MinimizeBox = false;
-            Size = new Size(600, 490);
+            Size = new Size(640, 585);
             ShowInTaskbar = false;
 
             BuildUi();
@@ -93,6 +96,20 @@ namespace MusicBeePlugin
             timeoutBox.Width = 90;
             timeoutBox.Margin = new Padding(0, 5, 0, 5);
             AddField(fields, 7, "ADB timeout (seconds)", timeoutBox);
+
+            AddField(fields, 8, "Music naming template", audioTemplateBox);
+
+            maxArtworkBox.Minimum = 0;
+            maxArtworkBox.Maximum = 4096;
+            maxArtworkBox.Increment = 50;
+            maxArtworkBox.Width = 90;
+            maxArtworkBox.Margin = new Padding(0, 5, 0, 5);
+            AddField(fields, 9, "Resize artwork to (px, 0=off)", maxArtworkBox);
+
+            deleteUnlistedAudioCheck.Text = "Default-check unlisted phone audio for removal during Music Sync";
+            deleteUnlistedAudioCheck.AutoSize = true;
+            deleteUnlistedAudioCheck.Margin = new Padding(0, 6, 0, 6);
+            AddField(fields, 10, "Unlisted phone files", deleteUnlistedAudioCheck);
 
             root.Controls.Add(fields, 0, 0);
 
@@ -234,6 +251,9 @@ namespace MusicBeePlugin
             storageRootBox.Text = settings.AndroidStorageRoot;
             backupPathBox.Text = settings.PostSyncBackupPath;
             timeoutBox.Value = Math.Max(10, Math.Min(1800, settings.TimeoutSeconds));
+            audioTemplateBox.Text = settings.AudioNamingTemplate;
+            maxArtworkBox.Value = Math.Max(0, Math.Min(4096, settings.EffectiveMaxEmbeddedArtworkPixels));
+            deleteUnlistedAudioCheck.Checked = settings.EffectiveDeleteUnlistedPhoneAudio;
         }
 
         private void ApplyToSettings(DesktopSettings current)
@@ -246,6 +266,9 @@ namespace MusicBeePlugin
             current.AndroidStorageRoot = storageRootBox.Text.Trim();
             current.PostSyncBackupPath = backupPathBox.Text.Trim();
             current.TimeoutSeconds = Convert.ToInt32(timeoutBox.Value, CultureInfo.InvariantCulture);
+            current.AudioNamingTemplate = audioTemplateBox.Text.Trim();
+            current.MaxEmbeddedArtworkPixels = Convert.ToInt32(maxArtworkBox.Value, CultureInfo.InvariantCulture);
+            current.DeleteUnlistedPhoneAudio = deleteUnlistedAudioCheck.Checked;
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)

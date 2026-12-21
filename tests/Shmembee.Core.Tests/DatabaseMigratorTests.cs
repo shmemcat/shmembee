@@ -17,13 +17,14 @@ public sealed class DatabaseMigratorTests : IDisposable
         string databasePath = Path.Combine(temporaryDirectory, "state.db");
         var migrator = new DatabaseMigrator(databasePath);
 
-        Assert.Equal(5, migrator.ApplyPending());
-        Assert.Equal(5, migrator.ApplyPending());
+        Assert.Equal(6, migrator.ApplyPending());
+        Assert.Equal(6, migrator.ApplyPending());
 
         string[] expectedTables =
         {
             "accepted_sync_baseline_entries",
             "accepted_sync_baselines",
+            "audio_sync_manifest",
             "peers",
             "pending_playlist_exports",
             "playlist_snapshot_entries",
@@ -55,7 +56,7 @@ ORDER BY name;";
         }
 
         Assert.Equal(expectedTables, actualTables);
-        Assert.Equal(5L, ReadScalarLong(databasePath, "PRAGMA user_version;"));
+        Assert.Equal(6L, ReadScalarLong(databasePath, "PRAGMA user_version;"));
     }
 
     [Theory]
@@ -63,6 +64,7 @@ ORDER BY name;";
     [InlineData(2)]
     [InlineData(3)]
     [InlineData(4)]
+    [InlineData(5)]
     public void ApplyPendingUpgradesExistingVersionedDatabasesAndPreservesRows(int initialVersion)
     {
         string databasePath = Path.Combine(temporaryDirectory, $"upgrade-v{initialVersion}.db");
@@ -72,7 +74,7 @@ ORDER BY name;";
         int upgraded = new DatabaseMigrator(databasePath).ApplyPending();
 
         Assert.Equal(DatabaseMigrator.LatestSchemaVersion, upgraded);
-        Assert.Equal(5L, ReadScalarLong(databasePath, "PRAGMA user_version;"));
+        Assert.Equal(6L, ReadScalarLong(databasePath, "PRAGMA user_version;"));
         Assert.Equal(1L, ReadScalarLong(databasePath, "SELECT COUNT(*) FROM sync_operations WHERE id = '11111111-1111-1111-1111-111111111111';"));
 
         if (initialVersion >= 3)
@@ -140,7 +142,7 @@ ORDER BY name;";
 
         // Subsequent store read must detect PRAGMA user_version < LatestSchemaVersion and migrate.
         Assert.False(new SynchronizationHistoryStore(databasePath).HasPendingExports());
-        Assert.Equal(5L, ReadScalarLong(databasePath, "PRAGMA user_version;"));
+        Assert.Equal(6L, ReadScalarLong(databasePath, "PRAGMA user_version;"));
     }
 
     [Fact]
@@ -214,6 +216,16 @@ INSERT INTO schema_migrations(version, name, applied_utc) VALUES (3, 'accepted s
 CREATE TABLE pending_playlist_exports (musicbee_url TEXT NOT NULL, phone_backing_name TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(musicbee_url, phone_backing_name));
 INSERT INTO pending_playlist_exports(musicbee_url, phone_backing_name, payload) VALUES ('D:\Playlists\Old.m3u', 'Old.m3u', '{}');
 INSERT INTO schema_migrations(version, name, applied_utc) VALUES (4, 'exports awaiting manual phone transfer', '2026-01-01T00:00:00Z');");
+        }
+
+        if (version >= 5)
+        {
+            ExecuteNonQuery(
+                databasePath,
+                @"
+CREATE INDEX IF NOT EXISTS ix_sync_operations_started_utc ON sync_operations(started_utc DESC, id DESC);
+CREATE INDEX IF NOT EXISTS ix_accepted_sync_baselines_operation_id ON accepted_sync_baselines(operation_id);
+INSERT INTO schema_migrations(version, name, applied_utc) VALUES (5, 'history and baseline indexes', '2026-01-01T00:00:00Z');");
         }
     }
 

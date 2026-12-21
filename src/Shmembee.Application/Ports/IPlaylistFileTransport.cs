@@ -82,7 +82,8 @@ namespace Shmembee.Application.Ports
             int? durationSeconds = null,
             int? discNumber = null,
             int? trackNumber = null,
-            long? sizeBytes = null)
+            long? sizeBytes = null,
+            long? modifiedEpochSeconds = null)
         {
             if (string.IsNullOrWhiteSpace(path))
             {
@@ -98,6 +99,7 @@ namespace Shmembee.Application.Ports
             DiscNumber = discNumber;
             TrackNumber = trackNumber;
             SizeBytes = sizeBytes;
+            ModifiedEpochSeconds = modifiedEpochSeconds;
         }
 
         public string Path { get; }
@@ -117,6 +119,8 @@ namespace Shmembee.Application.Ports
         public int? TrackNumber { get; }
 
         public long? SizeBytes { get; }
+
+        public long? ModifiedEpochSeconds { get; }
 
         public bool HasAudioMetadata =>
             Artist != null
@@ -221,5 +225,12 @@ namespace Shmembee.Application.Ports
             int dot = leaf.LastIndexOf('.');
             return dot <= 0 ? leaf : leaf.Substring(0, dot);
         }
+    }
+
+    public interface ISidecarFileTransport
+    {
+        byte[]? ReadSidecar(string fileName, CancellationToken cancellationToken = default);
+
+        void WriteSidecar(string fileName, byte[] content, CancellationToken cancellationToken = default);
     }
 }
