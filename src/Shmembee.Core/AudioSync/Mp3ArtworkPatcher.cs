@@ -61,6 +61,41 @@ namespace Shmembee.Core.AudioSync
         public bool CanEmbedExternalArtwork { get; }
     }
 
+    public sealed class Mp3BasicTags
+    {
+        public Mp3BasicTags(
+            string? artist,
+            string? albumArtist,
+            string? album,
+            string? title,
+            string? rawTrackNumber,
+            int? trackNumber,
+            int? discNumber)
+        {
+            Artist = artist;
+            AlbumArtist = albumArtist;
+            Album = album;
+            Title = title;
+            RawTrackNumber = rawTrackNumber;
+            TrackNumber = trackNumber;
+            DiscNumber = discNumber;
+        }
+
+        public string? Artist { get; }
+
+        public string? AlbumArtist { get; }
+
+        public string? Album { get; }
+
+        public string? Title { get; }
+
+        public string? RawTrackNumber { get; }
+
+        public int? TrackNumber { get; }
+
+        public int? DiscNumber { get; }
+    }
+
     /// <summary>
     /// Inspects ID3v2.3/2.4 headers and surgically rewrites only the <c>APIC</c> frame when
     /// embedded artwork exceeds <c>maxDimensionPx</c> (or when external artwork is supplied),
@@ -70,6 +105,7 @@ namespace Shmembee.Core.AudioSync
     {
         private const int MaximumSupportedTagBytes = 64 * 1024 * 1024;
         private const byte FrontCoverPictureType = 3;
+        private static readonly char[] NullSeparator = { '\0' };
 
         public static Mp3ArtworkStreamPlan PrepareStreamPlan(
             Stream sourceStream,
@@ -280,6 +316,270 @@ namespace Shmembee.Core.AudioSync
                 anyCacheHit,
                 reportedWidth,
                 reportedHeight);
+        }
+
+        public static bool TryReadBasicTags(Stream sourceStream, out Mp3BasicTags? tags)
+        {
+            tags = null;
+            if (sourceStream == null)
+            {
+                return false;
+            }
+
+            sourceStream.Position = 0;
+            byte[] header = new byte[10];
+            if (!ReadExact(sourceStream, header, 0, 10)
+                || header[0] != 'I'
+                || header[1] != 'D'
+                || header[2] != '3')
+            {
+                return false;
+            }
+
+            byte majorVersion = header[3];
+            byte flags = header[5];
+            if ((majorVersion != 2 && majorVersion != 3 && majorVersion != 4)
+                || (flags & 0xC0) != 0
+                || !IsValidSyncSafeInt(header, 6))
+            {
+                return false;
+            }
+
+            int tagBodySize = ReadSyncSafeInt(header, 6);
+            if (tagBodySize <= 0 || tagBodySize > MaximumSupportedTagBytes)
+            {
+                return false;
+            }
+
+            byte[] tagBody = new byte[tagBodySize];
+            if (!ReadExact(sourceStream, tagBody, 0, tagBodySize))
+            {
+                return false;
+            }
+
+            string? artist = null;
+            string? displayArtist = null;
+            string? albumArtist = null;
+            string? album = null;
+            string? title = null;
+            string? rawTrack = null;
+            string? rawDisc = null;
+
+            int pos = 0;
+            if (majorVersion == 2)
+            {
+                while (pos + 6 <= tagBody.Length)
+                {
+                    if (tagBody[pos] == 0)
+                    {
+                        break;
+                    }
+
+                    string id = Encoding.ASCII.GetString(tagBody, pos, 3);
+                    int size = (tagBody[pos + 3] << 16) | (tagBody[pos + 4] << 8) | tagBody[pos + 5];
+                    pos += 6;
+                    if (size <= 0 || pos + size > tagBody.Length)
+                    {
+                        break;
+                    }
+
+                    if (id == "TP1")
+                    {
+                        artist = DecodeTextFrameValue(tagBody, pos, size, joinMultiWith: "; ");
+                    }
+                    else if (id == "TP2")
+                    {
+                        albumArtist = DecodeTextFrameValue(tagBody, pos, size, joinMultiWith: "; ");
+                    }
+                    else if (id == "TAL")
+                    {
+                        album = DecodeTextFrameValue(tagBody, pos, size, joinMultiWith: " ");
+                    }
+                    else if (id == "TT2")
+                    {
+                        title = DecodeTextFrameValue(tagBody, pos, size, joinMultiWith: " ");
+                    }
+                    else if (id == "TRK")
+                    {
+                        rawTrack = DecodeTextFrameValue(tagBody, pos, size, joinMultiWith: " ");
+                    }
+                    else if (id == "TPA")
+                    {
+                        rawDisc = DecodeTextFrameValue(tagBody, pos, size, joinMultiWith: " ");
+                    }
+
+                    pos += size;
+                }
+            }
+            else if (TryParseFrames(tagBody, majorVersion, out List<RawFrame> frames))
+            {
+                foreach (RawFrame frame in frames)
+                {
+                    if (frame.Flags != 0 || frame.Payload.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    if (frame.Id == "TPE1")
+                    {
+                        artist = DecodeTextFrameValue(frame.Payload, 0, frame.Payload.Length, joinMultiWith: "; ");
+                    }
+                    else if (frame.Id == "TPE2")
+                    {
+                        albumArtist = DecodeTextFrameValue(frame.Payload, 0, frame.Payload.Length, joinMultiWith: "; ");
+                    }
+                    else if (frame.Id == "TALB")
+                    {
+                        album = DecodeTextFrameValue(frame.Payload, 0, frame.Payload.Length, joinMultiWith: " ");
+                    }
+                    else if (frame.Id == "TIT2")
+                    {
+                        title = DecodeTextFrameValue(frame.Payload, 0, frame.Payload.Length, joinMultiWith: " ");
+                    }
+                    else if (frame.Id == "TRCK")
+                    {
+                        rawTrack = DecodeTextFrameValue(frame.Payload, 0, frame.Payload.Length, joinMultiWith: " ");
+                    }
+                    else if (frame.Id == "TPOS")
+                    {
+                        rawDisc = DecodeTextFrameValue(frame.Payload, 0, frame.Payload.Length, joinMultiWith: " ");
+                    }
+                    else if (frame.Id == "TXXX"
+                        && TryDecodeTxxxFrame(frame.Payload, out string desc, out string value)
+                        && string.Equals(desc, "DISPLAY ARTIST", StringComparison.OrdinalIgnoreCase)
+                        && !string.IsNullOrWhiteSpace(value))
+                    {
+                        displayArtist = value;
+                    }
+                }
+            }
+
+            string? effectiveArtist = !string.IsNullOrWhiteSpace(displayArtist) ? displayArtist : artist;
+            if (string.IsNullOrWhiteSpace(effectiveArtist)
+                && string.IsNullOrWhiteSpace(album)
+                && string.IsNullOrWhiteSpace(title))
+            {
+                return false;
+            }
+
+            tags = new Mp3BasicTags(
+                effectiveArtist,
+                albumArtist,
+                album,
+                title,
+                rawTrack,
+                ParseFirstInteger(rawTrack),
+                ParseFirstInteger(rawDisc));
+            return true;
+        }
+
+        private static string? DecodeTextFrameValue(byte[] data, int offset, int length, string joinMultiWith)
+        {
+            if (length <= 1)
+            {
+                return null;
+            }
+
+            byte encoding = data[offset];
+            int textStart = offset + 1;
+            int textLen = length - 1;
+            string decoded;
+            if (encoding == 1 || encoding == 2)
+            {
+                decoded = DecodeUtf16Description(data, textStart, textLen, encoding);
+            }
+            else if (encoding == 3)
+            {
+                decoded = Encoding.UTF8.GetString(data, textStart, textLen);
+            }
+            else if (encoding == 0)
+            {
+                decoded = Encoding.GetEncoding(28591).GetString(data, textStart, textLen);
+            }
+            else
+            {
+                return null;
+            }
+
+            string trimmed = decoded.TrimEnd('\0');
+            if (trimmed.Length == 0)
+            {
+                return null;
+            }
+
+            if (trimmed.IndexOf('\0') >= 0)
+            {
+                string[] parts = trimmed.Split(NullSeparator, StringSplitOptions.RemoveEmptyEntries);
+                return parts.Length > 0 ? string.Join(joinMultiWith, parts) : null;
+            }
+
+            return trimmed;
+        }
+
+        private static bool TryDecodeTxxxFrame(byte[] payload, out string description, out string value)
+        {
+            description = string.Empty;
+            value = string.Empty;
+            if (payload.Length <= 2)
+            {
+                return false;
+            }
+
+            byte encoding = payload[0];
+            if (encoding > 3)
+            {
+                return false;
+            }
+
+            int pos = 1;
+            if (encoding == 1 || encoding == 2)
+            {
+                while (pos + 1 < payload.Length && !(payload[pos] == 0 && payload[pos + 1] == 0))
+                {
+                    pos += 2;
+                }
+
+                if (pos + 2 >= payload.Length)
+                {
+                    return false;
+                }
+
+                description = DecodeUtf16Description(payload, 1, pos - 1, encoding).Trim();
+                value = DecodeUtf16Description(payload, pos + 2, payload.Length - (pos + 2), encoding).TrimEnd('\0').Trim();
+                return true;
+            }
+
+            while (pos < payload.Length && payload[pos] != 0)
+            {
+                pos++;
+            }
+
+            if (pos + 1 >= payload.Length)
+            {
+                return false;
+            }
+
+            Encoding enc = encoding == 3 ? Encoding.UTF8 : Encoding.GetEncoding(28591);
+            description = enc.GetString(payload, 1, pos - 1).Trim();
+            value = enc.GetString(payload, pos + 1, payload.Length - (pos + 1)).TrimEnd('\0').Trim();
+            return true;
+        }
+
+        private static int? ParseFirstInteger(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return null;
+            }
+
+            string part = raw!.Split('/')[0].Trim();
+            return int.TryParse(
+                part,
+                System.Globalization.NumberStyles.Integer,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out int value)
+                ? value
+                : (int?)null;
         }
 
         public static bool TryGetImageDimensions(byte[] imageBytes, out int width, out int height)

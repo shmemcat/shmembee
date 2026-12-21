@@ -2427,8 +2427,18 @@ namespace MusicBeePlugin
 
                 return tracks;
             });
-            addedRawTracks = readMissing;
+
+            // MusicBee's Library_GetFileTags returns empty metadata for files referenced by a
+            // playlist that are not registered in MusicBee's library DB. Fall back to reading
+            // ID3v2 tags directly from disk so Audio Sync never emits "Unknown Artist/Unknown Album".
+            var hydratedMissing = new List<MusicLibraryTrack>(readMissing.Count);
             foreach (MusicLibraryTrack track in readMissing)
+            {
+                hydratedMissing.Add(HydrateTagsFromDiskIfEmpty(track));
+            }
+
+            addedRawTracks = hydratedMissing;
+            foreach (MusicLibraryTrack track in hydratedMissing)
             {
                 result.Add(new LibraryTrack(
                     track.Url,
@@ -2443,6 +2453,54 @@ namespace MusicBeePlugin
             }
 
             return result;
+        }
+
+        private static MusicLibraryTrack HydrateTagsFromDiskIfEmpty(MusicLibraryTrack track)
+        {
+            if (!string.IsNullOrWhiteSpace(track.Artist)
+                || !string.IsNullOrWhiteSpace(track.Album)
+                || !string.IsNullOrWhiteSpace(track.Title)
+                || !track.Url.EndsWith(".mp3", StringComparison.OrdinalIgnoreCase))
+            {
+                return track;
+            }
+
+            try
+            {
+                using (Stream stream = LongPathFileHelper.OpenRead(track.Url))
+                {
+                    if (Mp3ArtworkPatcher.TryReadBasicTags(stream, out Mp3BasicTags? tags)
+                        && tags != null)
+                    {
+                        return new MusicLibraryTrack(
+                            track.Url,
+                            tags.Artist,
+                            tags.Title,
+                            track.DurationSeconds,
+                            tags.AlbumArtist,
+                            tags.Album,
+                            tags.DiscNumber,
+                            tags.TrackNumber,
+                            rawTrackNumber: tags.RawTrackNumber,
+                            fileSizeBytes: track.FileSizeBytes,
+                            lastWriteUtcTicks: track.LastWriteUtcTicks);
+                    }
+                }
+            }
+            catch (IOException)
+            {
+            }
+            catch (UnauthorizedAccessException)
+            {
+            }
+            catch (NotSupportedException)
+            {
+            }
+            catch (ArgumentException)
+            {
+            }
+
+            return track;
         }
 
         private static List<LibraryTrack> ToResolutionLibrary(

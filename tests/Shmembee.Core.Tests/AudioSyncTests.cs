@@ -785,6 +785,44 @@ public sealed class AudioSyncTests : IDisposable
         Assert.Equal(0, guardedRes.RemovedCount);
         Assert.Empty(failingTransport.DeletedPaths);
         Assert.Equal(2, guardedRes.FailedCount);
+
+        // 6. TryReadBasicTags reads ID3v2.3 (including TXXX DISPLAY ARTIST) and ID3v2.2 (TP1/TAL).
+        using var v23Body = new MemoryStream();
+        WriteTextFrameV23(v23Body, "TPE1", "Matthew Hall\0Meagan Moore");
+        WriteTextFrameV23(v23Body, "TALB", "The Polar Express (Original Motion Picture Soundtrack)");
+        WriteTextFrameV23(v23Body, "TIT2", "When Christmas Comes to Town");
+        WriteTextFrameV23(v23Body, "TRCK", "2");
+        byte[] txxxPayload = Encoding.ASCII.GetBytes("\0DISPLAY ARTIST\0Matthew Hall; Meagan Moore");
+        WriteFrameHeaderV23(v23Body, "TXXX", txxxPayload.Length);
+        v23Body.Write(txxxPayload, 0, txxxPayload.Length);
+        byte[] v23BodyBytes = v23Body.ToArray();
+        byte[] v23Header = { (byte)'I', (byte)'D', (byte)'3', 3, 0, 0, 0, 0, (byte)((v23BodyBytes.Length >> 7) & 0x7F), (byte)(v23BodyBytes.Length & 0x7F) };
+        using (var ms = new MemoryStream(v23Header.Concat(v23BodyBytes).ToArray()))
+        {
+            Assert.True(Mp3ArtworkPatcher.TryReadBasicTags(ms, out Mp3BasicTags? tags));
+            Assert.Equal("Matthew Hall; Meagan Moore", tags!.Artist);
+            Assert.Equal("The Polar Express (Original Motion Picture Soundtrack)", tags.Album);
+            Assert.Equal("When Christmas Comes to Town", tags.Title);
+            Assert.Equal("2", tags.RawTrackNumber);
+        }
+
+        using var v22Body = new MemoryStream();
+        byte[] tp1 = Encoding.ASCII.GetBytes("\0Vampire Weekend");
+        v22Body.Write(Encoding.ASCII.GetBytes("TP1"), 0, 3);
+        v22Body.Write(new byte[] { 0, 0, (byte)tp1.Length }, 0, 3);
+        v22Body.Write(tp1, 0, tp1.Length);
+        byte[] tal = Encoding.ASCII.GetBytes("\0Contra");
+        v22Body.Write(Encoding.ASCII.GetBytes("TAL"), 0, 3);
+        v22Body.Write(new byte[] { 0, 0, (byte)tal.Length }, 0, 3);
+        v22Body.Write(tal, 0, tal.Length);
+        byte[] v22BodyBytes = v22Body.ToArray();
+        byte[] v22Header = { (byte)'I', (byte)'D', (byte)'3', 2, 0, 0, 0, 0, 0, (byte)v22BodyBytes.Length };
+        using (var ms = new MemoryStream(v22Header.Concat(v22BodyBytes).ToArray()))
+        {
+            Assert.True(Mp3ArtworkPatcher.TryReadBasicTags(ms, out Mp3BasicTags? tags));
+            Assert.Equal("Vampire Weekend", tags!.Artist);
+            Assert.Equal("Contra", tags.Album);
+        }
     }
 
     public void Dispose()
