@@ -329,6 +329,7 @@ namespace Shmembee.Core.AudioSync
 
             var phoneByPathCI = new Dictionary<string, PhoneAudioRecord>(StringComparer.OrdinalIgnoreCase);
             var managedPhoneFiles = new List<PhoneAudioRecord>();
+            bool phoneHasSizeMetadata = false;
             foreach (PhoneAudioRecord phoneFile in phoneAudioFiles)
             {
                 if (!IsManagedAudioFile(phoneFile.RelativePath, mediaPrefix))
@@ -340,6 +341,10 @@ namespace Shmembee.Core.AudioSync
                 {
                     phoneByPathCI[phoneFile.RelativePath] = phoneFile;
                     managedPhoneFiles.Add(phoneFile);
+                    if (phoneFile.SizeBytes.HasValue && phoneFile.SizeBytes.Value > 0)
+                    {
+                        phoneHasSizeMetadata = true;
+                    }
                 }
             }
 
@@ -413,14 +418,19 @@ namespace Shmembee.Core.AudioSync
                         caseOnlyMatchedCount++;
                     }
 
+                    bool phoneFileCorruptOrUnindexed = IsUnindexedOrEmptyPhoneFile(
+                        existingAtTarget,
+                        phoneHasSizeMetadata);
+
                     if (hasManifest && manifest != null)
                     {
                         bool pcChanged = manifest.PcSizeBytes != track.FileSizeBytes
                             || manifest.PcLastWriteUtcTicks != track.LastWriteUtcTicks
                             || manifest.MaxArtworkPixels != options.MaxArtworkPixels;
-                        bool phoneSizeChanged = existingAtTarget.SizeBytes.HasValue
-                            && manifest.PhoneSizeBytes > 0
-                            && existingAtTarget.SizeBytes.Value != manifest.PhoneSizeBytes;
+                        bool phoneSizeChanged = phoneFileCorruptOrUnindexed
+                            || (existingAtTarget.SizeBytes.HasValue
+                                && manifest.PhoneSizeBytes > 0
+                                && existingAtTarget.SizeBytes.Value != manifest.PhoneSizeBytes);
 
                         if (!pcChanged && !phoneSizeChanged)
                         {
@@ -448,9 +458,11 @@ namespace Shmembee.Core.AudioSync
                         bool missingOnPc = track.FileSizeBytes < 0;
                         string reason = missingOnPc
                             ? "Source file missing on PC"
-                            : (manifest.MaxArtworkPixels != options.MaxArtworkPixels
-                                ? "Artwork target changed (" + manifest.MaxArtworkPixels + "px → " + options.MaxArtworkPixels + "px)"
-                                : (pcChanged ? "Modified in MusicBee" : "Phone file size differs from manifest"));
+                            : (phoneFileCorruptOrUnindexed
+                                ? "Phone file incomplete or unindexed in MediaStore"
+                                : (manifest.MaxArtworkPixels != options.MaxArtworkPixels
+                                    ? "Artwork target changed (" + manifest.MaxArtworkPixels + "px → " + options.MaxArtworkPixels + "px)"
+                                    : (pcChanged ? "Modified in MusicBee" : "Phone file size differs from manifest")));
 
                         items.Add(new AudioSyncItem(
                             "upd:" + track.PcPath,
@@ -475,7 +487,7 @@ namespace Shmembee.Core.AudioSync
                             && existingAtTarget.ModifiedEpochSeconds.Value > 0
                             && track.LastWriteEpochSeconds > existingAtTarget.ModifiedEpochSeconds.Value + TimestampSkewAllowanceSeconds;
 
-                        if (newerOnPc)
+                        if (!missingOnPc && (phoneFileCorruptOrUnindexed || newerOnPc))
                         {
                             items.Add(new AudioSyncItem(
                                 "upd:" + track.PcPath,
@@ -487,7 +499,9 @@ namespace Shmembee.Core.AudioSync
                                 album: track.Album ?? string.Empty,
                                 title: track.Title ?? string.Empty,
                                 estimatedBytes: Math.Max(0, track.FileSizeBytes),
-                                reason: "Newer on PC than phone",
+                                reason: phoneFileCorruptOrUnindexed
+                                    ? "Phone file incomplete or unindexed in MediaStore"
+                                    : "Newer on PC than phone",
                                 defaultIncluded: true,
                                 pcSizeBytes: track.FileSizeBytes,
                                 pcLastWriteUtcTicks: track.LastWriteUtcTicks));
@@ -525,12 +539,16 @@ namespace Shmembee.Core.AudioSync
                     claimedPhonePathsCI.Add(existingAtOldPath.RelativePath);
 
                     bool missingOnPc = track.FileSizeBytes < 0;
+                    bool oldPhoneFileCorruptOrUnindexed = IsUnindexedOrEmptyPhoneFile(
+                        existingAtOldPath,
+                        phoneHasSizeMetadata);
                     bool pcChanged = manifest.PcSizeBytes != track.FileSizeBytes
                         || manifest.PcLastWriteUtcTicks != track.LastWriteUtcTicks
                         || manifest.MaxArtworkPixels != options.MaxArtworkPixels;
-                    bool phoneSizeChanged = existingAtOldPath.SizeBytes.HasValue
-                        && manifest.PhoneSizeBytes > 0
-                        && existingAtOldPath.SizeBytes.Value != manifest.PhoneSizeBytes;
+                    bool phoneSizeChanged = oldPhoneFileCorruptOrUnindexed
+                        || (existingAtOldPath.SizeBytes.HasValue
+                            && manifest.PhoneSizeBytes > 0
+                            && existingAtOldPath.SizeBytes.Value != manifest.PhoneSizeBytes);
 
                     if (!missingOnPc && !pcChanged && !phoneSizeChanged)
                     {
@@ -561,7 +579,11 @@ namespace Shmembee.Core.AudioSync
                             album: track.Album ?? string.Empty,
                             title: track.Title ?? string.Empty,
                             estimatedBytes: Math.Max(0, track.FileSizeBytes),
-                            reason: missingOnPc ? "Source file missing on PC" : "Modified & renamed in MusicBee",
+                            reason: missingOnPc
+                                ? "Source file missing on PC"
+                                : (oldPhoneFileCorruptOrUnindexed
+                                    ? "Phone file incomplete or unindexed in MediaStore (renamed)"
+                                    : "Modified & renamed in MusicBee"),
                             defaultIncluded: !missingOnPc,
                             pcSizeBytes: Math.Max(0, track.FileSizeBytes),
                             pcLastWriteUtcTicks: track.LastWriteUtcTicks));
@@ -627,6 +649,12 @@ namespace Shmembee.Core.AudioSync
                 managedPhoneFiles.Count,
                 isInitialAdoption);
         }
+
+        private static bool IsUnindexedOrEmptyPhoneFile(
+            PhoneAudioRecord phoneFile,
+            bool phoneHasSizeMetadata) =>
+            (phoneFile.SizeBytes.HasValue && phoneFile.SizeBytes.Value <= 0)
+            || (phoneHasSizeMetadata && !phoneFile.SizeBytes.HasValue);
 
         private static bool IsManagedAudioFile(string relativePath, string mediaPrefix)
         {

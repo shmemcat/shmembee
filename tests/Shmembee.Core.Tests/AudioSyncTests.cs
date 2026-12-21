@@ -334,6 +334,102 @@ public sealed class AudioSyncTests : IDisposable
     }
 
     [Fact]
+    public void AudioSyncPlannerReuploadsUnindexedOrZeroBytePhoneFilesInsteadOfAdopting()
+    {
+        long t100 = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
+        long epoch100 = new DateTimeOffset(t100, TimeSpan.Zero).ToUnixTimeSeconds();
+        long epoch200 = new DateTimeOffset(2026, 2, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeSeconds();
+
+        var pcTracks = new[]
+        {
+            new AudioSourceTrack(@"D:\Music\Healthy.mp3", "A", null, "Alb", "Healthy", null, 1, "1", 8_000_000, t100),
+            new AudioSourceTrack(@"D:\Music\TruncatedNoManifest.mp3", "B", null, "Alb", "TruncatedNoManifest", null, 2, "2", 12_200_000, t100),
+            new AudioSourceTrack(@"D:\Music\TruncatedWithManifest.mp3", "C", null, "Alb", "TruncatedWithManifest", null, 3, "3", 5_800_000, t100),
+            new AudioSourceTrack(@"D:\Music\TruncatedMoved.mp3", "D", null, "New Alb", "TruncatedMoved", null, 4, "4", 9_100_000, t100),
+            new AudioSourceTrack(@"D:\Music\ZeroBytes.mp3", "E", null, "Alb", "ZeroBytes", null, 5, "5", 4_000_000, t100)
+        };
+
+        var phoneFiles = new[]
+        {
+            new PhoneAudioRecord("Music/A/Alb/01 - A - Healthy.mp3", 7_500_000, epoch200),
+            new PhoneAudioRecord("Music/B/Alb/02 - B - TruncatedNoManifest.mp3", null, epoch200),
+            new PhoneAudioRecord("Music/C/Alb/03 - C - TruncatedWithManifest.mp3", null, epoch200),
+            new PhoneAudioRecord("Music/D/Old Alb/04 - D - TruncatedMoved.mp3", null, epoch200),
+            new PhoneAudioRecord("Music/E/Alb/05 - E - ZeroBytes.mp3", 0, epoch200)
+        };
+
+        var manifest = new[]
+        {
+            new AudioSyncManifestEntry(
+                @"D:\Music\TruncatedWithManifest.mp3",
+                "Music/C/Alb/03 - C - TruncatedWithManifest.mp3",
+                5_800_000,
+                t100,
+                5_800_000,
+                epoch200,
+                600,
+                DateTimeOffset.UtcNow),
+            new AudioSyncManifestEntry(
+                @"D:\Music\TruncatedMoved.mp3",
+                "Music/D/Old Alb/04 - D - TruncatedMoved.mp3",
+                9_100_000,
+                t100,
+                9_100_000,
+                epoch200,
+                600,
+                DateTimeOffset.UtcNow)
+        };
+
+        AudioSyncPlan plan = AudioSyncPlanner.Plan(
+            pcTracks,
+            phoneFiles,
+            manifest,
+            new AudioSyncPlanOptions(deleteUnlistedPhoneFiles: true));
+
+        Assert.Equal(1, plan.UnchangedCount);
+        AudioSyncManifestEntry adopted = Assert.Single(plan.AdoptableBaselineEntries);
+        Assert.Equal(@"D:\Music\Healthy.mp3", adopted.PcPath);
+        Assert.Equal(4, plan.UpdatedCount);
+        Assert.Equal(0, plan.MovedCount);
+        Assert.All(
+            plan.Items,
+            item =>
+            {
+                Assert.Equal(AudioSyncActionKind.Updated, item.Action);
+                Assert.True(item.DefaultIncluded);
+                Assert.Contains("MediaStore", item.Reason, StringComparison.Ordinal);
+            });
+    }
+
+    [Fact]
+    public void AudioSyncPlannerAllowsFilesystemFallbackWhenNoPhoneFilesHaveSizes()
+    {
+        long t100 = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).UtcTicks;
+        var pcTracks = new[]
+        {
+            new AudioSourceTrack(@"D:\Music\A.mp3", "A", null, "Alb", "Song A", null, 1, "1", 8_000_000, t100),
+            new AudioSourceTrack(@"D:\Music\B.mp3", "B", null, "Alb", "Song B", null, 2, "2", 9_000_000, t100)
+        };
+
+        // Filesystem fallback provides paths with SizeBytes == null for every file
+        var phoneFiles = new[]
+        {
+            new PhoneAudioRecord("Music/A/Alb/01 - A - Song A.mp3", null, null),
+            new PhoneAudioRecord("Music/B/Alb/02 - B - Song B.mp3", null, null)
+        };
+
+        AudioSyncPlan plan = AudioSyncPlanner.Plan(
+            pcTracks,
+            phoneFiles,
+            Array.Empty<AudioSyncManifestEntry>(),
+            new AudioSyncPlanOptions(deleteUnlistedPhoneFiles: true));
+
+        Assert.Equal(2, plan.UnchangedCount);
+        Assert.Equal(2, plan.AdoptableBaselineEntries.Count);
+        Assert.Empty(plan.Items);
+    }
+
+    [Fact]
     public void AudioSyncManifestStorePersistsAndUpdatesRowsInSqlite()
     {
         Directory.CreateDirectory(tempDir);
