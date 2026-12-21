@@ -389,14 +389,15 @@ public sealed class AudioSyncTests : IDisposable
             new SyncProgress<long>(v => reportedProgress = v));
 
         Assert.Equal(content.Length, reportedProgress);
-        Assert.NotNull(runner.LastStdinBytes);
-        Assert.Equal(0, runner.LastStdinBytes!.Length % 512);
+        Assert.NotNull(runner.LastPushedTarBytes);
+        Assert.Equal(0, runner.LastPushedTarBytes!.Length % 512);
         // PAX extended header should contain the full UTF-8 path record
-        string tarAscii = Encoding.UTF8.GetString(runner.LastStdinBytes);
+        string tarAscii = Encoding.UTF8.GetString(runner.LastPushedTarBytes);
         Assert.Contains("path=" + longUnicodePath + "\n", tarAscii, StringComparison.Ordinal);
 
         // Moves, deletes, and MediaStore scan notifications
-        Assert.Contains(runner.Commands, c => c.Contains("tar -xomf -", StringComparison.Ordinal));
+        Assert.Contains(runner.Commands, c => c.Contains("push ", StringComparison.Ordinal) && c.Contains("/data/local/tmp/shmembee-audio-", StringComparison.Ordinal));
+        Assert.Contains(runner.Commands, c => c.Contains("tar -xomf '/data/local/tmp/shmembee-audio-", StringComparison.Ordinal));
         transport.MoveAudioFiles(new[]
         {
             new AudioFileMove("Music/Old/01.mp3", "Music/New/01.mp3")
@@ -771,6 +772,19 @@ public sealed class AudioSyncTests : IDisposable
         });
         store.RemoveByPcPaths(new[] { @"d:\music\casetest.mp3" });
         Assert.Empty(store.LoadAll());
+
+        // 5. Safety guard: if push fails in Step 3, Step 4 MUST NOT delete unlisted phone files!
+        var failingTransport = new RecordingAudioSyncTransport { ThrowOnPush = true };
+        var mixedPlan = AudioSyncPlanner.Plan(
+            new[] { new AudioSourceTrack(song1, "A", null, "B", "1", null, 1, "1", fi1.Length, fi1.LastWriteTimeUtc.Ticks) },
+            new[] { new PhoneAudioRecord("Music/Old/Orphan.mp3", 1234, 100) },
+            Array.Empty<AudioSyncManifestEntry>(),
+            new AudioSyncPlanOptions(deleteUnlistedPhoneFiles: true));
+        var guardedCoord = new AudioSyncCoordinator(failingTransport, store);
+        AudioSyncExecutionResult guardedRes = guardedCoord.Execute(mixedPlan, mixedPlan.Items);
+        Assert.Equal(0, guardedRes.RemovedCount);
+        Assert.Empty(failingTransport.DeletedPaths);
+        Assert.Equal(2, guardedRes.FailedCount);
     }
 
     public void Dispose()
@@ -896,7 +910,7 @@ public sealed class AudioSyncTests : IDisposable
     {
         public List<string> Commands { get; } = new();
 
-        public byte[]? LastStdinBytes { get; private set; }
+        public byte[]? LastPushedTarBytes { get; private set; }
 
         public AdbProcessResult Run(
             string executablePath,
@@ -906,6 +920,13 @@ public sealed class AudioSyncTests : IDisposable
         {
             string joined = string.Join(" ", arguments);
             Commands.Add(joined);
+            if (arguments.Count >= 5
+                && string.Equals(arguments[2], "push", StringComparison.Ordinal)
+                && File.Exists(arguments[3]))
+            {
+                LastPushedTarBytes = File.ReadAllBytes(arguments[3]);
+            }
+
             if (joined.Contains("devices -l", StringComparison.Ordinal))
             {
                 return new AdbProcessResult(
@@ -935,13 +956,15 @@ public sealed class AudioSyncTests : IDisposable
             Commands.Add(string.Join(" ", arguments));
             using var ms = new MemoryStream();
             writeStandardInput(ms);
-            LastStdinBytes = ms.ToArray();
+            LastPushedTarBytes = ms.ToArray();
             return new AdbProcessResult(0, Encoding.UTF8.GetBytes("SHMEMBEE_OK\n"), string.Empty);
         }
     }
 
     private sealed class RecordingAudioSyncTransport : IAudioFileSyncTransport
     {
+        public bool ThrowOnPush { get; set; }
+
         public Dictionary<string, byte[]> PushedFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
 
         public List<AudioFileMove> Moves { get; } = new();
@@ -955,6 +978,10 @@ public sealed class AudioSyncTests : IDisposable
             IProgress<long>? bytesWrittenProgress = null,
             CancellationToken cancellationToken = default)
         {
+            if (ThrowOnPush)
+            {
+                throw new IOException("Simulated ADB push failure");
+            }
             long total = 0;
             foreach (AudioTarPushEntry entry in entries)
             {

@@ -1267,12 +1267,15 @@ namespace MusicBeePlugin
                     ReportProgress(progress, 10, "MusicBee playlists read");
                     IReadOnlyList<MusicLibraryTrack> rawLibrary =
                         InvokeOnMusicBeeThread(() => libraryReader.ReadLibrary());
-                    cachedRawLibraryTracks = rawLibrary;
                     library = ToResolutionLibrary(rawLibrary);
                     ReportProgress(progress, 25, "MusicBee library read");
                     library = AddMissingPlaylistTracks(
                         library,
-                        playlists.SelectMany(item => item.TrackUrls));
+                        playlists.SelectMany(item => item.TrackUrls),
+                        out IReadOnlyList<MusicLibraryTrack> addedPlaylistTracks);
+                    cachedRawLibraryTracks = addedPlaylistTracks.Count == 0
+                        ? rawLibrary
+                        : rawLibrary.Concat(addedPlaylistTracks).ToList();
                     resolverIndex = new TrackResolver().CreateIndex(library);
                     canonicalLibraryIds = new Dictionary<string, string>(
                         StringComparer.OrdinalIgnoreCase);
@@ -2396,7 +2399,8 @@ namespace MusicBeePlugin
 
         private IReadOnlyList<LibraryTrack> AddMissingPlaylistTracks(
             IReadOnlyList<LibraryTrack> library,
-            IEnumerable<string> playlistEntries)
+            IEnumerable<string> playlistEntries,
+            out IReadOnlyList<MusicLibraryTrack> addedRawTracks)
         {
             var libraryUrls = new HashSet<string>(
                 library.Select(track => track.Url),
@@ -2407,6 +2411,7 @@ namespace MusicBeePlugin
                 .ToList();
             if (missing.Count == 0)
             {
+                addedRawTracks = Array.Empty<MusicLibraryTrack>();
                 return library;
             }
 
@@ -2422,6 +2427,7 @@ namespace MusicBeePlugin
 
                 return tracks;
             });
+            addedRawTracks = readMissing;
             foreach (MusicLibraryTrack track in readMissing)
             {
                 result.Add(new LibraryTrack(

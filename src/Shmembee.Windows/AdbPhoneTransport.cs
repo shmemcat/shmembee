@@ -1677,39 +1677,6 @@ namespace Shmembee.Windows
             }
         }
 
-        private AdbProcessResult RunAdbWithStandardInput(
-            IStandardInputAdbProcessRunner stdinRunner,
-            IReadOnlyList<string> arguments,
-            Action<Stream> writeStandardInput,
-            CancellationToken cancellationToken)
-        {
-            try
-            {
-                return stdinRunner.RunWithStandardInput(
-                    adbPath,
-                    arguments,
-                    timeout,
-                    writeStandardInput,
-                    cancellationToken);
-            }
-            catch (TimeoutException exception)
-            {
-                InvalidateConnectionState();
-                throw new IOException(
-                    "ADB timed out after " + timeout.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture)
-                        + " seconds while streaming audio data to the phone.",
-                    exception);
-            }
-            catch (Win32Exception exception)
-            {
-                InvalidateConnectionState();
-                throw new IOException(
-                    "Could not start ADB at '" + adbPath
-                        + "'. Install Android Platform Tools or check AdbPath in settings.json.",
-                    exception);
-            }
-        }
-
         private AdbProcessResult RunAdbStreamingLines(
             IReadOnlyList<string> arguments,
             Action<string> onLine,
@@ -1990,31 +1957,78 @@ namespace Shmembee.Windows
                 ValidateManagedAudioRelativePath(entry.PhoneRelativePath, mediaDir);
             }
 
-            if (!(processRunner is IStandardInputAdbProcessRunner stdinRunner))
-            {
-                throw new NotSupportedException(
-                    "The configured ADB process runner does not support streaming standard input.");
-            }
-
+            cancellationToken.ThrowIfCancellationRequested();
             string serial = GetSerialForOperation(cancellationToken);
-            // -o ignores uid/gid chown and -m ignores utimensat on Android FUSE external storage,
-            // preventing EPERM errors while leaving phone mtime at the current sync timestamp.
-            string command = "tar -xomf - -C " + EncodePosixUtf8Arg(androidStorageRoot)
-                + " && printf '" + OkSentinel + "\\n'";
+            string token = Guid.NewGuid().ToString("N");
+            string localTarPath = Path.Combine(
+                Path.GetTempPath(),
+                "shmembee-audio-" + token + ".tar");
+            string remoteTarPath = "/data/local/tmp/shmembee-audio-" + token + ".tar";
+            bool pushedRemoteTar = false;
 
-            AdbProcessResult result = RunAdbWithStandardInput(
-                stdinRunner,
-                new[] { "-s", serial, "shell", "-T", command },
-                stdin => WritePosixTarArchive(stdin, entries, bytesWrittenProgress, cancellationToken),
-                cancellationToken);
-
-            string stdout = DecodeUtf8(result.StandardOutput);
-            if (result.ExitCode != 0 || stdout.IndexOf(OkSentinel, StringComparison.Ordinal) < 0)
+            try
             {
-                InvalidateConnectionState();
-                throw new IOException(
-                    "ADB failed while streaming audio tar batch (" + entries.Count + " file(s)) to '"
-                        + androidStorageRoot + "'." + FormatErrorDetail(result.StandardError, stdout));
+                // Stage the batch into a local POSIX/PAX tar file and send via native `adb push`
+                // (binary ADB SYNC protocol). On Windows, `adb shell -T` and `adb exec-in` corrupt
+                // binary stdin (e.g. 0x1A Ctrl-Z EOF), causing toybox tar to abort with Illegal seek.
+                using (var localStream = new FileStream(
+                    localTarPath,
+                    FileMode.Create,
+                    FileAccess.Write,
+                    FileShare.None,
+                    65536))
+                {
+                    WritePosixTarArchive(localStream, entries, bytesWrittenProgress, cancellationToken);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                pushedRemoteTar = true;
+                AdbProcessResult pushResult = RunAdb(
+                    new[] { "-s", serial, "push", localTarPath, remoteTarPath },
+                    cancellationToken);
+                if (pushResult.ExitCode != 0)
+                {
+                    InvalidateConnectionState();
+                    throw new IOException(
+                        "ADB push failed while staging audio tar batch (" + entries.Count + " file(s))."
+                            + FormatErrorDetail(pushResult.StandardError, DecodeUtf8(pushResult.StandardOutput)));
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                // -o ignores uid/gid chown and -m ignores utimensat on Android FUSE external storage,
+                // preventing EPERM errors while leaving phone mtime at the current sync timestamp.
+                string remoteTarArg = EncodePosixUtf8Arg(remoteTarPath);
+                string command = "tar -xomf " + remoteTarArg
+                    + " -C " + EncodePosixUtf8Arg(androidStorageRoot)
+                    + " && rm -f -- " + remoteTarArg
+                    + " && printf '" + OkSentinel + "\\n'";
+
+                AdbProcessResult extractResult = RunAdb(
+                    new[] { "-s", serial, "shell", command },
+                    cancellationToken);
+                string stdout = DecodeUtf8(extractResult.StandardOutput);
+                if (extractResult.ExitCode != 0 || stdout.IndexOf(OkSentinel, StringComparison.Ordinal) < 0)
+                {
+                    InvalidateConnectionState();
+                    throw new IOException(
+                        "ADB failed while extracting audio tar batch (" + entries.Count + " file(s)) to '"
+                            + androidStorageRoot + "'." + FormatErrorDetail(extractResult.StandardError, stdout));
+                }
+
+                pushedRemoteTar = false;
+            }
+            catch
+            {
+                if (pushedRemoteTar)
+                {
+                    TryDeleteRemotePath(serial, remoteTarPath);
+                }
+
+                throw;
+            }
+            finally
+            {
+                TryDeleteLocalFile(localTarPath);
             }
         }
 

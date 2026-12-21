@@ -13,8 +13,8 @@ namespace Shmembee.Application.AudioSync
     {
         public AudioSyncExecutionOptions(
             int maxArtworkPixels = 600,
-            long maxTarBatchBytes = 128L * 1024L * 1024L,
-            int maxTarBatchFiles = 40,
+            long maxTarBatchBytes = 64L * 1024L * 1024L,
+            int maxTarBatchFiles = 25,
             bool pruneEmptyDirectories = true)
         {
             MaxArtworkPixels = Math.Max(0, maxArtworkPixels);
@@ -466,10 +466,30 @@ namespace Shmembee.Application.AudioSync
             }
 
             // Step 4: Execute approved removals (plus any replaced old paths from Update+Rename).
-            if (!wasCancelled && (removeItems.Count > 0 || renamedOldPathsToClean.Count > 0))
+            // Safety guard: never delete unlisted phone files if earlier file transfers failed.
+            bool skipRemovalsDueToPriorFailure = removeItems.Count > 0 && failedCount > 0;
+            if (skipRemovalsDueToPriorFailure)
             {
-                var pathsToDelete = new List<string>(removeItems.Count + renamedOldPathsToClean.Count);
-                pathsToDelete.AddRange(removeItems.Select(item => item.TargetPhonePath));
+                foreach (AudioSyncItem item in removeItems)
+                {
+                    failedCount++;
+                    completedItems++;
+                    outcomes.Add(new AudioSyncItemOutcome(
+                        item,
+                        false,
+                        0,
+                        "Skipped deletion because earlier audio transfers failed."));
+                }
+            }
+
+            List<AudioSyncItem> removalsToExecute = skipRemovalsDueToPriorFailure
+                ? new List<AudioSyncItem>()
+                : removeItems;
+
+            if (!wasCancelled && (removalsToExecute.Count > 0 || renamedOldPathsToClean.Count > 0))
+            {
+                var pathsToDelete = new List<string>(removalsToExecute.Count + renamedOldPathsToClean.Count);
+                pathsToDelete.AddRange(removalsToExecute.Select(item => item.TargetPhonePath));
                 pathsToDelete.AddRange(renamedOldPathsToClean);
 
                 try
@@ -485,14 +505,18 @@ namespace Shmembee.Application.AudioSync
                         effective.PruneEmptyDirectories,
                         cancellationToken);
 
-                    manifestStore.RemoveByPhonePaths(removeItems.Select(item => item.TargetPhonePath));
+                    if (removalsToExecute.Count > 0)
+                    {
+                        manifestStore.RemoveByPhonePaths(removalsToExecute.Select(item => item.TargetPhonePath));
+                    }
+
                     foreach (string oldPath in renamedOldPathsToClean)
                     {
                         touchedPaths.Add(oldPath);
                         deletedPaths.Add(oldPath);
                     }
 
-                    foreach (AudioSyncItem item in removeItems)
+                    foreach (AudioSyncItem item in removalsToExecute)
                     {
                         removedCount++;
                         completedItems++;
@@ -507,7 +531,7 @@ namespace Shmembee.Application.AudioSync
                 }
                 catch (Exception ex)
                 {
-                    foreach (AudioSyncItem item in removeItems)
+                    foreach (AudioSyncItem item in removalsToExecute)
                     {
                         failedCount++;
                         completedItems++;
