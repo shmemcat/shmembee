@@ -113,6 +113,61 @@ public sealed class AudioSyncTests : IDisposable
         Assert.Equal(
             "Music/Grimes/Book 1 (Demos)/01 - Grimes - 100% Tragedy.m4a",
             MusicNamingTemplate.RenderRelativePath(MusicNamingTemplate.DefaultTemplate, m4a));
+
+        // Leading dots stripped from folders (".clouds", "...And Justice For All") while preserved in filename
+        var leadingDotArtist = new AudioTrackTemplateMetadata(
+            ".clouds",
+            null,
+            "autumn sun",
+            "autumn sun",
+            null,
+            1,
+            "1",
+            @"D:\Music\clouds\autumn sun\01.mp3");
+        Assert.Equal(
+            "Music/clouds/autumn sun/01 - .clouds - autumn sun.mp3",
+            MusicNamingTemplate.RenderRelativePath(MusicNamingTemplate.DefaultTemplate, leadingDotArtist));
+
+        var leadingDotsAlbum = new AudioTrackTemplateMetadata(
+            "Metallica",
+            null,
+            "...And Justice For All",
+            "Eye Of The Beholder",
+            null,
+            654,
+            "654",
+            @"D:\Music\Metallica\And Justice For All\654.mp3");
+        Assert.Equal(
+            "Music/Metallica/And Justice For All/654 - Metallica - Eye Of The Beholder.mp3",
+            MusicNamingTemplate.RenderRelativePath(MusicNamingTemplate.DefaultTemplate, leadingDotsAlbum));
+
+        // Trailing NBSP (\u00A0) in folder name is preserved identically to MusicBee
+        var trailingNbspAlbum = new AudioTrackTemplateMetadata(
+            "Taku Iwasaki",
+            null,
+            "Gachiakuta (Original Series Soundtrack)\u00A0",
+            "Outlaws Get No Entry",
+            null,
+            22,
+            "22",
+            @"D:\Music\Taku\22.mp3");
+        Assert.Equal(
+            "Music/Taku Iwasaki/Gachiakuta (Original Series Soundtrack)\u00A0/22 - Taku Iwasaki - Outlaws Get No Entry.mp3",
+            MusicNamingTemplate.RenderRelativePath(MusicNamingTemplate.DefaultTemplate, trailingNbspAlbum));
+
+        // Multi-slash non-standard Track# ("5/11/11") replaces slashes with spaces instead of truncating to "05"
+        var multiSlashTrack = new AudioTrackTemplateMetadata(
+            "まいなーまいなー",
+            null,
+            "JAZZBAR SCARLET",
+            "'purple', Melancholy-like",
+            null,
+            5,
+            "5/11/11",
+            @"D:\Music\jazz\5.mp3");
+        Assert.Equal(
+            "Music/まいなーまいなー/JAZZBAR SCARLET/5 11 11 - まいなーまいなー - 'purple', Melancholy-like.mp3",
+            MusicNamingTemplate.RenderRelativePath(MusicNamingTemplate.DefaultTemplate, multiSlashTrack));
     }
 
     [Fact]

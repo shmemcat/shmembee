@@ -56,6 +56,7 @@ namespace Shmembee.Core.AudioSync
             @"Music\<Artist>\<Album>\<Track#> - <Artist> - <Title>";
 
         private static readonly char[] PathSplitChars = { '\\', '/' };
+        private static readonly char[] FolderTrimChars = { ' ', '.' };
 
         private static readonly HashSet<string> SupportedAudioExtensions =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -217,7 +218,7 @@ namespace Shmembee.Core.AudioSync
             string rendered = sb.ToString();
             if (!isLeaf)
             {
-                rendered = rendered.Trim().TrimEnd('.');
+                rendered = rendered.Trim(FolderTrimChars);
                 return string.IsNullOrWhiteSpace(rendered)
                     || string.Equals(rendered, ".", StringComparison.Ordinal)
                     || string.Equals(rendered, "..", StringComparison.Ordinal)
@@ -308,7 +309,7 @@ namespace Shmembee.Core.AudioSync
             string replaced = ReplaceIllegalPathChars(value!);
             if (!isLeaf)
             {
-                string folder = replaced.Trim().TrimEnd('.');
+                string folder = replaced.Trim(FolderTrimChars);
                 return string.IsNullOrWhiteSpace(folder) ? fallback : folder;
             }
 
@@ -320,26 +321,41 @@ namespace Shmembee.Core.AudioSync
             if (!string.IsNullOrWhiteSpace(rawTrackNumber))
             {
                 string trimmed = rawTrackNumber!.Trim();
-                int slash = trimmed.IndexOf('/');
-                string numberPart = (slash >= 0 ? trimmed.Substring(0, slash) : trimmed).Trim();
-                if (numberPart.Length == 0)
+                int firstSlash = trimmed.IndexOf('/');
+                int lastSlash = trimmed.LastIndexOf('/');
+                bool singleSlash = firstSlash >= 0 && firstSlash == lastSlash;
+                if (firstSlash < 0 || singleSlash)
                 {
-                    return string.Empty;
+                    string numberPart = (singleSlash ? trimmed.Substring(0, firstSlash) : trimmed).Trim();
+                    string totalPart = singleSlash ? trimmed.Substring(firstSlash + 1).Trim() : string.Empty;
+                    bool validTotal = !singleSlash
+                        || totalPart.Length == 0
+                        || (int.TryParse(
+                            totalPart,
+                            NumberStyles.Integer,
+                            CultureInfo.InvariantCulture,
+                            out int parsedTotal)
+                            && parsedTotal >= 0);
+                    if (numberPart.Length == 0 && validTotal)
+                    {
+                        return string.Empty;
+                    }
+
+                    if (validTotal
+                        && int.TryParse(
+                            numberPart,
+                            NumberStyles.Integer,
+                            CultureInfo.InvariantCulture,
+                            out int parsed)
+                        && parsed >= 0)
+                    {
+                        return numberPart.Length < 2
+                            ? numberPart.PadLeft(2, '0')
+                            : numberPart;
+                    }
                 }
 
-                if (int.TryParse(
-                    numberPart,
-                    NumberStyles.Integer,
-                    CultureInfo.InvariantCulture,
-                    out int parsed)
-                    && parsed >= 0)
-                {
-                    return numberPart.Length < 2
-                        ? numberPart.PadLeft(2, '0')
-                        : numberPart;
-                }
-
-                return ReplaceIllegalPathChars(numberPart).Trim();
+                return ReplaceIllegalPathChars(trimmed).Trim(' ');
             }
 
             if (parsedTrackNumber.HasValue && parsedTrackNumber.Value >= 0)

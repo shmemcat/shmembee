@@ -2601,28 +2601,40 @@ namespace MusicBeePlugin
             syncMusicButton.Text = selectedMusic.Count > 0
                 ? "Sync Music (" + selectedMusic.Count + ")…"
                 : (adoptableCount > 0 ? "Adopt Baseline…" : "Sync Music…");
-            StyleFooterSecondaryButton(syncMusicButton);
 
             applyAllButton.Enabled = !busy && hasPlaylistWork;
             applyAllButton.Text = hasPlaylistWork
                 ? "Apply Playlists (" + staged.Count + ")…"
                 : "Apply Playlists…";
-            StyleFooterSecondaryButton(applyAllButton);
 
+            bool canRunBoth = hasMusicWork && controller.HasAudioSyncTransport && hasPlaylistWork;
             syncAllUnifiedButton.Enabled = !busy
                 && ((hasMusicWork && controller.HasAudioSyncTransport) || hasPlaylistWork);
-            syncAllUnifiedButton.Text = hasMusicWork && hasPlaylistWork
-                ? "Sync All (Music → Playlists)"
-                : (hasMusicWork ? "Sync Music…" : "Sync All…");
-            if (syncAllUnifiedButton.Enabled)
+            syncAllUnifiedButton.Text = "Sync All (Music → Playlists)";
+
+            if (canRunBoth && syncAllUnifiedButton.Enabled)
             {
+                StyleFooterSecondaryButton(syncMusicButton);
+                StyleFooterSecondaryButton(applyAllButton);
                 theme.StylePrimaryButton(syncAllUnifiedButton);
+            }
+            else if (syncMusicButton.Enabled)
+            {
+                theme.StylePrimaryButton(syncMusicButton);
+                StyleFooterSecondaryButton(applyAllButton);
+                StyleFooterSecondaryButton(syncAllUnifiedButton);
+            }
+            else if (applyAllButton.Enabled)
+            {
+                StyleFooterSecondaryButton(syncMusicButton);
+                theme.StylePrimaryButton(applyAllButton);
+                StyleFooterSecondaryButton(syncAllUnifiedButton);
             }
             else
             {
-                theme.StyleGhostButton(syncAllUnifiedButton, subtleBorder: true);
-                syncAllUnifiedButton.BackColor = theme.RaisedSurface;
-                syncAllUnifiedButton.ForeColor = theme.Disabled;
+                StyleFooterSecondaryButton(syncMusicButton);
+                StyleFooterSecondaryButton(applyAllButton);
+                StyleFooterSecondaryButton(syncAllUnifiedButton);
             }
 
             UpdateWorkspaceTabChrome();

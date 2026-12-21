@@ -28,22 +28,17 @@ namespace MusicBeePlugin
             Removed
         }
 
-        // Top-level 2-tab workspace navigation
-        private readonly Panel workspaceTabBar = new Panel();
+        // Top-level inline 2-tab switcher (embedded directly in TopHeader)
         private readonly Button workspaceMusicTabButton = new Button();
         private readonly Button workspacePlaylistsTabButton = new Button();
-        private readonly Label workspaceMetaLabel = new Label();
         private readonly Panel workspaceHost = new Panel();
 
         // Music Library tab controls
         private readonly Panel musicWorkspacePanel = new Panel();
         private readonly Panel baselineAdoptionBanner = new Panel();
+        private readonly TableLayoutPanel baselineAdoptionRow = new TableLayoutPanel();
         private readonly Label baselineAdoptionLabel = new Label();
         private readonly Button adoptBaselineButton = new Button();
-        private readonly Label musicStatAddedLabel = new Label();
-        private readonly Label musicStatUpdatedLabel = new Label();
-        private readonly Label musicStatMovedLabel = new Label();
-        private readonly Label musicStatRemovedLabel = new Label();
         private readonly Button musicChipAllButton = new Button();
         private readonly Button musicChipAddedButton = new Button();
         private readonly Button musicChipUpdatedButton = new Button();
@@ -52,13 +47,13 @@ namespace MusicBeePlugin
         private readonly TextBox musicSearchBox = new TextBox();
         private readonly Panel musicSearchHost;
         private readonly CheckBox musicShowPathsCheck = new CheckBox();
-        private readonly Button musicCheckAllButton = new Button();
         private readonly Button musicUncheckRemovalsButton = new Button();
         private readonly DataGridView musicSyncGrid = new DataGridView();
-        private readonly Label musicFooterInfoLabel = new Label();
+        private readonly Label musicFooterLeftLabel = new Label();
+        private readonly Label musicFooterRightLabel = new Label();
         private readonly System.Windows.Forms.Timer musicSearchTimer = new System.Windows.Forms.Timer { Interval = 120 };
 
-        // Additional unified footer action buttons (Idea #3)
+        // Additional unified footer action buttons
         private readonly Button syncMusicButton = new Button();
         private readonly Button syncAllUnifiedButton = new Button();
 
@@ -70,57 +65,33 @@ namespace MusicBeePlugin
         private List<AudioSyncItem> visibleMusicItems = new List<AudioSyncItem>();
         private bool pendingMusicSelectionDirty;
 
-        private Panel BuildWorkspaceTabBar()
+        private FlowLayoutPanel BuildWorkspaceTabsControl()
         {
-            workspaceTabBar.Name = "WorkspaceTabBar";
-            workspaceTabBar.Dock = DockStyle.Top;
-            workspaceTabBar.Height = 38;
-            workspaceTabBar.Padding = new Padding(14, 4, 14, 4);
-
-            var layout = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                ColumnCount = 2,
-                RowCount = 1,
-                Margin = new Padding(0)
-            };
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-
             var tabs = new FlowLayoutPanel
             {
-                Dock = DockStyle.Left,
+                Name = "WorkspaceTabs",
                 AutoSize = true,
                 WrapContents = false,
-                Margin = new Padding(0)
+                Margin = new Padding(0, 1, 8, 0)
             };
 
-            workspaceMusicTabButton.Text = "Music Library";
+            workspaceMusicTabButton.Text = "Music";
             workspaceMusicTabButton.AutoSize = true;
-            workspaceMusicTabButton.MinimumSize = new Size(136, 28);
-            workspaceMusicTabButton.Margin = new Padding(0, 0, 6, 0);
+            workspaceMusicTabButton.MinimumSize = new Size(0, 26);
+            workspaceMusicTabButton.Padding = new Padding(8, 0, 8, 0);
+            workspaceMusicTabButton.Margin = new Padding(0, 0, 4, 0);
             workspaceMusicTabButton.Click += (_, _) => SwitchWorkspaceTab(WorkspaceTabMode.Music);
 
             workspacePlaylistsTabButton.Text = "Playlists";
             workspacePlaylistsTabButton.AutoSize = true;
-            workspacePlaylistsTabButton.MinimumSize = new Size(124, 28);
+            workspacePlaylistsTabButton.MinimumSize = new Size(0, 26);
+            workspacePlaylistsTabButton.Padding = new Padding(8, 0, 8, 0);
             workspacePlaylistsTabButton.Margin = new Padding(0);
             workspacePlaylistsTabButton.Click += (_, _) => SwitchWorkspaceTab(WorkspaceTabMode.Playlists);
 
             tabs.Controls.Add(workspaceMusicTabButton);
             tabs.Controls.Add(workspacePlaylistsTabButton);
-
-            workspaceMetaLabel.Text = "Artwork target: ≤"
-                + controller.Settings.EffectiveMaxEmbeddedArtworkPixels + "px";
-            workspaceMetaLabel.Font = theme.SmallFont;
-            workspaceMetaLabel.AutoSize = true;
-            workspaceMetaLabel.Anchor = AnchorStyles.Right;
-            workspaceMetaLabel.Margin = new Padding(8, 6, 0, 0);
-
-            layout.Controls.Add(tabs, 0, 0);
-            layout.Controls.Add(workspaceMetaLabel, 1, 0);
-            workspaceTabBar.Controls.Add(layout);
-            return workspaceTabBar;
+            return tabs;
         }
 
         private Panel BuildWorkspaceHost()
@@ -144,23 +115,21 @@ namespace MusicBeePlugin
         private void BuildMusicWorkspace()
         {
             musicWorkspacePanel.Name = "MusicWorkspacePanel";
-            musicWorkspacePanel.Padding = new Padding(14, 10, 14, 8);
+            musicWorkspacePanel.Padding = new Padding(12, 8, 12, 6);
 
-            // First-run baseline adoption banner (hidden when not applicable)
+            // Slim first-run baseline adoption banner (hidden once adopted)
             baselineAdoptionBanner.Name = "BaselineAdoptionBanner";
             baselineAdoptionBanner.Dock = DockStyle.Top;
-            baselineAdoptionBanner.Height = 40;
-            baselineAdoptionBanner.Padding = new Padding(12, 6, 12, 6);
+            baselineAdoptionBanner.Height = 36;
+            baselineAdoptionBanner.Padding = new Padding(10, 4, 10, 4);
+            baselineAdoptionBanner.Margin = new Padding(0, 0, 0, 6);
             baselineAdoptionBanner.Visible = false;
 
-            var adoptionRow = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                ColumnCount = 2,
-                Margin = new Padding(0)
-            };
-            adoptionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
-            adoptionRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            baselineAdoptionRow.Dock = DockStyle.Fill;
+            baselineAdoptionRow.ColumnCount = 2;
+            baselineAdoptionRow.Margin = new Padding(0);
+            baselineAdoptionRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
+            baselineAdoptionRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
             baselineAdoptionLabel.AutoSize = true;
             baselineAdoptionLabel.Font = theme.SmallBoldFont;
@@ -168,42 +137,22 @@ namespace MusicBeePlugin
 
             adoptBaselineButton.Text = "Adopt Baseline (0 B)";
             adoptBaselineButton.AutoSize = true;
-            adoptBaselineButton.MinimumSize = new Size(138, 26);
-            adoptBaselineButton.Margin = new Padding(8, 0, 0, 0);
+            adoptBaselineButton.MinimumSize = new Size(134, 24);
+            adoptBaselineButton.Margin = new Padding(8, 1, 0, 0);
             adoptBaselineButton.Click += (_, _) => SafeRunAsync(AdoptBaselineNowAsync);
 
-            adoptionRow.Controls.Add(baselineAdoptionLabel, 0, 0);
-            adoptionRow.Controls.Add(adoptBaselineButton, 1, 0);
-            baselineAdoptionBanner.Controls.Add(adoptionRow);
+            baselineAdoptionRow.Controls.Add(baselineAdoptionLabel, 0, 0);
+            baselineAdoptionRow.Controls.Add(adoptBaselineButton, 1, 0);
+            baselineAdoptionBanner.Controls.Add(baselineAdoptionRow);
 
-            // Metric strip
-            var statsStrip = new TableLayoutPanel
-            {
-                Name = "MusicStatsStrip",
-                Dock = DockStyle.Top,
-                Height = 52,
-                ColumnCount = 4,
-                Padding = new Padding(0, 4, 0, 8),
-                Margin = new Padding(0)
-            };
-            for (int i = 0; i < 4; i++)
-            {
-                statsStrip.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25F));
-            }
-
-            statsStrip.Controls.Add(CreateMusicStatCard("New Tracks", musicStatAddedLabel, new Padding(0, 0, 6, 0)), 0, 0);
-            statsStrip.Controls.Add(CreateMusicStatCard("Updated", musicStatUpdatedLabel, new Padding(3, 0, 3, 0)), 1, 0);
-            statsStrip.Controls.Add(CreateMusicStatCard("Renamed / Moved", musicStatMovedLabel, new Padding(3, 0, 3, 0)), 2, 0);
-            statsStrip.Controls.Add(CreateMusicStatCard("Removed on PC", musicStatRemovedLabel, new Padding(6, 0, 0, 0)), 3, 0);
-
-            // Filter chips + Search + Bulk controls
+            // Single clean filter + search toolbar (mirrors Playlists tab filter row)
             var filterBar = new TableLayoutPanel
             {
                 Name = "MusicFilterBar",
                 Dock = DockStyle.Top,
                 Height = 36,
                 ColumnCount = 2,
-                Padding = new Padding(0, 2, 0, 6),
+                Padding = new Padding(0, 4, 0, 6),
                 Margin = new Padding(0)
             };
             filterBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
@@ -243,25 +192,18 @@ namespace MusicBeePlugin
 
             musicShowPathsCheck.Text = "Paths";
             musicShowPathsCheck.AutoSize = true;
-            musicShowPathsCheck.Checked = true;
+            musicShowPathsCheck.Checked = false;
             musicShowPathsCheck.Margin = new Padding(0, 5, 8, 0);
             musicShowPathsCheck.CheckedChanged += (_, _) => RenderMusicGrid();
 
-            musicCheckAllButton.Text = "Check Visible";
-            musicCheckAllButton.AutoSize = true;
-            musicCheckAllButton.MinimumSize = new Size(104, 26);
-            musicCheckAllButton.Margin = new Padding(0, 0, 5, 0);
-            musicCheckAllButton.Click += (_, _) => ToggleVisibleMusicItems();
-
             musicUncheckRemovalsButton.Text = "Skip Removals";
             musicUncheckRemovalsButton.AutoSize = true;
-            musicUncheckRemovalsButton.MinimumSize = new Size(98, 26);
+            musicUncheckRemovalsButton.MinimumSize = new Size(94, 26);
             musicUncheckRemovalsButton.Margin = new Padding(0);
             musicUncheckRemovalsButton.Click += (_, _) => UncheckAllMusicRemovals();
 
             rightControls.Controls.Add(musicSearchHost);
             rightControls.Controls.Add(musicShowPathsCheck);
-            rightControls.Controls.Add(musicCheckAllButton);
             rightControls.Controls.Add(musicUncheckRemovalsButton);
 
             filterBar.Controls.Add(chipFlow, 0, 0);
@@ -269,59 +211,46 @@ namespace MusicBeePlugin
 
             ConfigureMusicSyncGrid();
 
-            musicFooterInfoLabel.Dock = DockStyle.Bottom;
-            musicFooterInfoLabel.Height = 22;
-            musicFooterInfoLabel.Font = theme.SmallFont;
-            musicFooterInfoLabel.Padding = new Padding(2, 4, 2, 0);
-            musicFooterInfoLabel.Text = "Scan phone to inspect MusicBee audio library parity.";
+            var musicFooter = new TableLayoutPanel
+            {
+                Dock = DockStyle.Bottom,
+                Height = 24,
+                ColumnCount = 2,
+                Padding = new Padding(2, 4, 2, 0)
+            };
+            musicFooter.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 65F));
+            musicFooter.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 35F));
+
+            musicFooterLeftLabel.Font = theme.SmallFont;
+            musicFooterLeftLabel.AutoSize = true;
+            musicFooterLeftLabel.Text = "Refresh to compare your MusicBee library against the connected phone.";
+
+            musicFooterRightLabel.Font = theme.SmallFont;
+            musicFooterRightLabel.AutoSize = true;
+            musicFooterRightLabel.Anchor = AnchorStyles.Right;
+            musicFooterRightLabel.Text = string.Empty;
+
+            musicFooter.Controls.Add(musicFooterLeftLabel, 0, 0);
+            musicFooter.Controls.Add(musicFooterRightLabel, 1, 0);
 
             // WinForms dock order: Fill first, Bottom next, Top in reverse visual order.
             musicWorkspacePanel.Controls.Add(musicSyncGrid);
-            musicWorkspacePanel.Controls.Add(musicFooterInfoLabel);
+            musicWorkspacePanel.Controls.Add(musicFooter);
             musicWorkspacePanel.Controls.Add(filterBar);
-            musicWorkspacePanel.Controls.Add(statsStrip);
             musicWorkspacePanel.Controls.Add(baselineAdoptionBanner);
-        }
-
-        private Panel CreateMusicStatCard(string title, Label valueLabel, Padding margin)
-        {
-            var card = new Panel
-            {
-                Name = "MusicStatCard",
-                Dock = DockStyle.Fill,
-                Margin = margin,
-                Padding = new Padding(10, 4, 10, 4)
-            };
-
-            var titleLabel = new Label
-            {
-                Name = "MusicStatTitle",
-                Text = title,
-                Font = theme.SmallFont,
-                Dock = DockStyle.Top,
-                AutoSize = true
-            };
-
-            valueLabel.Text = "0";
-            valueLabel.Font = theme.BoldFont;
-            valueLabel.Dock = DockStyle.Fill;
-            valueLabel.AutoSize = false;
-            valueLabel.TextAlign = ContentAlignment.MiddleLeft;
-
-            card.Controls.Add(valueLabel);
-            card.Controls.Add(titleLabel);
-            return card;
         }
 
         private void ConfigureMusicChip(Button chip, string text, MusicFilterMode mode)
         {
             chip.Text = text;
             chip.AutoSize = true;
-            chip.MinimumSize = new Size(64, 26);
+            chip.MinimumSize = new Size(0, 26);
+            chip.Padding = new Padding(6, 0, 6, 0);
             chip.Margin = new Padding(0, 0, 4, 0);
             chip.Click += (_, _) =>
             {
                 activeMusicFilter = mode;
+                RenderMusicSummary();
                 RenderMusicGrid();
             };
         }
@@ -337,63 +266,82 @@ namespace MusicBeePlugin
             musicSyncGrid.ReadOnly = true;
             musicSyncGrid.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
             musicSyncGrid.MultiSelect = false;
-            musicSyncGrid.RowTemplate.Height = 38;
+            musicSyncGrid.RowTemplate.Height = 29;
             musicSyncGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
 
-            musicSyncGrid.Columns.Add(new DataGridViewCheckBoxColumn
+            musicSyncGrid.Columns.Add(new DataGridViewTextBoxColumn
             {
-                Name = "MusicInclude",
-                HeaderText = "Sync",
+                Name = "MusicSelect",
+                HeaderText = string.Empty,
                 AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
-                Width = 44,
-                ReadOnly = true
+                Width = 30,
+                SortMode = DataGridViewColumnSortMode.NotSortable
             });
-            var trackColumn = new DataGridViewTextBoxColumn
+            musicSyncGrid.Columns.Add(new DataGridViewTextBoxColumn
             {
                 Name = "MusicTrack",
-                HeaderText = "Track & Target Phone Path",
-                FillWeight = 58,
-                ReadOnly = true
-            };
-            trackColumn.DefaultCellStyle.WrapMode = DataGridViewTriState.True;
-            musicSyncGrid.Columns.Add(trackColumn);
+                HeaderText = "Track — Artist",
+                FillWeight = 42,
+                SortMode = DataGridViewColumnSortMode.NotSortable
+            });
+            musicSyncGrid.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = "MusicAlbum",
+                HeaderText = "Album",
+                FillWeight = 26,
+                SortMode = DataGridViewColumnSortMode.NotSortable
+            });
             musicSyncGrid.Columns.Add(new DataGridViewTextBoxColumn
             {
                 Name = "MusicAction",
                 HeaderText = "Action",
                 AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
                 Width = 96,
-                ReadOnly = true
+                SortMode = DataGridViewColumnSortMode.NotSortable
             });
             musicSyncGrid.Columns.Add(new DataGridViewTextBoxColumn
             {
                 Name = "MusicDetail",
-                HeaderText = "Reason / Pipeline",
-                FillWeight = 28,
-                ReadOnly = true
+                HeaderText = "Reason",
+                FillWeight = 20,
+                SortMode = DataGridViewColumnSortMode.NotSortable
             });
             musicSyncGrid.Columns.Add(new DataGridViewTextBoxColumn
             {
                 Name = "MusicSize",
                 HeaderText = "Size",
                 AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
-                Width = 86,
-                ReadOnly = true
+                Width = 76,
+                SortMode = DataGridViewColumnSortMode.NotSortable
             });
 
-            musicSyncGrid.CellClick += MusicSyncGridCellClick;
+            musicSyncGrid.CellMouseDown += MusicSyncGridCellMouseDown;
+            musicSyncGrid.ColumnHeaderMouseClick += MusicSyncGridColumnHeaderMouseClick;
             musicSyncGrid.KeyDown += MusicSyncGridKeyDown;
             musicSyncGrid.CellPainting += MusicSyncGridCellPainting;
         }
 
-        private void MusicSyncGridCellClick(object? sender, DataGridViewCellEventArgs e)
+        private void MusicSyncGridColumnHeaderMouseClick(object? sender, DataGridViewCellMouseEventArgs e)
         {
-            if (busy || e.RowIndex < 0 || e.RowIndex >= visibleMusicItems.Count || e.ColumnIndex != 0)
+            if (busy || e.ColumnIndex != 0 || visibleMusicItems.Count == 0)
             {
                 return;
             }
 
-            ToggleMusicGridRow(e.RowIndex);
+            ToggleVisibleMusicItems();
+        }
+
+        private void MusicSyncGridCellMouseDown(object? sender, DataGridViewCellMouseEventArgs e)
+        {
+            if (busy || e.Button != MouseButtons.Left || e.RowIndex < 0 || e.RowIndex >= visibleMusicItems.Count)
+            {
+                return;
+            }
+
+            if (e.ColumnIndex == 0)
+            {
+                ToggleMusicGridRow(e.RowIndex);
+            }
         }
 
         private void MusicSyncGridKeyDown(object? sender, KeyEventArgs e)
@@ -414,42 +362,134 @@ namespace MusicBeePlugin
         private void ToggleMusicGridRow(int rowIndex)
         {
             AudioSyncItem item = visibleMusicItems[rowIndex];
-            if (checkedMusicItemIds.Contains(item.ItemId))
-            {
-                checkedMusicItemIds.Remove(item.ItemId);
-            }
-            else
+            if (!checkedMusicItemIds.Remove(item.ItemId))
             {
                 checkedMusicItemIds.Add(item.ItemId);
             }
 
-            musicSyncGrid.Rows[rowIndex].Cells[0].Value = checkedMusicItemIds.Contains(item.ItemId);
+            musicSyncGrid.InvalidateRow(rowIndex);
+            musicSyncGrid.InvalidateColumn(0);
             OnMusicSelectionChanged();
         }
 
         private void MusicSyncGridCellPainting(object? sender, DataGridViewCellPaintingEventArgs e)
         {
-            if (e.RowIndex < 0 || e.RowIndex >= visibleMusicItems.Count)
+            if (e.RowIndex == -1 && e.ColumnIndex == 0)
+            {
+                e.PaintBackground(e.CellBounds, false);
+                bool allChecked = visibleMusicItems.Count > 0
+                    && visibleMusicItems.All(i => checkedMusicItemIds.Contains(i.ItemId));
+                bool someChecked = !allChecked
+                    && visibleMusicItems.Any(i => checkedMusicItemIds.Contains(i.ItemId));
+                var box = new Rectangle(
+                    e.CellBounds.Left + ((e.CellBounds.Width - 14) / 2),
+                    e.CellBounds.Top + ((e.CellBounds.Height - 14) / 2),
+                    14,
+                    14);
+                ShmembeeDrawing.DrawCheckGlyph(e.Graphics, box, allChecked, someChecked, theme);
+                e.Handled = true;
+                return;
+            }
+
+            if (e.RowIndex < 0 || e.ColumnIndex < 0 || e.RowIndex >= visibleMusicItems.Count)
             {
                 return;
             }
 
-            if (e.ColumnIndex == 2)
+            AudioSyncItem item = visibleMusicItems[e.RowIndex];
+            bool isChecked = checkedMusicItemIds.Contains(item.ItemId);
+            bool isSelected = musicSyncGrid.Rows[e.RowIndex].Selected;
+            Color bg = isSelected
+                ? theme.SelectionSurface
+                : (e.RowIndex % 2 == 1
+                    ? MusicBeeTheme.BlendColours(theme.Surface, theme.Background, 0.14F)
+                    : theme.Surface);
+            using (var bgBrush = new SolidBrush(bg))
             {
-                e.PaintBackground(e.CellBounds, (e.State & DataGridViewElementStates.Selected) != 0);
-                AudioSyncItem item = visibleMusicItems[e.RowIndex];
+                e.Graphics.FillRectangle(bgBrush, e.CellBounds);
+            }
+
+            using (var pen = new Pen(theme.SubtleBorder, 1F))
+            {
+                e.Graphics.DrawLine(
+                    pen,
+                    e.CellBounds.Left,
+                    e.CellBounds.Bottom - 1,
+                    e.CellBounds.Right,
+                    e.CellBounds.Bottom - 1);
+            }
+
+            string col = musicSyncGrid.Columns[e.ColumnIndex].Name;
+            string text = Convert.ToString(e.Value, CultureInfo.InvariantCulture) ?? string.Empty;
+
+            if (col == "MusicSelect")
+            {
+                if (isChecked)
+                {
+                    using (var accentBar = new SolidBrush(theme.Accent))
+                    {
+                        e.Graphics.FillRectangle(accentBar, e.CellBounds.Left, e.CellBounds.Top, 2, e.CellBounds.Height);
+                    }
+                }
+
+                var box = new Rectangle(
+                    e.CellBounds.Left + ((e.CellBounds.Width - 14) / 2),
+                    e.CellBounds.Top + ((e.CellBounds.Height - 14) / 2),
+                    14,
+                    14);
+                ShmembeeDrawing.DrawCheckGlyph(e.Graphics, box, isChecked, indeterminate: false, theme);
+                e.Handled = true;
+            }
+            else if (col == "MusicTrack")
+            {
+                var rect = new Rectangle(e.CellBounds.Left + 6, e.CellBounds.Top, e.CellBounds.Width - 10, e.CellBounds.Height);
+                TextRenderer.DrawText(
+                    e.Graphics,
+                    text,
+                    isChecked ? theme.BoldFont : theme.Font,
+                    rect,
+                    isChecked ? theme.Foreground : theme.Muted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                e.Handled = true;
+            }
+            else if (col == "MusicAlbum" || col == "MusicDetail")
+            {
+                var rect = new Rectangle(e.CellBounds.Left + 6, e.CellBounds.Top, e.CellBounds.Width - 10, e.CellBounds.Height);
+                TextRenderer.DrawText(
+                    e.Graphics,
+                    text,
+                    theme.SmallFont,
+                    rect,
+                    theme.Muted,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                e.Handled = true;
+            }
+            else if (col == "MusicAction")
+            {
                 Color accent = GetMusicActionColor(item.Action);
                 string label = GetMusicActionLabel(item.Action);
                 ShmembeeDrawing.DrawPill(
                     e.Graphics,
                     label,
                     theme.SmallBoldFont,
-                    new Point(e.CellBounds.X + 6, e.CellBounds.Y + Math.Max(2, (e.CellBounds.Height - 20) / 2)),
+                    new Point(e.CellBounds.Left + 6, e.CellBounds.Top + Math.Max(2, (e.CellBounds.Height - 20) / 2)),
                     Math.Max(24, e.CellBounds.Width - 12),
                     20,
                     theme.SoftFill(accent),
                     theme.SoftBorder(accent),
                     accent);
+                e.Handled = true;
+            }
+            else if (col == "MusicSize")
+            {
+                var rect = new Rectangle(e.CellBounds.Left + 4, e.CellBounds.Top, e.CellBounds.Width - 10, e.CellBounds.Height);
+                TextRenderer.DrawText(
+                    e.Graphics,
+                    text,
+                    theme.MonoFont,
+                    rect,
+                    item.Action == AudioSyncActionKind.Removed ? theme.DangerColor : theme.Muted,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
                 e.Handled = true;
             }
         }
@@ -506,10 +546,9 @@ namespace MusicBeePlugin
         private void UpdateWorkspaceTabChrome()
         {
             int musicTotal = currentMusicPlan?.Items.Count ?? 0;
-            int musicChecked = GetSelectedMusicItems().Count;
             workspaceMusicTabButton.Text = musicTotal > 0
-                ? "Music Library (" + musicChecked + "/" + musicTotal + ")"
-                : "Music Library (0)";
+                ? "Music (" + musicTotal + ")"
+                : "Music";
 
             int playlistChanged = playlistRows.Count(r =>
                 !controller.IsPlaylistIgnored(r.RowId)
@@ -517,25 +556,10 @@ namespace MusicBeePlugin
             int playlistStaged = GetConfirmedStagedDrafts().Count;
             workspacePlaylistsTabButton.Text = playlistStaged > 0
                 ? "Playlists (" + playlistStaged + " staged)"
-                : "Playlists (" + playlistChanged + ")";
+                : (playlistChanged > 0 ? "Playlists (" + playlistChanged + ")" : "Playlists");
 
-            if (activeWorkspaceTab == WorkspaceTabMode.Music)
-            {
-                theme.StylePrimaryButton(workspaceMusicTabButton);
-                theme.StyleGhostButton(workspacePlaylistsTabButton, subtleBorder: true);
-            }
-            else
-            {
-                theme.StyleGhostButton(workspaceMusicTabButton, subtleBorder: true);
-                theme.StylePrimaryButton(workspacePlaylistsTabButton);
-            }
-
-            int maxPx = controller.Settings.EffectiveMaxEmbeddedArtworkPixels;
-            string artText = maxPx > 0 ? "Artwork: ≤" + maxPx + "px" : "Artwork: original";
-            string unchangedText = currentMusicPlan != null
-                ? " · " + currentMusicPlan.UnchangedCount.ToString("N0", CultureInfo.CurrentCulture) + " unchanged"
-                : string.Empty;
-            workspaceMetaLabel.Text = artText + unchangedText;
+            theme.StyleSegmentedButton(workspaceMusicTabButton, activeWorkspaceTab == WorkspaceTabMode.Music);
+            theme.StyleSegmentedButton(workspacePlaylistsTabButton, activeWorkspaceTab == WorkspaceTabMode.Playlists);
         }
 
         private void SyncMusicPlanFromController(bool resetSelections)
@@ -586,7 +610,6 @@ namespace MusicBeePlugin
             controller.SetPendingAudioSyncSelection(GetSelectedMusicItems());
             pendingMusicSelectionDirty = true;
             RenderMusicSummary();
-            UpdateMusicBulkButtonText();
             UpdateWorkspaceTabChrome();
             UpdateFooterSummary();
         }
@@ -621,15 +644,8 @@ namespace MusicBeePlugin
                 }
             }
 
-            RenderMusicGrid();
+            musicSyncGrid.Invalidate();
             OnMusicSelectionChanged();
-        }
-
-        private void UpdateMusicBulkButtonText()
-        {
-            bool allChecked = visibleMusicItems.Count > 0
-                && visibleMusicItems.All(item => checkedMusicItemIds.Contains(item.ItemId));
-            musicCheckAllButton.Text = allChecked ? "Uncheck Visible" : "Check Visible";
         }
 
         private void UncheckAllMusicRemovals()
@@ -647,7 +663,7 @@ namespace MusicBeePlugin
                 }
             }
 
-            RenderMusicGrid();
+            musicSyncGrid.Invalidate();
             OnMusicSelectionChanged();
         }
 
@@ -662,14 +678,14 @@ namespace MusicBeePlugin
         private void RenderMusicSummary()
         {
             AudioSyncPlan? plan = currentMusicPlan;
+            int maxPx = controller.Settings.EffectiveMaxEmbeddedArtworkPixels;
+            string artText = maxPx > 0 ? "Artwork: ≤" + maxPx + "px" : "Artwork: original";
+
             if (plan == null)
             {
                 baselineAdoptionBanner.Visible = false;
-                musicStatAddedLabel.Text = "—";
-                musicStatUpdatedLabel.Text = "—";
-                musicStatMovedLabel.Text = "—";
-                musicStatRemovedLabel.Text = "—";
-                musicFooterInfoLabel.Text = "Refresh to compare your MusicBee library against the connected phone.";
+                musicFooterLeftLabel.Text = "Refresh to compare your MusicBee library against the connected phone.";
+                musicFooterRightLabel.Text = artText;
                 return;
             }
 
@@ -685,55 +701,34 @@ namespace MusicBeePlugin
                 baselineAdoptionBanner.Visible = false;
             }
 
-            List<AudioSyncItem> selected = GetSelectedMusicItems();
-            int addCount = selected.Count(i => i.Action == AudioSyncActionKind.Added);
-            long addBytes = selected.Where(i => i.Action == AudioSyncActionKind.Added).Sum(i => i.EstimatedBytes);
-            int updCount = selected.Count(i => i.Action == AudioSyncActionKind.Updated);
-            long updBytes = selected.Where(i => i.Action == AudioSyncActionKind.Updated).Sum(i => i.EstimatedBytes);
-            int movCount = selected.Count(i => i.Action == AudioSyncActionKind.Moved);
-            int remCount = selected.Count(i => i.Action == AudioSyncActionKind.Removed);
-            long remBytes = selected.Where(i => i.Action == AudioSyncActionKind.Removed).Sum(i => i.EstimatedBytes);
-
-            musicStatAddedLabel.Text = "+" + addCount + " (" + FormatByteSize(addBytes) + ")";
-            musicStatAddedLabel.ForeColor = addCount > 0 ? theme.SuccessColor : theme.Muted;
-            musicStatUpdatedLabel.Text = "~" + updCount + " (" + FormatByteSize(updBytes) + ")";
-            musicStatUpdatedLabel.ForeColor = updCount > 0 ? theme.Accent : theme.Muted;
-            musicStatMovedLabel.Text = "→" + movCount + " (0 B)";
-            musicStatMovedLabel.ForeColor = movCount > 0 ? theme.WarningColor : theme.Muted;
-            musicStatRemovedLabel.Text = "−" + remCount + " (" + FormatByteSize(remBytes) + ")";
-            musicStatRemovedLabel.ForeColor = remCount > 0 ? theme.DangerColor : theme.Muted;
-
             musicChipAllButton.Text = "All (" + plan.Items.Count + ")";
             musicChipAddedButton.Text = "+ Added (" + plan.AddedCount + ")";
             musicChipUpdatedButton.Text = "~ Updated (" + plan.UpdatedCount + ")";
             musicChipMovedButton.Text = "→ Moved (" + plan.MovedCount + ")";
             musicChipRemovedButton.Text = "− Removed (" + plan.RemovedCount + ")";
 
-            StyleMusicChip(musicChipAllButton, activeMusicFilter == MusicFilterMode.All);
-            StyleMusicChip(musicChipAddedButton, activeMusicFilter == MusicFilterMode.Added);
-            StyleMusicChip(musicChipUpdatedButton, activeMusicFilter == MusicFilterMode.Updated);
-            StyleMusicChip(musicChipMovedButton, activeMusicFilter == MusicFilterMode.Moved);
-            StyleMusicChip(musicChipRemovedButton, activeMusicFilter == MusicFilterMode.Removed);
+            theme.StyleSegmentedButton(musicChipAllButton, activeMusicFilter == MusicFilterMode.All);
+            theme.StyleSegmentedButton(musicChipAddedButton, activeMusicFilter == MusicFilterMode.Added);
+            theme.StyleSegmentedButton(musicChipUpdatedButton, activeMusicFilter == MusicFilterMode.Updated);
+            theme.StyleSegmentedButton(musicChipMovedButton, activeMusicFilter == MusicFilterMode.Moved);
+            theme.StyleSegmentedButton(musicChipRemovedButton, activeMusicFilter == MusicFilterMode.Removed);
+
+            musicUncheckRemovalsButton.Visible = plan.RemovedCount > 0;
 
             string caseNote = plan.CaseOnlyMatchedCount > 0
                 ? " (" + plan.CaseOnlyMatchedCount.ToString("N0", CultureInfo.CurrentCulture) + " case-insensitive)"
                 : string.Empty;
-            musicFooterInfoLabel.Text =
+            musicFooterLeftLabel.Text =
                 plan.TotalLibraryTracks.ToString("N0", CultureInfo.CurrentCulture) + " PC tracks · "
                 + plan.TotalPhoneAudioFiles.ToString("N0", CultureInfo.CurrentCulture) + " phone audio files · "
-                + plan.UnchangedCount.ToString("N0", CultureInfo.CurrentCulture) + " unchanged skipped" + caseNote;
-        }
+                + plan.UnchangedCount.ToString("N0", CultureInfo.CurrentCulture) + " unchanged" + caseNote;
 
-        private void StyleMusicChip(Button chip, bool selected)
-        {
-            if (selected)
-            {
-                theme.StyleSemanticButton(chip, theme.Accent);
-            }
-            else
-            {
-                theme.StyleGhostButton(chip, subtleBorder: true);
-            }
+            List<AudioSyncItem> selected = GetSelectedMusicItems();
+            long transferBytes = selected
+                .Where(i => i.Action == AudioSyncActionKind.Added || i.Action == AudioSyncActionKind.Updated)
+                .Sum(i => i.EstimatedBytes);
+            musicFooterRightLabel.Text =
+                selected.Count + " of " + plan.Items.Count + " selected (" + FormatByteSize(transferBytes) + ") · " + artText;
         }
 
         private void RenderMusicGrid()
@@ -741,6 +736,16 @@ namespace MusicBeePlugin
             AudioSyncPlan? plan = currentMusicPlan;
             string query = musicSearchBox.Text.Trim();
             bool showPaths = musicShowPathsCheck.Checked;
+
+            if (musicSyncGrid.Columns["MusicTrack"] != null)
+            {
+                musicSyncGrid.Columns["MusicTrack"]!.HeaderText = showPaths ? "Phone Path" : "Track — Artist";
+            }
+
+            if (musicSyncGrid.Columns["MusicAlbum"] != null)
+            {
+                musicSyncGrid.Columns["MusicAlbum"]!.HeaderText = showPaths ? "Previous / Album" : "Album";
+            }
 
             visibleMusicItems = plan == null
                 ? new List<AudioSyncItem>()
@@ -791,15 +796,18 @@ namespace MusicBeePlugin
                 for (int i = 0; i < visibleMusicItems.Count; i++)
                 {
                     AudioSyncItem item = visibleMusicItems[i];
-                    bool isChecked = checkedMusicItemIds.Contains(item.ItemId);
-                    string titleLine = !string.IsNullOrWhiteSpace(item.Artist) && !string.IsNullOrWhiteSpace(item.Title)
-                        ? item.Artist + " — " + item.Title
+                    string titleText = !string.IsNullOrWhiteSpace(item.Title) && !string.IsNullOrWhiteSpace(item.Artist)
+                        ? item.Title + " — " + item.Artist
                         : (!string.IsNullOrWhiteSpace(item.Title) ? item.Title : item.TargetPhonePath);
-                    string trackCell = showPaths
+
+                    string primaryCell = showPaths ? item.TargetPhonePath : titleText;
+                    string secondaryCell = showPaths
                         ? (item.Action == AudioSyncActionKind.Moved && !string.IsNullOrWhiteSpace(item.PreviousPhonePath)
-                            ? titleLine + Environment.NewLine + item.PreviousPhonePath + " → " + item.TargetPhonePath
-                            : titleLine + Environment.NewLine + item.TargetPhonePath)
-                        : titleLine;
+                            ? "From: " + item.PreviousPhonePath
+                            : item.Album)
+                        : (item.Action == AudioSyncActionKind.Moved && !string.IsNullOrWhiteSpace(item.PreviousPhonePath)
+                            ? item.PreviousPhonePath + " → " + item.TargetPhonePath
+                            : item.Album);
                     string sizeCell = item.Action == AudioSyncActionKind.Moved
                         ? "0 B"
                         : (item.Action == AudioSyncActionKind.Removed
@@ -809,11 +817,14 @@ namespace MusicBeePlugin
                     var row = new DataGridViewRow();
                     row.CreateCells(
                         musicSyncGrid,
-                        isChecked,
-                        trackCell,
+                        string.Empty,
+                        primaryCell,
+                        secondaryCell,
                         GetMusicActionLabel(item.Action),
                         item.Reason,
                         sizeCell);
+                    row.Cells[1].ToolTipText = item.TargetPhonePath;
+                    row.Cells[2].ToolTipText = item.PreviousPhonePath ?? item.TargetPhonePath;
                     rows[i] = row;
                 }
 
@@ -821,7 +832,6 @@ namespace MusicBeePlugin
             }
 
             musicSyncGrid.ResumeLayout();
-            UpdateMusicBulkButtonText();
         }
 
         private async Task AdoptBaselineNowAsync()
@@ -1162,43 +1172,32 @@ namespace MusicBeePlugin
 
         private void ApplyMusicWorkspaceThemeStyles()
         {
-            workspaceTabBar.BackColor = theme.SurfaceAlt;
-            workspaceMetaLabel.ForeColor = theme.Muted;
             musicWorkspacePanel.BackColor = theme.Background;
             musicSearchHost.BackColor = theme.Surface;
             musicSearchBox.BackColor = theme.Surface;
-            musicFooterInfoLabel.ForeColor = theme.Muted;
+            musicFooterLeftLabel.ForeColor = theme.Muted;
+            musicFooterRightLabel.ForeColor = theme.Muted;
 
             Color adoptTint = theme.SoftFill(theme.Accent);
             baselineAdoptionBanner.BackColor = adoptTint;
+            baselineAdoptionRow.BackColor = adoptTint;
             baselineAdoptionLabel.BackColor = adoptTint;
-            baselineAdoptionLabel.ForeColor = theme.Foreground;
-            theme.StylePrimaryButton(adoptBaselineButton);
+            baselineAdoptionLabel.ForeColor = theme.Accent;
+            baselineAdoptionBanner.Paint -= OnBaselineBannerPaint;
+            baselineAdoptionBanner.Paint += OnBaselineBannerPaint;
+            theme.StyleSemanticButton(adoptBaselineButton, theme.Accent);
 
-            foreach (Control card in Controls.Find("MusicStatCard", true))
-            {
-                card.BackColor = theme.Surface;
-                card.Paint -= OnMusicStatCardPaint;
-                card.Paint += OnMusicStatCardPaint;
-            }
-
-            foreach (Control title in Controls.Find("MusicStatTitle", true))
-            {
-                title.ForeColor = theme.Muted;
-            }
-
-            theme.StyleGhostButton(musicCheckAllButton, subtleBorder: true);
             theme.StyleGhostButton(musicUncheckRemovalsButton, subtleBorder: true);
             UpdateWorkspaceTabChrome();
         }
 
-        private void OnMusicStatCardPaint(object? sender, PaintEventArgs e)
+        private void OnBaselineBannerPaint(object? sender, PaintEventArgs e)
         {
-            if (sender is Control card)
+            if (sender is Control banner)
             {
-                using (var pen = new Pen(theme.SubtleBorder, 1F))
+                using (var pen = new Pen(theme.SoftBorder(theme.Accent), 1F))
                 {
-                    e.Graphics.DrawRectangle(pen, 0, 0, card.Width - 1, card.Height - 1);
+                    e.Graphics.DrawRectangle(pen, 0, 0, banner.Width - 1, banner.Height - 1);
                 }
             }
         }
@@ -1210,7 +1209,6 @@ namespace MusicBeePlugin
             musicSyncGrid.Enabled = !isBusy;
             musicSearchBox.Enabled = !isBusy;
             musicShowPathsCheck.Enabled = !isBusy;
-            musicCheckAllButton.Enabled = !isBusy;
             musicUncheckRemovalsButton.Enabled = !isBusy;
             adoptBaselineButton.Enabled = !isBusy;
             musicChipAllButton.Enabled = !isBusy;

@@ -441,20 +441,18 @@ namespace MusicBeePlugin
             {
                 Dock = DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 5,
+                RowCount = 4,
                 Padding = new Padding(0)
             };
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 
             root.Controls.Add(BuildHeader(), 0, 0);
-            root.Controls.Add(BuildWorkspaceTabBar(), 0, 1);
-            root.Controls.Add(BuildBusyArea(), 0, 2);
-            root.Controls.Add(BuildWorkspaceHost(), 0, 3);
-            root.Controls.Add(BuildFooter(), 0, 4);
+            root.Controls.Add(BuildBusyArea(), 0, 1);
+            root.Controls.Add(BuildWorkspaceHost(), 0, 2);
+            root.Controls.Add(BuildFooter(), 0, 3);
 
             Controls.Add(root);
             ResumeLayout();
@@ -467,9 +465,10 @@ namespace MusicBeePlugin
                 Name = "TopHeader",
                 Dock = DockStyle.Top,
                 AutoSize = true,
-                ColumnCount = 3,
-                Padding = new Padding(14, 10, 14, 10)
+                ColumnCount = 4,
+                Padding = new Padding(14, 9, 14, 9)
             };
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -479,12 +478,14 @@ namespace MusicBeePlugin
             brandLabel.AutoSize = true;
             brandLabel.Margin = new Padding(0, 2, 12, 0);
 
+            FlowLayoutPanel workspaceTabs = BuildWorkspaceTabsControl();
+
             devicePillLabel.Text = "● " + controller.Settings.DeviceName + " · Not scanned yet";
             devicePillLabel.Font = theme.SmallFont;
             devicePillLabel.AutoSize = true;
             devicePillLabel.UseMnemonic = false;
             devicePillLabel.Padding = new Padding(10, 4, 10, 4);
-            devicePillLabel.Margin = new Padding(0, 3, 8, 0);
+            devicePillLabel.Margin = new Padding(6, 3, 8, 0);
 
             var rightButtons = new FlowLayoutPanel
             {
@@ -531,8 +532,9 @@ namespace MusicBeePlugin
             rightButtons.Controls.Add(refreshMenuButton);
 
             header.Controls.Add(brandLabel, 0, 0);
-            header.Controls.Add(devicePillLabel, 1, 0);
-            header.Controls.Add(rightButtons, 2, 0);
+            header.Controls.Add(workspaceTabs, 1, 0);
+            header.Controls.Add(devicePillLabel, 2, 0);
+            header.Controls.Add(rightButtons, 3, 0);
             return header;
         }
 
