@@ -516,6 +516,88 @@ public sealed class AudioSyncTests : IDisposable
     }
 
     [Fact]
+    public void AdbPhoneTransportRetriesTransientDaemonConnectErrorDuringTarExtract()
+    {
+        int extractAttempts = 0;
+        var runner = new FakeStdinAdbRunner
+        {
+            OnRunOverride = args =>
+            {
+                string joined = string.Join(" ", args);
+                if (joined.Contains("tar -xomf", StringComparison.Ordinal))
+                {
+                    extractAttempts++;
+                    if (extractAttempts == 1)
+                    {
+                        return new AdbProcessResult(
+                            1,
+                            Array.Empty<byte>(),
+                            "* daemon not running; starting now at tcp:5037\ncould not read ok from ADB Server\n* failed to start daemon\nadb.exe: cannot connect to daemon\n");
+                    }
+                }
+
+                return null;
+            }
+        };
+
+        var transport = new AdbPhoneTransport(
+            "adb.exe",
+            "gmmp/playlists",
+            mediaFolder: "Music",
+            deviceSerial: "SER123",
+            processRunner: runner);
+
+        byte[] content = Encoding.UTF8.GetBytes("synthetic-mp3-bytes");
+        transport.PushAudioTarBatch(new[]
+        {
+            new AudioTarPushEntry(
+                "Music/DBSK/DBSK/11 - DBSK - Last Angel.mp3",
+                content.Length,
+                1785723970,
+                s => s.Write(content, 0, content.Length))
+        });
+
+        Assert.Equal(2, extractAttempts);
+    }
+
+    [Fact]
+    public void AdbPhoneTransportCoalescesLargeMediaStoreScansToDirectoriesOrMusicRoot()
+    {
+        var runner = new FakeStdinAdbRunner();
+        var transport = new AdbPhoneTransport(
+            "adb.exe",
+            "gmmp/playlists",
+            mediaFolder: "Music",
+            deviceSerial: "SER123",
+            processRunner: runner);
+
+        // Cache device serial once so assertions check only the MediaStore scan commands.
+        transport.ResolveDeviceSerial();
+
+        // Medium batch: 12 tracks across 2 albums -> scans the 2 album directories in 1 ADB call
+        var mediumBatch = Enumerable.Range(1, 12)
+            .Select(i => i <= 6
+                ? $"Music/ArtistA/Album1/{i:D2} - Track.mp3"
+                : $"Music/ArtistB/Album2/{i:D2} - Track.mp3")
+            .ToArray();
+        runner.Commands.Clear();
+        transport.NotifyMediaStoreAudioPaths(mediumBatch);
+        string mediumCmd = Assert.Single(runner.Commands);
+        Assert.Contains("'/storage/emulated/0/Music/ArtistA/Album1'", mediumCmd, StringComparison.Ordinal);
+        Assert.Contains("'/storage/emulated/0/Music/ArtistB/Album2'", mediumCmd, StringComparison.Ordinal);
+
+        // Large batch: 30 tracks across 15 albums -> 1 recursive scan_file on Music root
+        var largeBatch = Enumerable.Range(1, 30)
+            .Select(i => $"Music/Artist{i % 15}/Album{i % 15}/{i:D2} - Track.mp3")
+            .ToArray();
+        runner.Commands.Clear();
+        transport.NotifyMediaStoreAudioPaths(largeBatch);
+        string largeCmd = Assert.Single(runner.Commands);
+        Assert.Contains("--arg '/storage/emulated/0/Music'", largeCmd, StringComparison.Ordinal);
+        Assert.DoesNotContain("Album0", largeCmd, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void MediaStoreTrackRowParserHandlesBothDateModifiedAndLegacyRows()
     {
         string withModified =
@@ -1046,6 +1128,8 @@ public sealed class AudioSyncTests : IDisposable
 
         public byte[]? LastPushedTarBytes { get; private set; }
 
+        public Func<IReadOnlyList<string>, AdbProcessResult?>? OnRunOverride { get; set; }
+
         public AdbProcessResult Run(
             string executablePath,
             IReadOnlyList<string> arguments,
@@ -1054,6 +1138,15 @@ public sealed class AudioSyncTests : IDisposable
         {
             string joined = string.Join(" ", arguments);
             Commands.Add(joined);
+            if (OnRunOverride != null)
+            {
+                AdbProcessResult? overrideResult = OnRunOverride(arguments);
+                if (overrideResult != null)
+                {
+                    return overrideResult;
+                }
+            }
+
             if (arguments.Count >= 5
                 && string.Equals(arguments[2], "push", StringComparison.Ordinal)
                 && File.Exists(arguments[3]))

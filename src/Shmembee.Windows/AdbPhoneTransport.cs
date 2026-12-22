@@ -1653,27 +1653,43 @@ namespace Shmembee.Windows
             }
         }
 
+        private static readonly int[] DaemonConnectRetryDelaysMs = { 300, 1000, 2000 };
+
         private AdbProcessResult RunAdb(
             IReadOnlyList<string> arguments,
             CancellationToken cancellationToken)
         {
-            try
+            for (int attempt = 0; ; attempt++)
             {
-                return processRunner.Run(adbPath, arguments, timeout, cancellationToken);
-            }
-            catch (TimeoutException exception)
-            {
-                throw new IOException(
-                    "ADB timed out after " + timeout.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture)
-                        + " seconds while communicating with the phone.",
-                    exception);
-            }
-            catch (Win32Exception exception)
-            {
-                throw new IOException(
-                    "Could not start ADB at '" + adbPath
-                        + "'. Install Android Platform Tools or check AdbPath in settings.json.",
-                    exception);
+                AdbProcessResult result;
+                try
+                {
+                    result = processRunner.Run(adbPath, arguments, timeout, cancellationToken);
+                }
+                catch (TimeoutException exception)
+                {
+                    throw new IOException(
+                        "ADB timed out after " + timeout.TotalSeconds.ToString("F0", CultureInfo.InvariantCulture)
+                            + " seconds while communicating with the phone.",
+                        exception);
+                }
+                catch (Win32Exception exception)
+                {
+                    throw new IOException(
+                        "Could not start ADB at '" + adbPath
+                            + "'. Install Android Platform Tools or check AdbPath in settings.json.",
+                        exception);
+                }
+
+                if (result.ExitCode != 0
+                    && attempt < DaemonConnectRetryDelaysMs.Length
+                    && IsDaemonConnectError(result.StandardError))
+                {
+                    WaitWithCancellation(DaemonConnectRetryDelaysMs[attempt], cancellationToken);
+                    continue;
+                }
+
+                return result;
             }
         }
 
@@ -1682,27 +1698,61 @@ namespace Shmembee.Windows
             Action<string> onLine,
             CancellationToken cancellationToken)
         {
-            try
+            for (int attempt = 0; ; attempt++)
             {
-                return processRunner.RunStreamingLines(
-                    adbPath,
-                    arguments,
-                    timeout,
-                    onLine,
-                    cancellationToken);
+                bool receivedAnyLine = false;
+                AdbProcessResult result;
+                try
+                {
+                    result = processRunner.RunStreamingLines(
+                        adbPath,
+                        arguments,
+                        timeout,
+                        line =>
+                        {
+                            receivedAnyLine = true;
+                            onLine(line);
+                        },
+                        cancellationToken);
+                }
+                catch (TimeoutException exception)
+                {
+                    throw new IOException(
+                        "ADB timed out while scanning phone media paths.",
+                        exception);
+                }
+                catch (Win32Exception exception)
+                {
+                    throw new IOException(
+                        "Could not start ADB at '" + adbPath
+                            + "'. Install Android Platform Tools or check AdbPath in settings.json.",
+                        exception);
+                }
+
+                if (result.ExitCode != 0
+                    && !receivedAnyLine
+                    && attempt < DaemonConnectRetryDelaysMs.Length
+                    && IsDaemonConnectError(result.StandardError))
+                {
+                    WaitWithCancellation(DaemonConnectRetryDelaysMs[attempt], cancellationToken);
+                    continue;
+                }
+
+                return result;
             }
-            catch (TimeoutException exception)
+        }
+
+        private static void WaitWithCancellation(int milliseconds, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (milliseconds <= 0)
             {
-                throw new IOException(
-                    "ADB timed out while scanning phone media paths.",
-                    exception);
+                return;
             }
-            catch (Win32Exception exception)
+
+            if (cancellationToken.WaitHandle.WaitOne(milliseconds))
             {
-                throw new IOException(
-                    "Could not start ADB at '" + adbPath
-                        + "'. Install Android Platform Tools or check AdbPath in settings.json.",
-                    exception);
+                cancellationToken.ThrowIfCancellationRequested();
             }
         }
 
@@ -1910,11 +1960,17 @@ namespace Shmembee.Windows
         private static string CombineAndroidPath(string root, string relative) =>
             root.TrimEnd('/') + "/" + relative.TrimStart('/');
 
-        private static bool IsTransientDaemonError(string stderr) =>
+        private static bool IsDaemonConnectError(string stderr) =>
             !string.IsNullOrWhiteSpace(stderr)
-            && (stderr.IndexOf("protocol fault", StringComparison.OrdinalIgnoreCase) >= 0
-                || stderr.IndexOf("connection reset", StringComparison.OrdinalIgnoreCase) >= 0
-                || stderr.IndexOf("cannot connect to daemon", StringComparison.OrdinalIgnoreCase) >= 0);
+            && (stderr.IndexOf("cannot connect to daemon", StringComparison.OrdinalIgnoreCase) >= 0
+                || stderr.IndexOf("failed to start daemon", StringComparison.OrdinalIgnoreCase) >= 0
+                || stderr.IndexOf("could not read ok from ADB Server", StringComparison.OrdinalIgnoreCase) >= 0);
+
+        private static bool IsTransientDaemonError(string stderr) =>
+            IsDaemonConnectError(stderr)
+            || (!string.IsNullOrWhiteSpace(stderr)
+                && (stderr.IndexOf("protocol fault", StringComparison.OrdinalIgnoreCase) >= 0
+                    || stderr.IndexOf("connection reset", StringComparison.OrdinalIgnoreCase) >= 0));
 
         private static string FormatErrorDetail(string stderr, string? fallbackStdout = null)
         {
@@ -1986,6 +2042,14 @@ namespace Shmembee.Windows
                 AdbProcessResult pushResult = RunAdb(
                     new[] { "-s", serial, "push", localTarPath, remoteTarPath },
                     cancellationToken);
+                if (pushResult.ExitCode != 0 && IsTransientDaemonError(pushResult.StandardError))
+                {
+                    WaitWithCancellation(500, cancellationToken);
+                    pushResult = RunAdb(
+                        new[] { "-s", serial, "push", localTarPath, remoteTarPath },
+                        cancellationToken);
+                }
+
                 if (pushResult.ExitCode != 0)
                 {
                     InvalidateConnectionState();
@@ -2245,31 +2309,126 @@ namespace Shmembee.Windows
 
             string mediaDir = RequireRemoteMediaDirectory();
             string serial = GetSerialForOperation(cancellationToken);
-            const int batchSize = 25;
-            for (int start = 0; start < phoneRelativePaths.Count; start += batchSize)
+
+            var uniqueFullPaths = new List<string>();
+            var seenFullPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string rawPath in phoneRelativePaths)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                int count = Math.Min(batchSize, phoneRelativePaths.Count - start);
-                var script = new StringBuilder();
-                for (int i = 0; i < count; i++)
+                string rel = ValidateManagedAudioRelativePath(rawPath, mediaDir);
+                string full = CombineAndroidPath(androidStorageRoot, rel);
+                if (seenFullPaths.Add(full))
                 {
-                    string rel = ValidateManagedAudioRelativePath(phoneRelativePaths[start + i], mediaDir);
-                    string full = CombineAndroidPath(androidStorageRoot, rel);
-                    script.Append("content call --uri content://media --method scan_file --arg ")
-                        .Append(EncodePosixUtf8Arg(full))
-                        .Append(" >/dev/null 2>&1 || true; ");
+                    uniqueFullPaths.Add(full);
+                }
+            }
+
+            if (uniqueFullPaths.Count == 0)
+            {
+                return;
+            }
+
+            // Each `content call --method scan_file` spawns an Android app_process JVM (~1.2s).
+            // For small syncs (<= 8 files), scan each exact file path directly so additions,
+            // updates, and deletions inside pruned directories all reconcile in a few seconds.
+            const int maxDirectFileScans = 8;
+            const int maxDirectoryScans = 8;
+            if (uniqueFullPaths.Count <= maxDirectFileScans)
+            {
+                RunMediaStoreScanTargets(serial, uniqueFullPaths, cancellationToken);
+                return;
+            }
+
+            // For medium syncs spanning <= 8 album folders, scan each parent directory once.
+            var dirsToFiles = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+            foreach (string fullPath in uniqueFullPaths)
+            {
+                int slash = fullPath.LastIndexOf('/');
+                string parentDir = slash > 0 ? fullPath.Substring(0, slash) : mediaDir;
+                if (!parentDir.StartsWith(mediaDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    parentDir = mediaDir;
                 }
 
-                script.Append("printf '").Append(OkSentinel).Append("\\n'");
+                if (!dirsToFiles.TryGetValue(parentDir, out List<string>? files))
+                {
+                    files = new List<string>();
+                    dirsToFiles[parentDir] = files;
+                }
+
+                files.Add(fullPath);
+            }
+
+            if (dirsToFiles.Count <= maxDirectoryScans)
+            {
+                var script = new StringBuilder();
+                script.Append("need_root=0; ");
+                foreach (KeyValuePair<string, List<string>> pair in dirsToFiles)
+                {
+                    string dirArg = EncodePosixUtf8Arg(pair.Key);
+                    script.Append("if [ -d ").Append(dirArg).Append(" ]; then ")
+                        .Append("content call --uri content://media --method scan_file --arg ").Append(dirArg)
+                        .Append(" >/dev/null 2>&1 || true; else ");
+                    if (pair.Value.Count <= 4)
+                    {
+                        foreach (string deletedFile in pair.Value)
+                        {
+                            script.Append("content call --uri content://media --method scan_file --arg ")
+                                .Append(EncodePosixUtf8Arg(deletedFile))
+                                .Append(" >/dev/null 2>&1 || true; ");
+                        }
+                    }
+                    else
+                    {
+                        script.Append("need_root=1; ");
+                    }
+
+                    script.Append("fi; ");
+                }
+
+                script.Append("if [ \"$need_root\" = \"1\" ]; then ")
+                    .Append("content call --uri content://media --method scan_file --arg ")
+                    .Append(EncodePosixUtf8Arg(mediaDir))
+                    .Append(" >/dev/null 2>&1 || true; fi; ")
+                    .Append("printf '").Append(OkSentinel).Append("\\n'");
                 try
                 {
                     RunAdb(new[] { "-s", serial, "shell", script.ToString() }, cancellationToken);
                 }
                 catch (IOException)
                 {
-                    // Empty directory pruning is best-effort after files have already moved/deleted.
-                    break;
+                    // MediaStore scan notification is best-effort after files have already synced.
                 }
+
+                return;
+            }
+
+            // Large sync spanning many albums: a single recursive scan_file on RemoteMediaDirectory
+            // reconciles all added, updated, moved, and deleted tracks inside MediaProvider (~15s
+            // for 22k tracks vs. 20+ minutes of sequential per-file JVM spawns).
+            RunMediaStoreScanTargets(serial, new[] { mediaDir }, cancellationToken);
+        }
+
+        private void RunMediaStoreScanTargets(
+            string serial,
+            IReadOnlyList<string> fullTargets,
+            CancellationToken cancellationToken)
+        {
+            var script = new StringBuilder();
+            foreach (string full in fullTargets)
+            {
+                script.Append("content call --uri content://media --method scan_file --arg ")
+                    .Append(EncodePosixUtf8Arg(full))
+                    .Append(" >/dev/null 2>&1 || true; ");
+            }
+
+            script.Append("printf '").Append(OkSentinel).Append("\\n'");
+            try
+            {
+                RunAdb(new[] { "-s", serial, "shell", script.ToString() }, cancellationToken);
+            }
+            catch (IOException)
+            {
+                // MediaStore scan notification is best-effort after files have already synced.
             }
         }
 

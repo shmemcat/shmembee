@@ -1138,6 +1138,12 @@ namespace MusicBeePlugin
 
         private static string FormatAudioSyncSummary(AudioSyncExecutionResult result)
         {
+            int skippedRemovals = result.Outcomes.Count(o =>
+                !o.Succeeded
+                && o.Item.Action == AudioSyncActionKind.Removed
+                && o.Detail.StartsWith("Skipped deletion", StringComparison.Ordinal));
+            int realFailures = Math.Max(0, result.FailedCount - skippedRemovals);
+
             var lines = new List<string>
             {
                 "Elapsed: " + result.Elapsed.TotalSeconds.ToString("F1", CultureInfo.CurrentCulture) + "s"
@@ -1146,7 +1152,8 @@ namespace MusicBeePlugin
                     + " · Updated: " + result.UpdatedCount
                     + " · Moved: " + result.MovedCount
                     + " · Removed: " + result.RemovedCount
-                    + (result.FailedCount > 0 ? " · Failed: " + result.FailedCount : string.Empty)
+                    + (realFailures > 0 ? " · Failed: " + realFailures : string.Empty)
+                    + (skippedRemovals > 0 ? " · Skipped removals: " + skippedRemovals : string.Empty)
             };
             if (result.AdoptedBaselineCount > 0)
             {
@@ -1162,7 +1169,16 @@ namespace MusicBeePlugin
                     + ")");
             }
 
-            foreach (AudioSyncItemOutcome failure in result.Outcomes.Where(o => !o.Succeeded).Take(5))
+            if (skippedRemovals > 0)
+            {
+                lines.Add("Skipped " + skippedRemovals + " removal(s) for safety because earlier audio transfers failed.");
+            }
+
+            foreach (AudioSyncItemOutcome failure in result.Outcomes
+                .Where(o => !o.Succeeded
+                    && !(o.Item.Action == AudioSyncActionKind.Removed
+                        && o.Detail.StartsWith("Skipped deletion", StringComparison.Ordinal)))
+                .Take(5))
             {
                 lines.Add("Error (" + failure.Item.TargetPhonePath + "): " + failure.Detail);
             }
